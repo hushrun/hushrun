@@ -19,6 +19,14 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Added
 
+- **Recipes for Google Antigravity Remote Agents** (ADR 0163): `recipes/agent-clouds/antigravity-env-setup.sh`,
+  the remote project's Environment setup script, installs hushrun if it is missing, pulls the
+  baked store and the package store (as root, through `sudo -n` and then given to the agent's
+  user, or into folders under `$HOME` that `~/.profile` names), runs the install command through
+  `hushrun packages exec`, writes `hushrun packages env`'s variables to the profile, and fetches
+  the newest results; it always exits 0. `recipes/github/packages-bake.yml` publishes the package
+  store on each push to the default branch into hushrun's registry (`--oci hushrun`, with the job's
+  ID token), or, as its comments show, into a registry of the team's own.
 - **Antigravity's Remote Agents as a hosted sandbox** (C-140, C-23). `HUSHRUN_SANDBOX=antigravity-remote`
   makes a run the sandbox of Google Antigravity's Remote Agents: local, beside `CI=true` too, with
   Antigravity as the agent the pre-push hook refuses, and `hushrun hook session-start` acting
