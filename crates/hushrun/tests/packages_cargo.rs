@@ -63,6 +63,91 @@ fn empty_cargo_home(at: &Path, registry: &str) {
     }
 }
 
+/// What two runs' key logs (`HUSHRUN_BUILD_KEY_LOG`) say of each crate, for a failure to show:
+/// each run's outcome, whether its lookup found a block, the run's audit, and every part of the
+/// keys whose digest differs between them. A block found under the same keys and built anyway
+/// was audited; a part that differs is what made the lookup miss.
+fn key_differences(before: &Path, after: &Path) -> String {
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    let crates = |log: &Path| -> BTreeMap<String, Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| Some((line["crate_name"].as_str()?.to_string(), line)))
+            .collect()
+    };
+    fn flat(value: &Value, at: String, out: &mut BTreeMap<String, String>) {
+        match value {
+            Value::Object(members) => {
+                for (name, value) in members {
+                    flat(value, format!("{at}/{name}"), out);
+                }
+            }
+            Value::Array(items) => {
+                for (n, value) in items.iter().enumerate() {
+                    flat(value, format!("{at}/{n}"), out);
+                }
+            }
+            leaf => {
+                out.insert(at, leaf.to_string());
+            }
+        }
+    }
+    let (before, after) = (crates(before), crates(after));
+    let mut said = format!(
+        "key logs: {} crates before, {} after\n",
+        before.len(),
+        after.len()
+    );
+    let names: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        let (b, a) = (&before.get(name), &after.get(name));
+        let state = |line: &Option<&Value>| match line {
+            Some(line) => format!(
+                "{} found={} audit={}",
+                line["outcome"], line["found"], line["audit"]
+            ),
+            None => "absent".to_string(),
+        };
+        said.push_str(&format!(
+            "{name}: before {}, after {}\n",
+            state(b),
+            state(a)
+        ));
+        let (mut fb, mut fa) = (BTreeMap::new(), BTreeMap::new());
+        for (line, out) in [(b, &mut fb), (a, &mut fa)] {
+            if let Some(line) = line {
+                for part in [
+                    "step",
+                    "first",
+                    "first_parts",
+                    "compiler",
+                    "block",
+                    "second_parts",
+                ] {
+                    flat(&line["keys"][part], part.to_string(), out);
+                }
+            }
+        }
+        let paths: std::collections::BTreeSet<&String> = fb.keys().chain(fa.keys()).collect();
+        let differ: Vec<String> = paths
+            .into_iter()
+            .filter(|path| fb.get(*path) != fa.get(*path))
+            .map(|path| format!("  {path}: {:?} -> {:?}", fb.get(path), fa.get(path)))
+            .collect();
+        if differ.is_empty() {
+            said.push_str("  the same keys\n");
+        }
+        for line in differ.iter().take(40) {
+            said.push_str(line);
+            said.push('\n');
+        }
+    }
+    said
+}
+
 // covers: K-6, K-10
 #[test]
 fn a_store_seeds_an_empty_cargo_home_with_the_crates_cargo_lock_pins() {
@@ -179,11 +264,18 @@ fn a_store_seeds_an_empty_cargo_home_with_the_crates_cargo_lock_pins() {
 
     // covers: K-10
     // Nor does a block's: the crate a seed gave compiles to the blocks the same crate downloaded
-    // does, with build reuse on.
+    // does, with build reuse on. The audit is off (B-16): left on, it compiles one reuse in
+    // fifty anyway, picked by the key and the run's start, and the summary counts that crate
+    // as built. Each run's keys go to a log of its own, which a failure prints.
     let keyed = |name: &str, store: &Path, home: &Path| {
         let mut cmd = r.hushrun();
         cmd.args(["run", name, "--", "cargo", "build", "--offline", "--locked"])
             .env("HUSHRUN_BUILD", "on")
+            .env("HUSHRUN_BUILD_AUDIT", "none")
+            .env(
+                "HUSHRUN_BUILD_KEY_LOG",
+                r.root.join(format!("keys-{name}.jsonl")),
+            )
             .env("CARGO_HOME", home)
             .env("HUSHRUN_PACKAGES_LOWER", store);
         String::from_utf8_lossy(&cmd.output().unwrap().stderr).into_owned()
@@ -200,7 +292,11 @@ fn a_store_seeds_an_empty_cargo_home_with_the_crates_cargo_lock_pins() {
     std::fs::create_dir_all(&downloaded).unwrap();
     std::fs::copy(crates.join(&file), downloaded.join(&file)).unwrap();
     let err = keyed("k2", Path::new(""), &other);
-    assert!(err.contains("build: 2 of 2 crates reused"), "{err}");
+    assert!(
+        err.contains("build: 2 of 2 crates reused"),
+        "{err}\n{}",
+        key_differences(&r.root.join("keys-k1.jsonl"), &r.root.join("keys-k2.jsonl"))
+    );
 
     // Without the store the same offline build fails: the store is what it read.
     let _ = std::fs::remove_dir_all(&home);
