@@ -10,10 +10,10 @@
 //! covers `packages.json`, which covers every byte (K-7), so no referrer is needed.
 //!
 //! The backend's registry (`--oci hushrun`, or a repository on its host) takes the image through a
-//! push grant (ADR 0163, hushrun/cloud's `registry-v0` §10): the CI job's own credential, settled
-//! before the fetch, asks `POST v0/packages/images/grant` for a password to that one repository
-//! and its two tags; the blobs then go up in chunks of at most the grant's `chunk_bytes`, and the
-//! manifest under the fixed tag, then the moving one.
+//! push grant (ADR 0163; the backend's registry contract, §10): the CI job's own credential,
+//! settled before the fetch, asks `POST v0/packages/images/grant` for a password to that one
+//! repository and its two tags; the blobs then go up in chunks of at most the grant's
+//! `chunk_bytes`, and the manifest under the fixed tag, then the moving one.
 
 use std::collections::BTreeMap;
 use std::fs;

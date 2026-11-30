@@ -79,7 +79,7 @@ which carries a baked store. The backend builds each layer from packs it already
 most 8 MiB per other file and 64 MiB per request. A package store is hundreds of MB of files the
 backend has never seen, so it can't use that endpoint, whatever the endpoint checks. The smallest
 backend change that keeps the registry read-only to everyone else is a **push grant**, now built
-(hushrun/cloud's `docs/contracts/registry-v0.md` §10):
+(the backend's registry contract, §10):
 
 - `POST v0/packages/images/grant`, with the job's credential (in CI, its ID token; in GitLab, with
   the job key's headers, as for any build request), body `{"platform", "identity", "commit"}`, the
