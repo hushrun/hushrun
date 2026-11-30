@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-11-30
+
 ### Changed
 
 - **Exit code 12 for a pull with nothing published** (B-240, K-15, C-168): `hushrun build pull`
