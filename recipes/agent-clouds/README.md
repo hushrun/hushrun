@@ -3,7 +3,11 @@
 What to put in each hosted agent platform so a session skips what this exact code already passed
 (ADR 0140 to 0143). Replace `acme` with your organization and `shop` with the repository's name.
 `hushrun init --agent-clouds <list>` writes the hooks, Cursor's install script and Copilot's setup
-steps for you.
+steps for you. Run in one of these platforms' sandboxes, init's plan names it, prints the command
+that adds its files, and lists what only a person can do in its settings: the hosts to allow, the
+credential and the setup script. Where package.json pins hushrun, the hooks run that one through
+`npx`: init raises a pin older than the files need (`hook session-start` needs 0.20.0, its package
+store pull and Antigravity's hooks 0.22.0), and `hushrun doctor` says when it is.
 
 | File | Platform | What it does |
 |---|---|---|

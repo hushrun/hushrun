@@ -17,7 +17,7 @@ pub const SKILL: &str = include_str!("../../../recipes/agents/SKILL.md");
 /// What `hushrun guide` prints, before what is true here.
 pub const GUIDE: &str = include_str!("../../../recipes/agents/GUIDE.md");
 /// This hushrun's revision of the skill: [`SKILL`] says it too.
-pub const REVISION: u32 = 4;
+pub const REVISION: u32 = 5;
 
 /// Each revision's text, by its SHA-256, with CRLF read as LF, as git may check it out on
 /// Windows. Append only: a copy of an older revision is `older` only while its hash is here. A
@@ -43,6 +43,12 @@ const REVISIONS: &[(u32, &str)] = &[
     (
         4,
         "2cb4799ef4bddd24255b8f1ea1dc6bbf1b70dfb5e37c8aab054e392f8e815dde",
+    ),
+    // [ADR 0166] It holds that init writes a hosted platform's hooks only for --agent-clouds, and
+    // that the platform's settings are the person's.
+    (
+        5,
+        "d3e78e4e61763cba96325d58f19a4e43e540c8e8fde3ed5b9b434542f5184602",
     ),
 ];
 

@@ -198,6 +198,16 @@ If the person belongs to several organizations and none is named like the reposi
 init lists them, changes nothing and exits with status 2. Ask which one, then run
 `npx hushrun init --yes --org <slug>`.
 
+init writes the hooks of a hosted agent platform, and its setup files, only for the platforms
+`--agent-clouds` names, comma-separated: `claude-code`, `cursor`, `copilot`, `codex`, `jules`,
+`devin`, `devcontainer` and `antigravity`, such as `npx hushrun init --yes --agent-clouds
+claude-code`. A repository's own `.claude/settings.json` doesn't make init add hooks there: ask the
+person which platforms the team uses. Run in a hosted platform's sandbox, init's plan names it and
+prints the command that adds its files (`agentCloud` in `--format json`'s plan), then what only a
+person can do in that platform's settings: the allowed hosts, the credential and the setup script.
+Tell the person those lines as they are; you can't change those settings from the sandbox. When the
+repository's `package.json` pins a hushrun older than those files need, init's plan raises it.
+
 In a sandbox with no browser, a person gives you one variable, `HUSHRUN_AGENT`. Some sandboxes have
 `HUSHRUN_TOKEN` and `HUSHRUN_MACHINE_KEY` instead. Without any, checks still run but share nothing:
 say so instead of trying to sign in, which `HUSHRUN_AGENT` refuses anyway.

@@ -42,7 +42,7 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
-    json!({
+    let mut plan = json!({
         "schema": SCHEMA,
         "tool": format!("hushrun {}", env!("CARGO_PKG_VERSION")),
         "repository": look.repository,
@@ -53,7 +53,13 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
         "edits": edits(&look.root, &writes.files),
         "agentFiles": writes.agents.iter().map(|(path, change)| json!({"path": path, "change": change})).collect::<Vec<_>>(),
         "notes": writes.notes,
-    })
+    });
+    // \[ADR 0166\] Only a plan made in a hosted platform's sandbox says which: every other plan
+    // stays as it was.
+    if let Some(sandbox) = &look.sandbox {
+        plan["agentCloud"] = sandbox.json();
+    }
+    plan
 }
 
 fn scopes(layout: &Layout) -> Value {

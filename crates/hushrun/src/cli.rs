@@ -1007,9 +1007,11 @@ pub struct InitArgs {
     pub bake: bool,
 
     /// The agent clouds your team uses, comma-separated: claude-code, cursor, copilot, codex,
-    /// jules, devin, devcontainer, or none. init writes their files: hooks that send what a
-    /// session passed before it ends, Copilot's setup steps, a dev container's feature. Without
-    /// it, init writes none of them, and at a terminal says which this repository has files for.
+    /// jules, devin, devcontainer, antigravity, or none. init writes their files: hooks that send
+    /// what a session passed before it ends, Copilot's setup steps, a dev container's feature, and
+    /// raises a pinned hushrun too old for them. Without it, init writes none of them, and at a
+    /// terminal says which this repository has files for; in a hosted agent's sandbox, its plan
+    /// says the command that adds that platform's, and what only a person can do in its settings.
     #[arg(
         long,
         value_name = "LIST",

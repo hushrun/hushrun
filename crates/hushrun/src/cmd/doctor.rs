@@ -21,7 +21,7 @@ use crate::context::{Content, Source};
 use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
-mod sandbox;
+pub(crate) mod sandbox;
 mod setup_runs;
 mod toolchains;
 
@@ -131,6 +131,7 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
 
     agent_string(&mut report, app);
     skills(&mut report, app);
+    agent_clouds(&mut report, app);
 
     // Where `hushrun run` records results, and as whom (C-17): before hushrun.yaml, which a
     // repository that only uses `hushrun run` doesn't have.
@@ -526,6 +527,68 @@ fn skills(report: &mut Report, app: &App<'_>) {
             "no copy of hushrun's skill for coding agents: hushrun init writes the repository's",
         );
     }
+}
+
+/// \[ADR 0166\] Whether the hushrun package.json pins has what the agent clouds' hooks in the
+/// repository start through npx (C-145), as init's plan reads it: one table, `setup::agents::NEEDS`,
+/// and one verdict, `setup::pin::Pin::verdict`. Nothing to say without such a hook, or a pin.
+fn agent_clouds(report: &mut Report, app: &App<'_>) {
+    use setup::agents::{self, Cloud};
+    use setup::pin::{Pin, Verdict};
+    let Some(root) = crate::cmd::skill::repository_root(app.global) else {
+        return;
+    };
+    let Ok(package) = std::fs::read_to_string(root.join("package.json")) else {
+        return;
+    };
+    let Some(pin) = Pin::read(&root, &package, &setup::npm_package_name()) else {
+        return;
+    };
+    let needs = agents::needs(&root, &Cloud::ALL, &[]);
+    let Some((path, need)) = agents::newest(&needs) else {
+        return;
+    };
+    let clouds: Vec<&str> = Cloud::ALL
+        .iter()
+        .filter(|cloud| {
+            needs
+                .iter()
+                .any(|(p, _)| cloud.paths().contains(&p.as_str()))
+        })
+        .map(|cloud| cloud.word())
+        .collect();
+    let fix = format!(
+        "`{} init --agent-clouds {} --yes` raises it",
+        crate::cmd::ready::hushrun(),
+        clouds.join(",")
+    );
+    let (level, said) = match pin.verdict(&need.version()) {
+        Verdict::Meets => (
+            Level::Ok,
+            format!(
+                "the hooks there need hushrun {} or later, and {} has it",
+                need.since,
+                pin.said()
+            ),
+        ),
+        Verdict::Older => (
+            Level::Warning,
+            format!(
+                "{}, and {} is older, so the hook does nothing in a sandbox: {fix}",
+                need.started_by(path),
+                pin.said()
+            ),
+        ),
+        Verdict::Unknown => (
+            Level::Warning,
+            format!(
+                "{}, and which hushrun {} installs can't be told from here",
+                need.started_by(path),
+                pin.said()
+            ),
+        ),
+    };
+    report.add("agent clouds", level, said);
 }
 
 /// \[ADR 0046\] `HUSHRUN_AGENT`: whether hushrun can read it, and whether its key can sign. A string

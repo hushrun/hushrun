@@ -11,7 +11,7 @@
 //!
 //! `hushrun init --pipeline`, the promotion pipeline's starter files, is `cmd::init`.
 
-mod agents;
+pub(crate) mod agents;
 mod bake;
 mod binary;
 mod caches;
@@ -24,6 +24,7 @@ mod ledger;
 pub(crate) mod manager;
 mod orgs;
 mod other_ci;
+pub(crate) mod pin;
 mod policy;
 mod projects;
 pub(crate) mod readers;
@@ -88,8 +89,18 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
     // \[ADR 0142\] Which agent clouds the team uses: what the flag says, else what a person at a
     // terminal answers, else what the repository already has (C-145).
     look.clouds = agents::chosen(args, &root, json)?;
+    // \[ADR 0166\] In a hosted platform's sandbox, which, and what adds its files (C-145).
+    look.sandbox = agents::Sandbox::here(
+        &hushrun_ci::Env::from_process(),
+        args,
+        &look.clouds,
+        look.backend.as_deref(),
+    );
     if !json {
         look.print();
+        if let Some(sandbox) = &look.sandbox {
+            sandbox.print();
+        }
     }
     // \[ADR 0046\] Every login reads as signed out here, so a plan is what signing out would show.
     if hushrun_ci::Env::from_process().agent_set() {
@@ -133,6 +144,7 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
                 tools.print();
             }
             ci.print_manual();
+            tools.print_manual();
             println!("Nothing changed (--dry-run).");
             return Ok(Exit::Ok);
         }
@@ -195,6 +207,19 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
             if agreed {
                 ci.write(&look.root)?;
                 let wrote = tools.write(global, &look.root)?;
+                // \[ADR 0166\] A raised pin, installed so that the lockfile follows.
+                if let Some(spec) = &tools.dependency
+                    && !install(&look, spec)
+                {
+                    let command = look.manager().map(|m| m.add(spec).join(" "));
+                    return Err(Failure::new(
+                        Exit::Unexpected,
+                        anyhow!(
+                            "hushrun isn't installed: run {} once the error above is fixed",
+                            command.unwrap_or_default()
+                        ),
+                    ));
+                }
                 if ((promotion.writes() && promotion.finish(&look, ledger.as_ref()))
                     || wrote
                     || ci.writes())
@@ -205,6 +230,7 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
             }
         }
         ci.print_manual();
+        tools.print_manual();
         if let Some(line) = bun_test_line(&look) {
             println!("{line}");
         }
@@ -392,6 +418,8 @@ struct Look {
     bake_branches: Vec<String>,
     /// \[ADR 0142\] The agent clouds the team uses, whose files init writes (C-145).
     clouds: Vec<agents::Cloud>,
+    /// \[ADR 0166\] The hosted platform's sandbox init runs in, when it runs in one (C-145).
+    sandbox: Option<agents::Sandbox>,
     /// The backend package.json or hushrun.yaml names.
     backend: Option<String>,
     /// \[ADR 0047\] The checks hushrun.yaml lets CI skip when a later step reads their reports
@@ -578,6 +606,7 @@ impl Look {
         );
         let mut look = Look {
             clouds: agents::clouds_in(root),
+            sandbox: None,
             root: root.to_path_buf(),
             repository: repository_id(root),
             workspace: placing.workspace,
@@ -811,6 +840,18 @@ impl Look {
 
     fn manager(&self) -> Option<&manager::Detected> {
         self.package.as_ref().map(|p| &p.manager)
+    }
+
+    /// \[ADR 0166\] What the files of the clouds named, as `planned` leaves them, need of the
+    /// hushrun package.json pins, when it pins one that hasn't it (C-145).
+    fn pin_short(&self, planned: &[agents::File]) -> Option<pin::Short> {
+        if self.clouds.is_empty() {
+            return None;
+        }
+        let package = self.package.as_ref()?;
+        let (name, to) = name_and_range(&npm_package());
+        let pin = pin::Pin::read(&self.root, package.doc.text(), &name)?;
+        pin::Short::of(pin, &agents::needs(&self.root, &self.clouds, planned), &to)
     }
 
     /// \[ADR 0043\] Where init installs hushrun: with package.json, the hook runs the dependency.
@@ -1170,8 +1211,13 @@ struct AgentTools {
     files: Vec<agents::File>,
     /// The file the hook goes in, unless it is there already.
     hook: Option<String>,
-    /// package.json's new text, and the change.
-    prepare: Option<(String, String)>,
+    /// package.json's new text, and each change.
+    prepare: Option<(String, Vec<String>)>,
+    /// \[ADR 0166\] The npm package to install once package.json is written: its pin was too old
+    /// for the agent clouds' files.
+    dependency: Option<String>,
+    /// \[ADR 0166\] What to change by hand: a pin init can't raise.
+    manual: Vec<String>,
     /// \[ADR 0043\] The directory hushrun goes in, for the hook to find it.
     binary: Option<PathBuf>,
     /// \[ADR 0067\] `--local`: the hook goes by what passed on this machine, and the plan says so.
@@ -1180,23 +1226,43 @@ struct AgentTools {
 
 impl AgentTools {
     fn of(look: &Look) -> AgentTools {
+        let files = agents::plan(
+            &look.root,
+            &look.clouds,
+            look.package.as_ref().is_some_and(Package::holds_hushrun),
+        );
+        // \[ADR 0166\] A pin too old for the clouds' files is raised with the rest of package.json.
+        let short = look.pin_short(&files);
+        let mut dependency = None;
+        let mut manual = Vec::new();
         let prepare = look.package.as_ref().and_then(|package| {
             let doc = &package.doc;
             let mut editor = doc.editor();
             let mut expected = json::value(doc.text()).ok()?;
+            let mut changes = Vec::new();
+            if let Some(short) = &short {
+                match raise_pin(doc, short, &mut editor, &mut expected) {
+                    Some((line, spec)) => {
+                        changes.push(line);
+                        dependency = Some(spec);
+                    }
+                    None => manual.push(format!("package.json: {}", short.line())),
+                }
+            }
             let script = package.manager.after_install();
-            let change = add_install_script(doc, script, &mut editor, &mut expected)?;
+            changes.extend(add_install_script(doc, script, &mut editor, &mut expected));
             let text = editor.finish();
-            (json::value(&text).ok()? == expected).then_some((text, change))
+            (!changes.is_empty() && json::value(&text).ok()? == expected).then_some((text, changes))
         });
+        if prepare.is_none() {
+            dependency = None;
+        }
         AgentTools {
-            files: agents::plan(
-                &look.root,
-                &look.clouds,
-                look.package.as_ref().is_some_and(Package::holds_hushrun),
-            ),
+            files,
             hook: hook::preview(&look.root, hook::Asked::Implicitly(hook::Mode::default())),
             prepare,
+            dependency,
+            manual,
             binary: look.binary_directory(),
             local: false,
         }
@@ -1214,9 +1280,11 @@ impl AgentTools {
             println!("  {}", file.path);
             println!("    {}", file.change);
         }
-        if let Some((_, change)) = &self.prepare {
+        if let Some((_, changes)) = &self.prepare {
             println!("  package.json");
-            println!("    {change}");
+            for change in changes {
+                println!("    {change}");
+            }
         }
         if let Some(path) = &self.hook {
             println!("  {path}");
@@ -1231,6 +1299,16 @@ impl AgentTools {
         if let Some(dir) = &self.binary {
             println!("  {}", dir.join("hushrun").display());
             println!("    {BINARY_PLAN}");
+        }
+    }
+
+    /// \[ADR 0166\] What to change by hand, after the rest.
+    fn print_manual(&self) {
+        if !self.manual.is_empty() {
+            println!("\nChange by hand:");
+            for manual in &self.manual {
+                println!("  {manual}");
+            }
         }
     }
 
@@ -1391,6 +1469,26 @@ fn fan_out_lines(look: &Look) -> Vec<String> {
 /// Adds the script that puts the hook in each clone (C-24), `script` being the one the package
 /// manager runs after an install: the change, when it does. So a fresh sandbox gets the hook with
 /// its dependencies. An install must not fail for it where hushrun isn't installed: `--omit=dev`.
+/// \[ADR 0166\] Raises the pin `short` names to the range init adds hushrun at: the line the plan
+/// says under package.json, and the package to install. `None` when init can't raise it.
+fn raise_pin<'d>(
+    doc: &'d Doc,
+    short: &pin::Short,
+    editor: &mut json::Editor<'d>,
+    expected: &mut serde_json::Value,
+) -> Option<(String, String)> {
+    let to = short.to.as_ref()?;
+    let node = doc
+        .root()
+        .get(short.pin.field)
+        .and_then(|deps| deps.get(&short.pin.name))?;
+    if node.as_str() != Some(to.as_str()) {
+        editor.set_string(node, to);
+        expected[short.pin.field][&short.pin.name] = json!(to);
+    }
+    Some((short.line(), npm_package()))
+}
+
 fn add_install_script<'d>(
     doc: &'d Doc,
     script: &str,
@@ -1480,6 +1578,8 @@ impl Plan {
                 ),
                 hook: hook::preview(&look.root, hook::Asked::Implicitly(hook::Mode::default())),
                 prepare: None,
+                dependency: None,
+                manual: Vec::new(),
                 binary: look.binary_directory(),
                 local: matches!(backing, Backing::ThisMachine),
             },
@@ -1801,6 +1901,16 @@ impl Plan {
                 self.dependency = Some(spec);
                 // \[ADR 0142\] package.json gets hushrun: its hooks start it through npx.
                 self.tools.files = agents::plan(&look.root, &look.clouds, true);
+            }
+        } else if let Some(short) = look.pin_short(&self.tools.files) {
+            // \[ADR 0166\] A pin too old for the files the clouds named get is raised, as init
+            // adds hushrun.
+            match raise_pin(doc, &short, &mut editor, &mut expected) {
+                Some((line, spec)) => {
+                    changes.push(line);
+                    self.dependency = Some(spec);
+                }
+                None => self.manual.push(format!("package.json: {}", short.line())),
             }
         }
         let script = package.manager.after_install();
@@ -2374,6 +2484,7 @@ fn set_up_writes(look: &Look, mut notes: Vec<String>, bake: bool) -> report::Wri
     notes.extend(
         ci.manual
             .iter()
+            .chain(&tools.manual)
             .map(|manual| format!("Change by hand: {manual}")),
     );
     report::Writes {
@@ -3094,6 +3205,11 @@ const GITLAB_INSTALL: (&str, &str, &str) = (
     include_str!("../../../../../recipes/gitlab/install-hushrun.sh"),
     "installs hushrun in the pipeline's jobs",
 );
+
+/// \[ADR 0166\] The name of the npm package init adds, as package.json holds it: `hushrun`.
+pub(crate) fn npm_package_name() -> String {
+    name_and_range(&npm_package()).0
+}
 
 /// The npm package init adds: `HUSHRUN_NPM_PACKAGE`, else `hushrun@^<this version>`.
 fn npm_package() -> String {

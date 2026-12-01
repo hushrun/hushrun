@@ -6943,3 +6943,348 @@ fn init_writes_antigravitys_hooks_beside_the_teams_and_points_at_its_setup_recip
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(r.read(".agents/hooks.json"), "{not json");
 }
+
+/// \[ADR 0166\] A repository set up already whose package.json pins `range` of hushrun, with npm's
+/// lockfile holding `locked`, when given.
+#[cfg(unix)]
+fn set_up_shop_pinning(fake: &Fake, range: &str, locked: Option<&str>) -> (Repo, String) {
+    let package = format!(
+        "{{\n  \"scripts\": {{\"test\": \"hushrun run -- vitest run\", \"prepare\": \"hushrun hook install || exit 0\"}},\n  \"devDependencies\": {{\"hushrun\": \"{range}\"}},\n  \"hushrun\": {{\"backend\": \"{}\"}}\n}}\n",
+        fake.backend()
+    );
+    let lock = match locked {
+        Some(version) => format!(
+            "{{\"lockfileVersion\": 3, \"packages\": {{\"node_modules/hushrun\": {{\"version\": \"{version}\"}}}}}}\n"
+        ),
+        None => "{\"lockfileVersion\": 3}\n".to_string(),
+    };
+    let r = Repo::new(&[
+        ("package.json", &package),
+        ("package-lock.json", &lock),
+        (".github/workflows/ci.yml", WORKFLOW),
+    ]);
+    (r, package)
+}
+
+// covers: C-145 (ADR 0166: a repository whose package.json pins a hushrun older than the files
+// --agent-clouds writes need is told so in the plan, which raises the pin as init adds hushrun:
+// shown with --dry-run, applied with --yes)
+#[cfg(unix)]
+#[test]
+fn init_raises_a_pinned_hushrun_too_old_for_the_agent_clouds_files() {
+    let (_server, fake) = Fake::start(true);
+    let (r, package) = set_up_shop_pinning(&fake, "^0.15.0", Some("0.15.0"));
+    let raise = format!("devDependencies: \"hushrun\": \"^0.15.0\" → \"^{VERSION}\"");
+
+    let dry = ran(
+        r.hushrun(&fake),
+        &["init", "--dry-run", "--agent-clouds", "claude-code"],
+    );
+    assert_eq!(dry.code, 0, "{}\n{}", dry.stdout, dry.stderr);
+    let plan = dry
+        .stdout
+        .split("It would also write:")
+        .nth(1)
+        .unwrap_or("");
+    let line = plan
+        .lines()
+        .find(|line| line.contains(&raise))
+        .unwrap_or_else(|| panic!("{raise:?} in\n{}", dry.stdout));
+    // It says why: what the files start, the release that has it, and what the lockfile holds.
+    for says in [
+        "hook session-start",
+        "0.22.0",
+        "package-lock.json has 0.15.0",
+    ] {
+        assert!(line.contains(says), "{says:?} in {line:?}");
+    }
+    assert!(
+        plan.find("package.json").unwrap() < plan.find(&raise).unwrap(),
+        "under package.json: {}",
+        dry.stdout
+    );
+    assert_eq!(r.read("package.json"), package, "--dry-run changes nothing");
+    assert!(r.log("npm.log").is_empty());
+
+    // As JSON, the same edit is package.json's diff.
+    let mut cmd = r.hushrun(&fake);
+    cmd.args([
+        "init",
+        "--dry-run",
+        "--format",
+        "json",
+        "--agent-clouds",
+        "claude-code",
+    ]);
+    let json = ran(cmd, &[]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let doc: Value = serde_json::from_str(&json.stdout).expect("JSON");
+    let diff = doc["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edit| edit["path"] == "package.json")
+        .unwrap_or_else(|| panic!("package.json in {doc:#}"))["diff"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        diff.contains("-  \"devDependencies\": {\"hushrun\": \"^0.15.0\"},")
+            && diff.contains(&format!(
+                "+  \"devDependencies\": {{\"hushrun\": \"^{VERSION}\"}},"
+            )),
+        "{diff}"
+    );
+
+    // --yes writes it, and installs hushrun so that the lockfile follows.
+    let out = ran(
+        r.hushrun(&fake),
+        &[
+            "init",
+            "--yes",
+            "--no-browser",
+            "--agent-clouds",
+            "claude-code",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        r.read("package.json").contains(&format!(
+            "\"devDependencies\": {{\"hushrun\": \"^{VERSION}\"}}"
+        )),
+        "{}",
+        r.read("package.json")
+    );
+    assert!(
+        r.log("npm.log")
+            .contains(&format!("install --save-dev hushrun@^{VERSION}")),
+        "{:?}",
+        r.log("npm.log")
+    );
+    assert!(
+        r.read(".claude/settings.json")
+            .contains("hook session-start")
+    );
+
+    // Once the lockfile holds this release, there is nothing to raise.
+    r.write(
+        "package-lock.json",
+        &format!(
+            "{{\"lockfileVersion\": 3, \"packages\": {{\"node_modules/hushrun\": {{\"version\": \"{VERSION}\"}}}}}}\n"
+        ),
+    );
+    let again = ran(
+        r.hushrun(&fake),
+        &["init", "--dry-run", "--agent-clouds", "claude-code"],
+    );
+    assert_eq!(again.code, 0, "{}\n{}", again.stdout, again.stderr);
+    assert!(
+        !again.stdout.contains("devDependencies"),
+        "{}",
+        again.stdout
+    );
+}
+
+// covers: C-145 (ADR 0166: the range alone decides without a lockfile's version; the pin is
+// checked only for the clouds --agent-clouds names, against what their files start)
+#[cfg(unix)]
+#[test]
+fn init_checks_a_pinned_range_against_the_clouds_named() {
+    let (_server, fake) = Fake::start(true);
+    let r = shop();
+    let package = PACKAGE.replace(
+        "\"eslint\": \"^9.0.0\",",
+        "\"eslint\": \"^9.0.0\",\n    \"hushrun\": \"^0.20.0\",",
+    );
+    r.write("package.json", &package);
+    let raise = format!("devDependencies: \"hushrun\": \"^0.20.0\" → \"^{VERSION}\"");
+
+    // Cursor's hooks start `flush`, which 0.20.0 has.
+    let out = ran(
+        r.hushrun(&fake),
+        &["init", "--local", "--dry-run", "--agent-clouds", "cursor"],
+    );
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains(&raise), "{}", out.stdout);
+    // Nor without the flag.
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains(&raise), "{}", out.stdout);
+
+    // Antigravity's start `hook stop`, which needs 0.22.0.
+    let args = [
+        "init",
+        "--local",
+        "--yes",
+        "--no-run",
+        "--agent-clouds",
+        "antigravity",
+    ];
+    let out = ran(r.hushrun(&fake), &args);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let line = out
+        .stdout
+        .lines()
+        .find(|line| line.contains(&raise))
+        .unwrap_or_else(|| panic!("{raise:?} in\n{}", out.stdout));
+    assert!(line.contains("0.22.0"), "{line}");
+    assert!(
+        r.read("package.json")
+            .contains(&format!("\"hushrun\": \"^{VERSION}\"")),
+        "{}",
+        r.read("package.json")
+    );
+    assert!(
+        r.log("npm.log")
+            .contains(&format!("install --save-dev hushrun@^{VERSION}")),
+        "{:?}",
+        r.log("npm.log")
+    );
+}
+
+// covers: C-145 (ADR 0166: hushrun doctor reads the same table, for the hooks in the repository)
+#[cfg(unix)]
+#[test]
+fn doctor_says_when_the_pinned_hushrun_is_too_old_for_the_hooks_there() {
+    let (_server, fake) = Fake::start(true);
+    let (r, _) = set_up_shop_pinning(&fake, "^0.15.0", Some("0.15.0"));
+    let hooks = serde_json::json!({"hushrun": {"Stop": [{
+        "type": "command",
+        "command": "npx --no-install hushrun hook stop --format antigravity || echo '{}'",
+    }]}});
+    r.write(".agents/hooks.json", &hooks.to_string());
+    let out = ran(r.hushrun(&fake), &["doctor"]);
+    let line = out
+        .stdout
+        .lines()
+        .find(|line| line.contains("agent clouds"))
+        .unwrap_or_else(|| panic!("an agent clouds line in\n{}\n{}", out.stdout, out.stderr));
+    for says in [
+        ".agents/hooks.json",
+        "hook stop",
+        "0.22.0",
+        "^0.15.0",
+        "package-lock.json has 0.15.0",
+        "--agent-clouds antigravity",
+    ] {
+        assert!(line.contains(says), "{says:?} in {line:?}");
+    }
+    // Raised, it says the pin has what the hooks need.
+    r.write(
+        "package-lock.json",
+        "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/hushrun\": {\"version\": \"0.22.1\"}}}\n",
+    );
+    let out = ran(r.hushrun(&fake), &["doctor"]);
+    let line = out
+        .stdout
+        .lines()
+        .find(|line| line.contains("agent clouds"))
+        .unwrap_or_else(|| panic!("an agent clouds line in\n{}", out.stdout));
+    assert!(line.contains("0.22.1"), "{line}");
+    assert!(!line.contains("older"), "{line}");
+}
+
+// covers: C-145 (ADR 0166: init in a hosted sandbox says which cloud it runs in, the command that
+// adds its files, and what only a person can do in that platform's settings, in text and JSON)
+#[cfg(unix)]
+#[test]
+fn init_in_a_hosted_sandbox_says_how_to_add_its_cloud_and_what_a_person_does() {
+    let (_server, fake) = Fake::start(true);
+    let r = shop();
+    let mut cmd = r.hushrun(&fake);
+    cmd.env("CLAUDE_CODE_REMOTE", "true");
+    let out = ran(cmd, &["init", "--local", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    // The hosts are the backend's, here the fake's (HUSHRUN_HOST).
+    let host = fake
+        .url
+        .get()
+        .unwrap()
+        .trim_start_matches("http://")
+        .to_string();
+    for says in [
+        "This runs in Claude Code on the web",
+        "hushrun init --agent-clouds claude-code --local",
+        &format!("allow {host} in"),
+        "allowed domains",
+        "Credential: ",
+        "HUSHRUN_AGENT",
+        "Setup script: ",
+    ] {
+        assert!(out.stdout.contains(says), "{says:?} in\n{}", out.stdout);
+    }
+    assert!(!r.repo.join(".claude/settings.json").exists());
+
+    let mut cmd = r.hushrun(&fake);
+    cmd.env("CLAUDE_CODE_REMOTE", "true").args([
+        "init",
+        "--local",
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    let json = ran(cmd, &[]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let plan: Value = serde_json::from_str(&json.stdout).expect("JSON");
+    hushrun_testkit::schema::assert_valid(
+        &hushrun_testkit::schema::load("init-plan.v1.schema.json"),
+        &plan,
+    );
+    let cloud = &plan["agentCloud"];
+    assert_eq!(cloud["platform"], "claude-code-web", "{plan:#}");
+    assert_eq!(cloud["name"], "Claude Code on the web");
+    assert_eq!(cloud["cloud"], "claude-code");
+    assert_eq!(cloud["named"], false);
+    assert_eq!(
+        cloud["command"],
+        "hushrun init --agent-clouds claude-code --local"
+    );
+    let steps = cloud["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3, "{cloud:#}");
+    assert!(steps[0].as_str().unwrap().contains(&host), "{cloud:#}");
+
+    // Named already: no command, the person's steps all the same.
+    let mut cmd = r.hushrun(&fake);
+    cmd.env("CLAUDE_CODE_REMOTE", "true").args([
+        "init",
+        "--local",
+        "--dry-run",
+        "--format",
+        "json",
+        "--agent-clouds",
+        "claude-code",
+    ]);
+    let json = ran(cmd, &[]);
+    let plan: Value = serde_json::from_str(&json.stdout).expect("JSON");
+    assert_eq!(plan["agentCloud"]["named"], true, "{plan:#}");
+    assert_eq!(plan["agentCloud"]["command"], Value::Null);
+    assert_eq!(plan["agentCloud"]["steps"].as_array().unwrap().len(), 3);
+
+    // HUSHRUN_SANDBOX names a platform with no marker of its own.
+    let mut cmd = r.hushrun(&fake);
+    cmd.env("HUSHRUN_SANDBOX", "antigravity-remote").args([
+        "init",
+        "--local",
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    let json = ran(cmd, &[]);
+    let plan: Value = serde_json::from_str(&json.stdout).expect("JSON");
+    assert_eq!(plan["agentCloud"]["cloud"], "antigravity", "{plan:#}");
+    assert!(
+        plan["agentCloud"]["steps"]
+            .to_string()
+            .contains("antigravity-env-setup.sh"),
+        "{plan:#}"
+    );
+
+    // Outside a hosted sandbox, the plan has no such field, and the text no such lines.
+    let mut cmd = r.hushrun(&fake);
+    cmd.args(["init", "--local", "--dry-run", "--format", "json"]);
+    let json = ran(cmd, &[]);
+    let plan: Value = serde_json::from_str(&json.stdout).expect("JSON");
+    assert!(plan.get("agentCloud").is_none(), "{plan:#}");
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert!(!out.stdout.contains("This runs in"), "{}", out.stdout);
+}

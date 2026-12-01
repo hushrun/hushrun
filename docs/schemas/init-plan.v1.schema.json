@@ -208,6 +208,20 @@
         "properties": {"path": {"type": "string"}, "change": {"type": "string"}}
       }
     },
+    "agentCloud": {
+      "description": "Only in a plan made in a hosted platform's sandbox (C-140, C-145; ADR 0166): which platform, the command that adds its cloud's files unless --agent-clouds names it already, and what only a person can do in that platform's settings. Absent anywhere else.",
+      "type": "object",
+      "required": ["platform", "name", "cloud", "named", "command", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "platform": {"description": "The platform's id in C-140's table, such as `claude-code-web`.", "type": "string"},
+        "name": {"description": "The platform's name, such as `Claude Code on the web`.", "type": "string"},
+        "cloud": {"description": "Its word for --agent-clouds, such as `claude-code`.", "type": "string"},
+        "named": {"description": "Whether --agent-clouds names it.", "type": "boolean"},
+        "command": {"description": "The init command that adds its files, with the clouds named and its own; null when --agent-clouds names it already.", "type": ["string", "null"]},
+        "steps": {"description": "What only a person can do in the platform's settings, a sentence each, in order: the allowed hosts, the credential, the setup script.", "type": "array", "items": {"type": "string"}}
+      }
+    },
     "notes": {"description": "What else the plan says, a sentence each: why it wraps nothing; what the org gets and what hushrun.yaml gets from it once signed in, as `<heading>: <line>`; why one scope; what to change by hand.", "type": "array", "items": {"type": "string"}}
   }
 }
