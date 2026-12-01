@@ -1280,3 +1280,68 @@ fn empty_go_store(folder: &Path) {
     )
     .unwrap();
 }
+
+/// `hushrun build fetch` in a sandbox's setup phase, with the network and an agent token: its
+/// stdout and stderr.
+fn fetch_for_later(m: &Machine, fake: &FakeBuild) -> (String, String) {
+    let output = m
+        .hushrun(fake)
+        .env("HUSHRUN_TOKEN", FakeBuild::AGENT_TOKEN)
+        .env_remove("HUSHRUN_BUILD")
+        .args(["build", "fetch"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{said}{stderr}");
+    (said, stderr)
+}
+
+// covers: B-36, B-45
+#[test]
+fn a_sandbox_fetches_go_packages_at_setup_and_reuses_them_with_the_network_cut() {
+    if !have_go() {
+        return;
+    }
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = "https://github.com/acme/shop.git";
+    let a = Machine::new(dir.path(), "a", None, &[]);
+    git::run(&a.repo, &["config", "remote.origin.url", origin], None);
+    let (code, _, stderr) = a.run(&fake, "go build -o /dev/null ./cmd/app");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(go_blocks(&fake) > 0, "nothing went up: {stderr}");
+
+    // The sandbox's setup phase: the network and an agent token, no person signed in.
+    let b = Machine::new(dir.path(), "b", Some(&a.repo), &[]);
+    git::run(&b.repo, &["config", "remote.origin.url", origin], None);
+    let (said, stderr) = fetch_for_later(&b, &fake);
+    assert!(said.contains("Go packages"), "{said}{stderr}");
+    assert!(!said.contains(" 0 Go packages"), "{said}{stderr}");
+    assert!(
+        fake.opens()
+            .iter()
+            .any(|o| o.kind == "go/1" && o.check.is_none()),
+        "{:?}",
+        fake.opens()
+    );
+
+    // A later phase: no token, and the backend can't be reached.
+    fake.set_unreachable(true);
+    let (code, _, stderr) = b.run_with(&fake, "go build -o /dev/null ./cmd/app", |cmd| {
+        cmd.env_remove("HUSHRUN_TOKEN").env_remove("HUSHRUN_BUILD");
+    });
+    fake.set_unreachable(false);
+    assert_eq!(code, 0, "{stderr}");
+    let line = go_line(&stderr);
+    assert!(line.contains("from the shared store"), "{stderr}");
+    assert!(!line.contains("built"), "{stderr}");
+    // It sent no build request.
+    assert!(
+        fake.dropped()
+            .iter()
+            .all(|path| !path.contains("/v0/build/")),
+        "{:?}",
+        fake.dropped()
+    );
+}

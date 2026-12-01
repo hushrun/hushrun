@@ -6,6 +6,25 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **`hushrun build fetch --format json` says what it kept of each kind** (B-36): `kinds` lists
+  each kind and platform it asked for with the blocks its manifests `named` and the `blocks` and
+  `bytes` it kept, and `not_fetched` each kind whose manifest the backend didn't give, with
+  `why`. `blocks`, `bytes` and `hints` stay the totals. The fetch's `saved.json` in the store is
+  `hushrun.build-prefetched/v2`; a `v1` fetch is still read.
+
+### Added
+
+- **A sandbox's fetch keeps Go packages and C and C++ objects**
+  ([ADR 0166](docs/adr/0166-a-sandboxs-fetch-of-go-packages-and-c-objects.md), B-36): `hushrun
+  fetch` and `hushrun build fetch` ask the backend for the newest `go/1` manifest (in a Go
+  module) and `cc/1` manifest (for the C compiler's target triple) beside the Rust one, and keep
+  what they name for 24 hours, so a sandbox that goes offline after its setup reuses them as it
+  reuses Rust's crates, with the same checks as any download. A Go module's run from a fetch gets
+  Go's cache program. A kind an older backend refuses is named in one line, and the rest is
+  fetched. The backend needs nothing new.
+
 ### Fixed
 
 - **`hushrun run` says why it won't skip whatever turned results off** (C-11). An empty

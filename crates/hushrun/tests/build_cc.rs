@@ -892,3 +892,160 @@ fn a_vcpkg_package_store_changes_no_object_s_key() {
     assert!(!stderr.contains("Asset cache hit"), "{stderr}");
     assert!(cc_line(&stderr).contains("4 reused"), "{stderr}");
 }
+
+// covers: B-36, B-60
+#[test]
+fn a_sandbox_fetches_c_objects_at_setup_and_reuses_them_with_the_network_cut() {
+    if !have_cc() {
+        return;
+    }
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = "https://github.com/acme/shop.git";
+    let a = Machine::new(dir.path(), "a", None);
+    git::run(&a.repo, &["config", "remote.origin.url", origin], None);
+    let (code, stderr) = a.build(&fake, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(cc_blocks(&fake), 3, "{stderr}");
+
+    // The sandbox's setup phase: the network and an agent token, no person signed in.
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    git::run(&b.repo, &["config", "remote.origin.url", origin], None);
+    let output = b
+        .hushrun(&fake)
+        .env("HUSHRUN_TOKEN", FakeBuild::AGENT_TOKEN)
+        .env_remove("HUSHRUN_BUILD")
+        .args(["build", "fetch"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{said}{stderr}");
+    assert!(said.contains("3 C and C++ objects"), "{said}{stderr}");
+
+    // A later phase: no token, and the backend can't be reached.
+    fake.set_unreachable(true);
+    let mut cmd = b.hushrun(&fake);
+    cmd.env_remove("HUSHRUN_TOKEN")
+        .env_remove("HUSHRUN_BUILD")
+        .args([
+            "run",
+            "build",
+            "--force",
+            "--",
+            "sh",
+            "-c",
+            &compile_script(),
+        ]);
+    let output = cmd.output().unwrap();
+    fake.set_unreachable(false);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        cc_line(&stderr).contains("3 reused (3 from the shared store)"),
+        "{stderr}"
+    );
+    for name in SOURCES {
+        assert_eq!(a.object(name), b.object(name), "{name}.o");
+    }
+    assert!(
+        fake.dropped()
+            .iter()
+            .all(|path| !path.contains("/v0/build/")),
+        "{:?}",
+        fake.dropped()
+    );
+    // A second fetch converges: what the store now holds isn't fetched again, and the fetch it
+    // replaces whole leaves nothing the store lacks.
+    let output = b
+        .hushrun(&fake)
+        .env("HUSHRUN_TOKEN", FakeBuild::AGENT_TOKEN)
+        .env_remove("HUSHRUN_BUILD")
+        .args(["build", "fetch"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("0 C and C++ objects"), "{said}");
+    fake.set_unreachable(true);
+    let mut cmd = b.hushrun(&fake);
+    cmd.env_remove("HUSHRUN_TOKEN")
+        .env_remove("HUSHRUN_BUILD")
+        .args([
+            "run",
+            "build",
+            "--force",
+            "--",
+            "sh",
+            "-c",
+            &compile_script(),
+        ]);
+    let output = cmd.output().unwrap();
+    fake.set_unreachable(false);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(cc_line(&stderr).contains("3 reused"), "{stderr}");
+}
+
+// covers: B-36
+#[test]
+fn a_fetch_from_a_backend_that_keeps_no_c_manifests_fetches_the_rest_and_says_what_it_did_not() {
+    if !have_cc() {
+        return;
+    }
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = "https://github.com/acme/shop.git";
+    let a = Machine::new(dir.path(), "a", None);
+    git::run(&a.repo, &["config", "remote.origin.url", origin], None);
+    let (code, stderr) = a.build(&fake, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    // An older backend: it refuses an `open` of a kind it doesn't know.
+    fake.refuse_kind("cc/1");
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    git::run(&b.repo, &["config", "remote.origin.url", origin], None);
+    let fetch = |format: Option<&str>| {
+        let mut cmd = b.hushrun(&fake);
+        cmd.env("HUSHRUN_TOKEN", FakeBuild::AGENT_TOKEN)
+            .env_remove("HUSHRUN_BUILD")
+            .args(["build", "fetch"]);
+        if let Some(format) = format {
+            cmd.args(["--format", format]);
+        }
+        let output = cmd.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{said}{stderr}");
+        (said, stderr)
+    };
+    let (said, stderr) = fetch(None);
+    assert!(said.contains("Fetched 0 compiled crates"), "{said}{stderr}");
+    assert!(
+        stderr.contains("no C and C++ objects for ") && stderr.contains("answered 400"),
+        "{stderr}"
+    );
+    let (said, _) = fetch(Some("json"));
+    let value: serde_json::Value = serde_json::from_str(&said).unwrap();
+    let missed = value["not_fetched"].as_array().unwrap();
+    assert_eq!(missed.len(), 1, "{said}");
+    assert_eq!(missed[0]["kind"], "cc/1", "{said}");
+    // A later phase compiles them, as with no fetch.
+    fake.set_unreachable(true);
+    let mut cmd = b.hushrun(&fake);
+    cmd.env_remove("HUSHRUN_TOKEN")
+        .env_remove("HUSHRUN_BUILD")
+        .args([
+            "run",
+            "build",
+            "--force",
+            "--",
+            "sh",
+            "-c",
+            &compile_script(),
+        ]);
+    let output = cmd.output().unwrap();
+    fake.set_unreachable(false);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(cc_line(&stderr).contains("3 built"), "{stderr}");
+}

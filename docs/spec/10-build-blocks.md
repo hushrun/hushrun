@@ -1432,10 +1432,26 @@ them, and with none it exits naming them all, `HUSHRUN_AGENT` first), sends `ope
 by its id as `hushrun run` names it (B-26: a digest of the repository and the check's name), or
 once naming no check, which the backend answers with the repository's newest manifest for the
 platform, whatever its check (`OpenRequest::check`); an `open` naming a check gets that check's
-manifest only. It downloads what the manifests name that the store lacks, and saves into the store's `prefetched/` the sealed packs, the sealed hints, the
-policy and the rows, with no token and no link, written whole (a new folder renamed in, named for
-no process: two containers sharing a store are both process 1, and neither sees the other's
-processes). It is good for 24 hours from the time it was fetched, read when it is used; the sweep
+manifest only. [ADR 0166] Beside each such `open`, which answers the `rustc/1` manifest, it
+sends one `open` for the manifest alone (as a bake does, B-63) of each other kind a later run here
+could ask for: `go/1` for `GOOS_GOARCH` where the folder is a Go module's and `go env` answers,
+and `cc/1` for the target triple the C compiler (`CC`, else `cc`) names with `-dumpmachine`. An
+`open` of a kind that fails (an older backend that doesn't know the kind, a 5xx, no answer) costs
+that kind only: the fetch keeps the rest, says in one line on stderr which kind and platform it
+didn't fetch and why (`not_fetched` with `--format json`), and exits 0; a run here compiles those
+blocks as it would with no fetch. In shared `observe`, which never reuses a download (B-33), it
+keeps no block of any kind. Of each manifest it downloads what B-30's prefetch would (what the
+store lacks, programs not), every download to its end (ADR 0144). It saves into the store's
+`prefetched/` the sealed packs, the sealed hints, the policy, the rows each with its kind, and the
+`cc/1` manifests (each target triple once, the pairs of every check's, each pair once), with no
+token and no link, in `saved.json` of schema `hushrun.build-prefetched/v2` (a `v1` fetch, from
+before, is read as `rustc/1` rows and no manifest), written whole (a new folder renamed in, named
+for no process: two containers sharing a store are both process 1, and neither sees the other's
+processes). It says what it kept of each kind whose manifests named any block (`Fetched 2 compiled
+crates, 31 Go packages, 3 C and C++ objects (…) and 12 hints …`; with `--format json`, `kinds`,
+each kind asked with its platform, the blocks its manifests `named`, and the `blocks` and `bytes`
+kept). A second fetch replaces the
+first whole, and fetches nothing the store already holds. It is good for 24 hours from the time it was fetched, read when it is used; the sweep
 removes it after, and the folders a fetch that died left once they are an hour old.
 A fetch serves only a later run of the same host, org and repository (the run's backend, as the
 `HUSHRUN_BACKEND` variable, the repository's files or a login name it, and its repository, as
@@ -1443,8 +1459,10 @@ B-26 names it), and only while that backend answered no request of the run: an a
 over a fetch, that the org doesn't share, a 401 or a 403 included, and a run that names no backend
 or no repository, or a fetch that names none, is no match (`saved::Saved::serves`, the one
 definition). Such a run whose store holds a fresh fetch runs a relay from it: the policy as
-saved, each pack linked into the run's `incoming/` and opened when a wrapper brings its key,
-the hints as saved; it uploads nothing, reports nothing and sends no request, and so leaves no
+saved, each pack linked into the run's `incoming/` and opened when a wrapper, Go's cache program
+or the launcher brings its key (a Go module's COMMAND gets Go's cache program, B-39, as in any run
+that shares), the hints as saved, and a C or C++ first key served only where a saved `cc/1`
+manifest of the compile's triple names it, as a live relay serves one (B-60); it uploads nothing, reports nothing and sends no request, and so leaves no
 outbox marker for what it builds and says nothing about uploads (as any run that uploads nothing,
 such as an agent token's in CI). In CI the fetch is
 saved in the job's own store (B-31), which only a GitHub Actions job with an ID token has, so that
@@ -1456,13 +1474,18 @@ run deletes the fetch. A machine where no person is signed in to the fetch's bac
 sandbox (B-25): reuse is on there unless its settings file says `off`, and sharing is the
 org's mode as saved; where one is, that person's settings decide. *Rests on:*
 a sandbox's later phases running the same repository and toolchain as its setup, so the keys
-they compute are the ones the fetch's manifest names; and the packs staying sealed with each
-block's key, so the fetch holds nothing a compile here couldn't make. *Breaks if:* a block the
+they compute are the ones the fetch's manifest names; the packs staying sealed with each
+block's key, so the fetch holds nothing a compile here couldn't make; and every block of every
+kind being checked when it is opened as a live download is (B-28; B-44's checks of a Go archive,
+B-59's of an object), so a fetched block is trusted no more than a downloaded one. *Breaks if:* a block the
 server withdrew after the fetch is reused within its 24 hours, as B-34 allows any run that can
 reach no server; or the org turns sharing off while the backend can't be reached, which a run
 there learns only when it can. A network that refuses the backend with an answer of its own (a
 proxy's 403) counts as the backend's answer, and the fetch then serves nothing: a cost, not a
-wrong block. A sandbox whose later phases have the network and no token gets a 401, and so
+wrong block. A Go or C build that differs from the one the backend's newest manifests name (a
+branch, another `GOFLAGS`, another compiler) asks for keys the fetch doesn't hold: those compile,
+and the rest of the fetch costs only disk. A C build for a triple other than the C compiler's own
+(a cross compile) gets nothing from the fetch. A sandbox whose later phases have the network and no token gets a 401, and so
 nothing from its fetch, for the same reason.
 
 **B-48 GitLab CI, through its ID token.** In a GitLab CI job a credential for build blocks is
@@ -2786,7 +2809,9 @@ comes while that lookup runs waits for it to end; [ADR 0111] so does one that co
 check's `open` or its `go/1` `open` is still under way (Go asks for its first packages as COMMAND
 starts). ADR 0144: no bound on either wait, so that a package the manifest names is reused
 whatever the machine's load. The manifest is taken and its prefetch marked under one lock: a
-fetch that came between the two would find neither, and miss. *Rests on:*
+fetch that came between the two would find neither, and miss. A run that reads a saved fetch
+(B-36) asks no `open` and closes nothing: a Go fetch is answered from the fetch's packs alone, and
+an archive it doesn't hold is a miss at once. *Rests on:*
 the server keeping manifests per repository, check, platform and kind, and taking any kind that
 `is_kind` reads (no server change). *Breaks if:* a check's manifest names other packages than
 its next run asks for: they compile here, a cost and never a wrong block.
@@ -3162,7 +3187,9 @@ of its blocks in the order the launcher logged them, a reuse's as a compile's (e
 its first key and its triple), leaving out a block that stays on the machine (a reuse's reasons
 from the block's record) and CMake's configure checks; a CI job's close, whose credential is its
 own ID token, names its `tied` blocks too, since a later job at the same paths fetches only a key
-a manifest pairs. *Rests on:* the server
+a manifest pairs. A run that reads a saved fetch (B-36) asks no `open` and closes nothing: the
+fetch's `cc/1` manifest of the compile's triple stands for the check's, its hints and packs for
+the server's, and a triple it has none of is answered with nothing at once. *Rests on:* the server
 taking any kind `is_kind` reads and keeping manifests per kind (no server change).
 
 **B-61 What a run says (C).** The launcher's lines go into the run's log beside the wrapper's,

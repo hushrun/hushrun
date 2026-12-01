@@ -511,8 +511,9 @@ pub enum BuildCommand {
     /// How much this machine takes part in the org's shared store of compiled code: on,
     /// observe or off. It can lower the org's shared mode here, never raise it.
     Share(BuildShareArgs),
-    /// Fetch the crates the org's newest build of each check named used (of this repository,
-    /// with none named), so later runs reuse them with no network and no token.
+    /// Fetch the compiled crates, Go packages and C and C++ objects the org's newest build of
+    /// each check named used (of this repository, with none named), so later runs reuse them
+    /// with no network and no token.
     ///
     /// For a sandbox's setup phase, which has the network and a credential. It takes an agent
     /// token in HUSHRUN_AGENT, an agent or a personal token in HUSHRUN_TOKEN, a person's sign-in

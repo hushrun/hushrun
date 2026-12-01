@@ -163,8 +163,8 @@ fails a check: report the check's own result.
 **Across machines.** Where the org shares compiled code through its backend, `hushrun run NAME --
 COMMAND` also reuses what the org's other machines compiled, Go packages among them, through Go's
 `GOCACHEPROG`. `hushrun build share on|observe|off` sets how much this machine takes part, and is
-the person's too. `hushrun build fetch` saves, in a sandbox's setup, what its later phases reuse
-without the network.
+the person's too. `hushrun build fetch` saves, in a sandbox's setup, the compiled crates, Go
+packages and C and C++ objects its later phases reuse without the network.
 
 ## Test files one by one
 

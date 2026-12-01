@@ -773,7 +773,14 @@ fn begin_from_saved(
     let Some(Ok(relay)) = crate::cmd::build_relay::Relay::get_or_start(config) else {
         return Ok(session);
     };
-    match relay.begin_check(&current.folder, None, None, here.env) {
+    // B-36, B-39: a Go module's COMMAND gets Go's cache program, as in any run that shares, so
+    // that the Go packages the fetch kept are served.
+    if !session.go_asked() {
+        let go = go_program(&mut session, here.env);
+        session.set_go(go);
+    }
+    let go = session.go().map(|go| go.platform.clone());
+    match relay.begin_check(&current.folder, None, go, here.env) {
         Ok(share) => {
             if let Err(err) = session.set_share(share) {
                 session.add_line(format!("build: sharing is off for this run: {err}"));
