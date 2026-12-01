@@ -707,10 +707,10 @@ fn script_file(found: Option<&str>, older: &[&str]) -> Option<File> {
     let change = match script_state(found, older) {
         Script::Current | Script::Edited => return None,
         Script::Absent => {
-            "Cursor's install script: pull the baked store and fetch results while Cursor builds the environment"
+            "Cursor's install script: pull the baked store and fetch results while Cursor builds the environment, and record what it did for hushrun doctor"
         }
         Script::Older => {
-            "Cursor's install script: an older copy becomes the one that pulls the baked store and fetches results"
+            "Cursor's install script: an older copy becomes the one that pulls the baked store, fetches results and records what it did for hushrun doctor"
         }
     };
     Some(File {
