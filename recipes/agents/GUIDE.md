@@ -215,8 +215,11 @@ say so instead of trying to sign in, which `HUSHRUN_AGENT` refuses anyway.
 ## Other commands
 
 - `hushrun whoami` says where `hushrun run` records results, with which credential, and who the
-  backend says you are. `hushrun doctor` checks the setup and says what to fix. Both change
-  nothing, and are worth running when results aren't shared and nobody knows why.
+  backend says you are. `hushrun doctor` checks the setup and says what to fix. In a hosted
+  sandbox it also names a toolchain older than the repository asks for, and says whether the
+  platform ran hushrun's setup there: when, for which commit, and what each step did. Both change
+  nothing, and are worth running when results aren't shared, or a session starts cold, and nobody
+  knows why. Tell the person what doctor says the platform's settings need.
 - `hushrun login`, `hushrun logout` and `hushrun token` sign in, sign out and make agent tokens:
   they are the person's. Don't run them unless the person asks.
 - `hushrun flush` sends the results that waited on this machine while the backend was out of

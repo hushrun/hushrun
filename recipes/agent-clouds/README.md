@@ -67,8 +67,10 @@ The hosts to allow, where a platform limits the network: `api.hushrun.com`,
 
 In a sandbox, `hushrun doctor` also says whether the platform ran hushrun's setup there: the
 session-start hook, Cursor's install script and Antigravity's setup script each record what they
-did (`hushrun hook record`), and doctor says when each ran, for which commit, and what each step
-did, or that it never ran and what to check. It names a toolchain older than the repository asks
+did in `setup.json` in hushrun's cache directory (the scripts through `hushrun hook record`, from
+hushrun 0.23.0), and doctor says when each ran, for which commit, and what each step did, or that
+it never ran and what to check. Session-start's run there is also its stamp: a start on the same
+commit within 10 minutes runs no step again. It names a toolchain older than the repository asks
 for (`rust-version`, `rust-toolchain.toml`, `engines.node`, `.nvmrc`, go.mod's `go`) and what to
 put in the environment's setup script, such as `rustup toolchain install stable && rustup default
 stable`.
