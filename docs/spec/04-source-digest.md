@@ -97,8 +97,8 @@ There are two object readers, and both MUST pass the same vectors:
 
 **D-10 git, worktree mode** (`--worktree`). The digest equals the digest of the commit that `git add -A && git commit` would create now:
 
-1. Find the index with `git rev-parse --git-path index`. This works in linked worktrees and submodules, where `.git` is a file.
-2. Copy it to a temporary file. If the repository uses a split index (`core.splitIndex`), create the temporary index with `git read-tree HEAD` instead (slower: every file is re-hashed).
+1. Find the index with `git rev-parse --git-path index`. This works in linked worktrees and submodules, where `.git` is a file. The same `git rev-parse`, with `--shared-index-path`, says whether the index is split: every `hushrun run` digests the worktree, so it starts git once for both.
+2. Copy it to a temporary file. If the index is split (`--shared-index-path` names a shared index, as `core.splitIndex` or `git update-index --split-index` make it), create the temporary index with `git read-tree HEAD` instead, or `git read-tree --empty` when HEAD is unborn (slower: every file is re-hashed).
 3. Run `git add -A` and `git write-tree` with `GIT_INDEX_FILE` pointing at the temporary index.
 4. Hash the resulting tree as in D-9.
 

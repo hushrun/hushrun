@@ -15,6 +15,13 @@ codes, environment variables, event formats, the ledger layout) are listed first
   off: HUSHRUN_BACKEND is empty`. `-q`, and a run inside another such as a bake's, stay quiet. An
   empty `HUSHRUN_BACKEND` still means off, not unset: to keep results on this machine only, unset
   it.
+- **A run starts git fewer times** (D-10). The worktree digest every `hushrun run` makes, before
+  the command and again after it, asked git three times before `git add -A`: for the index, for
+  `core.splitIndex`, and for HEAD. It now asks once, `git rev-parse --git-path index
+  --shared-index-path`, which also tells an index that is split without `core.splitIndex`, and
+  reads HEAD only for a split index. The check after the command no longer asks git for the
+  `origin` remote, which only the record needs. That is five fewer git processes for a check
+  that runs and two fewer for a skip, about 10 ms each on macOS.
 
 ## [0.22.0] - 2026-11-30
 
