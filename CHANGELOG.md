@@ -122,7 +122,9 @@ codes, environment variables, event formats, the ledger layout) are listed first
   `hushrun login` or `HUSHRUN_TOKEN`. doctor's `credential` line is a warning when a named
   backend gets nothing, and `shared` is no longer `ok` when the server refused this sandbox:
   doctor, `whoami`, `ready` and `hook session-start` read one answer to whether results are
-  shared. doctor says `Cursor cloud agents' sandbox`.
+  shared, and with results off its `credential` and `shared` lines say why. doctor says `Cursor
+  cloud agents' sandbox`. `hushrun init`'s plan in a hosted sandbox names the credential in the
+  same words, and says `What only a person can do, in Cursor cloud agents' settings`.
 - **The agent cloud probe asks a host under `*.r2.cloudflarestorage.com`**
   (`scripts/agent-cloud-probe.sh`), which the allowlist's wildcard covers, instead of the apex,
   which it doesn't, and says that an HTTP status or a TLS handshake failure from it means the
