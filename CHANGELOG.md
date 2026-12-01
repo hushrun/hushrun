@@ -6,6 +6,21 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Added
+
+- **The init plan's JSON gives the documentation a person could leave out of one scope**
+  ([ADR 0171](docs/adr/0171-documentation-a-person-leaves-out-of-one-scope.md), C-15): the one
+  scope's entry of `hushrun.init-plan/v1` gains `leaveOut`, the root's Markdown files and
+  `docs/**` that nothing init can read names or runs, as `exclude` patterns. New contract: the
+  `leaveOut` field.
+- **init proposes leaving documentation out of one scope, and writes none of it** (ADR 0171,
+  C-15): where init keeps a repository in one scope, its plan lists those files with the
+  `hushrun.yaml` lines of a scope that leaves them out, so that a change to only the README can
+  skip every check. A file any tracked file names (`include_str!("../README.md")`, a build script's
+  `read_dir("docs/…")`) stays in, and nothing is proposed in a repository that runs a tool that
+  reads Markdown without naming it, such as dprint, Prettier, markdownlint, typos, lychee, mdBook
+  or pre-commit. init can't see a test that reads every file, so a person decides.
+
 ### Changed
 
 - **`hushrun build fetch --format json` says what it kept of each kind** (B-36): `kinds` lists

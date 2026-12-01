@@ -46,7 +46,7 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
         "schema": SCHEMA,
         "tool": format!("hushrun {}", env!("CARGO_PKG_VERSION")),
         "repository": look.repository,
-        "scopes": scopes(&look.proposal.layout),
+        "scopes": scopes(&look.proposal.layout, &look.leave_out),
         "scripts": package_scripts(look),
         "jobs": jobs(look, &written),
         "suggestions": suggested(look),
@@ -62,8 +62,12 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
     plan
 }
 
-fn scopes(layout: &Layout) -> Value {
+/// \[ADR 0171\] `leave_out` is the documentation a person could leave out of the one scope.
+fn scopes(layout: &Layout, leave_out: &[String]) -> Value {
     match layout {
+        Layout::One(why) if !leave_out.is_empty() => {
+            json!([{"name": "default", "why": why, "leaveOut": leave_out}])
+        }
         Layout::One(why) => json!([{"name": "default", "why": why}]),
         Layout::Projects(projects) => projects
             .iter()

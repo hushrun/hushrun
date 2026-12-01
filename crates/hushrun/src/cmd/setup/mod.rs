@@ -18,6 +18,7 @@ mod caches;
 mod cargo;
 pub(crate) mod checks;
 mod diff;
+mod docs;
 mod expansions;
 mod json;
 mod ledger;
@@ -444,6 +445,10 @@ struct Look {
     jest_line: Option<String>,
     /// \[C-38\] Some check of hushrun.yaml has `tests` on (`observe` or `reuse`).
     tests_on: bool,
+    /// \[ADR 0171\] What a person could leave out of the one scope: the documentation nothing
+    /// init can read names or runs, as `exclude` patterns. Empty where hushrun.yaml has scopes, a
+    /// deploy or artifacts, which init doesn't change, or where init splits the repository.
+    leave_out: Vec<String>,
 }
 
 /// The scripts each CI job starts, by its file's index and its id.
@@ -628,7 +633,20 @@ impl Look {
             job_runs: BTreeMap::new(),
             turbo_runs: BTreeMap::new(),
             turbo: turbo::Edit::None,
+            leave_out: Vec::new(),
         };
+        // \[ADR 0171\] A repository of one scope, whose hushrun.yaml has none of its own.
+        let theirs = policy.as_ref().is_some_and(|policy| {
+            policy.text.lines().any(|line| line.starts_with("scopes:"))
+                || policy.deploys()
+                || !policy.artifacts.is_empty()
+        });
+        if matches!(look.proposal.layout, projects::Layout::One(_))
+            && !theirs
+            && !look.unreadable_policy
+        {
+            look.leave_out = docs::left_out(root);
+        }
         look.scope_scripts();
         (look.job_runs, look.turbo_runs) = look.job_runs_of();
         look.turbo = look.turbo_edit();
@@ -1186,6 +1204,9 @@ struct Plan {
     suggestions: Vec<String>,
     /// Why the repository keeps one scope, when that isn't the obvious.
     one_scope: Option<String>,
+    /// \[ADR 0171\] The documentation a person could leave out of the one scope, as `exclude`
+    /// patterns, which the plan lists with the lines to use and init never writes.
+    leave_out: Vec<String>,
     /// The repository init connects and gets a ledger for, in the org of `org`.
     repository: Option<String>,
     /// The org the backend's URL names, when it does.
@@ -1565,6 +1586,7 @@ impl Plan {
             left_in_ci: Vec::new(),
             suggestions: suggestion_lines(look),
             one_scope: None,
+            leave_out: Vec::new(),
             // Nothing of an org's for a repository that names none.
             repository: look.repository.clone().filter(|_| backend.is_some()),
             org: backend.and_then(hosted::org_of),
@@ -1688,7 +1710,10 @@ impl Plan {
         if in_ci || (wraps && scripts_wrap) {
             match &look.proposal.layout {
                 projects::Layout::Projects(found) => plan.setup.projects.clone_from(found),
-                projects::Layout::One(why) => plan.one_scope.clone_from(why),
+                projects::Layout::One(why) => {
+                    plan.one_scope.clone_from(why);
+                    plan.leave_out.clone_from(&look.leave_out);
+                }
                 projects::Layout::Declared(_) => {}
             }
         }
@@ -2049,6 +2074,7 @@ impl Plan {
         notes.extend(self.bake_notes.iter().cloned());
         notes.extend(self.fans.iter().cloned());
         notes.extend(self.one_scope.as_ref().map(|why| one_scope_line(why)));
+        notes.extend(self.leave_out_text());
         notes.extend(
             self.manual
                 .iter()
@@ -2096,6 +2122,21 @@ impl Plan {
                 .collect(),
             notes,
         }
+    }
+
+    /// \[ADR 0171\] What the plan says of the documentation a person could leave out of the one
+    /// scope, with the lines to use: in hushrun.yaml as it is or as init writes it, else in a new
+    /// one that names the repository.
+    fn leave_out_text(&self) -> Option<String> {
+        if self.leave_out.is_empty() {
+            return None;
+        }
+        let written = !self.setup.is_empty() && self.written_repository.is_some();
+        let new = match self.root.join(POLICY_FILE).exists() || written {
+            true => None,
+            false => Some(self.written_repository.as_deref()?),
+        };
+        Some(docs::text(&self.leave_out, new))
     }
 
     fn print(&self) {
@@ -2162,6 +2203,9 @@ impl Plan {
         }
         if let Some(why) = &self.one_scope {
             println!("\n{}", one_scope_line(why));
+        }
+        if let Some(text) = self.leave_out_text() {
+            println!("\n{text}");
         }
         if !self.left.is_empty() {
             println!("\nIt leaves these scripts as they are:");

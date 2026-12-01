@@ -6351,6 +6351,44 @@ fn the_text_says_why_a_program_may_change() {
     );
 }
 
+/// \[ADR 0171\] The text proposes the documentation nothing names, with the lines of a new
+/// hushrun.yaml where init writes none, and writes none of it.
+// covers: C-15
+#[cfg(unix)]
+#[test]
+fn the_text_proposes_the_docs_to_leave_out_and_writes_none() {
+    let (_server, fake) = Fake::start(true);
+    let r = Repo::new(&[
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        ("README.md", "# shop\n"),
+        (
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: cargo test --workspace\n",
+        ),
+    ]);
+    let dry = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}", dry.stderr);
+    assert!(
+        dry.stdout.contains(concat!(
+            "\nNothing init can read names or runs README.md, but a change to only those runs every check. init doesn't leave them out itself: it can't see a check that reads files it doesn't name, such as a test that reads every file of the repository. If none does, leave them out with this in a new hushrun.yaml:\n",
+            "  version: 1\n",
+            "  repository: github.com/acme/shop\n",
+            "  scopes:\n",
+            "    code:\n",
+            "      include: [\"**\"]\n",
+            "      exclude: [\"README.md\"]\n",
+        )),
+        "{}",
+        dry.stdout
+    );
+    let out = ran(
+        r.hushrun(&fake),
+        &["init", "--local", "--yes", "--no-browser", "--no-run"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(!r.repo.join("hushrun.yaml").exists(), "{}", out.stdout);
+}
+
 // ---ADR 0050: what a tool's own remote cache keeps --------------------------------------------
 
 /// Why init leaves what runs through Turborepo, once its remote cache is set up.

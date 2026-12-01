@@ -23,7 +23,8 @@
           "dir": {"description": "A project's directory, relative to the root; empty for the root.", "type": "string"},
           "include": {"type": "array", "items": {"type": "string"}},
           "exclude": {"type": "array", "items": {"type": "string"}},
-          "external": {"description": "What the project builds against outside the repository.", "type": "array", "items": {"type": "string"}}
+          "external": {"description": "What the project builds against outside the repository.", "type": "array", "items": {"type": "string"}},
+          "leaveOut": {"description": "(ADR 0171) For the one scope: the documentation nothing init can read names or runs, as `exclude` patterns (each of the root's Markdown files by name, and `docs/**`), which a person could leave out of it with a scope of their own in hushrun.yaml. init writes none of it: it can't see a check that reads files it doesn't name, such as a test that reads every file. The notes give the lines to use.", "type": "array", "items": {"type": "string"}}
         }
       }
     },
