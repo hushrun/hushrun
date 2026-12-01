@@ -11,14 +11,14 @@
 Preparing a benchmark of hushrun 0.22.0 in hosted agent sandboxes (Claude Code on the web, Cursor's
 cloud agents, Antigravity's Remote Agents) found two gaps in `hushrun init --agent-clouds`:
 
-1. **A pin too old for the files** (G5). The hooks init writes start hushrun as
+1. **A pin too old for the files**. The hooks init writes start hushrun as
    `npx --no-install hushrun …` when package.json holds it, so in a sandbox they run the
    repository's own hushrun, not the one that ran init. A repository pinning `"hushrun": "^0.15.0"`
    (the real case) gets hooks from a newer global hushrun that run `hook session-start` (0.20.0),
    pull the package store from it (0.22.0) or answer in Antigravity's format (0.22.0), none of
    which 0.15 has. Each hook ends `|| true`, so nothing fails and nothing is said either: the
    session starts cold, and no one knows why.
-2. **An agent asked to "set hushrun up" may not find `--agent-clouds`** (G13). ADR 0142 writes a
+2. **An agent asked to "set hushrun up" may not find `--agent-clouds`**. ADR 0142 writes a
    cloud's files only for the clouds the flag names: a repository's own `.claude/settings.json` is
    no sign the team wants hooks, and a terminal prompt broke scripted answers. Only a person at a
    terminal was told how to name them. An agent runs init with `--yes` and no terminal, so it was
