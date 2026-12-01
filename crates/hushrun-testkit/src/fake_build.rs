@@ -153,6 +153,8 @@ struct State {
     hints: BTreeMap<Hex32, Vec<Vec<u8>>>,
     suspended: BTreeSet<Hex32>,
     opens: Vec<OpenRequest>,
+    /// Kinds `open` refuses with 400, as a server that doesn't know them would.
+    unknown_kinds: BTreeSet<String>,
     /// The manifests kept, newest last: each close's, and those a test seeded.
     manifests: Vec<Kept>,
     closes: Vec<CloseRequest>,
@@ -281,6 +283,7 @@ impl FakeBuild {
             hints: BTreeMap::new(),
             suspended: BTreeSet::new(),
             opens: Vec::new(),
+            unknown_kinds: BTreeSet::new(),
             manifests: Vec::new(),
             closes: Vec::new(),
             reports: Vec::new(),
@@ -497,6 +500,12 @@ impl FakeBuild {
             answer: Value::String(word.to_string()),
             times,
         });
+    }
+
+    /// Answers every `open` of kind `kind` (`go/1`) with 400, as a server that doesn't know the
+    /// kind would.
+    pub fn refuse_kind(&self, kind: &str) {
+        self.state().unknown_kinds.insert(kind.to_string());
     }
 
     /// Pauses every request of `route` by `pause` before it is answered.
@@ -963,6 +972,9 @@ fn handle(shared: &Mutex<State>, request: Request) -> Reply {
         _ if !state.sharing => error(404, "not_found", "no such endpoint"),
         _ if request.method != "POST" => error(405, "method_not_allowed", "POST only"),
         route::OPEN => match serde_json::from_slice::<OpenRequest>(&request.body) {
+            Ok(open) if state.unknown_kinds.contains(&open.kind) => {
+                error(400, "invalid", "unknown kind")
+            }
             Ok(open) => {
                 let mut policy = state.policy.clone();
                 (policy.manifest, policy.manifest_commit) = manifest_for(&state.manifests, &open);

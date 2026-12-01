@@ -6,6 +6,8 @@
 - **Amends:** [0161](0161-a-session-start-that-warms-and-tells.md) (as amended by
   [0163](0163-a-package-store-pulled-into-a-sandbox.md)) and
   [0143](0143-a-baked-store-pulled-into-a-fixed-sandbox.md)
+- **Amended by:** [0167](0167-doctor-says-what-a-sandbox-lacks-and-what-its-setup-did.md)
+  (session-start's stamp is its run in the setup record)
 
 ## Context
 

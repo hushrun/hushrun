@@ -14,7 +14,7 @@ use crate::cmd::token::{now, when};
 use crate::exit::{CmdResult, Exit};
 use crate::hosted;
 use crate::output::{self, Format};
-use crate::results::{Backend, Credential, Local, NamedBy, Place, Selection};
+use crate::results::{Backend, Credential, Local, NamedBy, Place, Selection, Shared};
 
 /// \[ADR 0046\] What takes signing in's place where an agent is set: it refuses.
 const AGENT_UNREADABLE: &str = "HUSHRUN_AGENT can't be read, and only it speaks for an agent";
@@ -30,6 +30,9 @@ pub(crate) struct Identity {
     /// Why `GET {base}/v0` failed, and whether the server refused the credential (rather than
     /// being out of reach).
     pub error: Option<(String, bool)>,
+    /// Whether results are shared here, as [`Backend::shared`] says after that request; `None`
+    /// when they are off.
+    pub shared: Option<Shared>,
 }
 
 impl Identity {
@@ -44,6 +47,7 @@ impl Identity {
                     off: Some(off.reason().to_string()),
                     info: None,
                     error: None,
+                    shared: None,
                 };
             }
             Err(err) => {
@@ -52,6 +56,7 @@ impl Identity {
                     off: Some(format!("{err:#}")),
                     info: None,
                     error: None,
+                    shared: None,
                 };
             }
         };
@@ -67,6 +72,7 @@ impl Identity {
             off: None,
             info,
             error,
+            shared: Some(backend.shared()),
         }
     }
 
@@ -105,6 +111,9 @@ impl Identity {
         };
         if let Some((error, _)) = &self.error {
             return (false, error.clone());
+        }
+        if let Some(Shared::No(why)) = &self.shared {
+            return (false, format!("{base}: nothing is shared: {why}"));
         }
         let info = self.info.as_ref().cloned().unwrap_or_default();
         let mut line = format!(
@@ -203,17 +212,38 @@ fn text(identity: &Identity, now: i64) -> String {
                 "backend",
                 format!("this machine only, in {}", dir.display()),
             );
+            let env = hushrun_ci::Env::from_process();
             line(
                 "share",
-                match (hushrun_ci::Env::from_process().agent_set(), local) {
+                match (env.agent_set(), local) {
                     (true, _) => AGENT_UNREADABLE.to_string(),
+                    // \[ADR 0141\] An agent in a hosted sandbox doesn't sign in: its platform's
+                    // credential, in its words (C-141).
+                    (
+                        false,
+                        Local::SignedOut {
+                            base,
+                            no_credential,
+                            ..
+                        },
+                    ) if crate::results::hosted_sandbox(&env).is_some() => format!(
+                        "this repository shares results at {base}: {}",
+                        no_credential.clone().unwrap_or_else(|| {
+                            crate::results::sandbox_no_credential(&env, None).unwrap_or_default()
+                        })
+                    ),
                     // \[ADR 0067\] The repository names one, and nobody here is signed in to it.
                     (false, Local::SignedOut { base, .. }) => {
                         format!("this repository shares results at {base}: sign in with hushrun login")
                     }
-                    (false, Local::Unnamed) => {
-                        "run hushrun init to share results with CI and teammates, or sign in with hushrun login".to_string()
-                    }
+                    (false, Local::Unnamed) => match crate::results::hosted_sandbox(&env)
+                        .and_then(hushrun_ci::platforms::credential)
+                    {
+                        Some(how) => format!(
+                            "nothing names a backend: hushrun init shares results with CI and teammates, and {how}"
+                        ),
+                        None => "run hushrun init to share results with CI and teammates, or sign in with hushrun login".to_string(),
+                    },
                 },
             );
             return out;
@@ -234,7 +264,15 @@ fn text(identity: &Identity, now: i64) -> String {
         Credential::Nothing if hushrun_ci::Env::from_process().agent_set() => {
             format!("none: {AGENT_UNREADABLE}")
         }
-        Credential::Nothing => "none: sign in with hushrun login, or set HUSHRUN_TOKEN".to_string(),
+        // \[ADR 0141\] In a hosted sandbox, what was tried and the platform's credential (C-141).
+        Credential::Nothing => match &identity.shared {
+            Some(Shared::No(why))
+                if crate::results::hosted_sandbox(&hushrun_ci::Env::from_process()).is_some() =>
+            {
+                format!("none: {why}")
+            }
+            _ => "none: sign in with hushrun login, or set HUSHRUN_TOKEN".to_string(),
+        },
         other => describe(other),
     };
     line("token", token);

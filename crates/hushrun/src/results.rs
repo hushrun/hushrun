@@ -546,6 +546,10 @@ struct Server {
     named_by: NamedBy,
     /// What goes with its requests.
     credential: Credential,
+    /// \[ADR 0141\] With no credential, in a hosted sandbox: what lines say in the platform's
+    /// words ([`sandbox_no_credential`]), what was tried included, in place of the server's
+    /// "sign in" (C-141, C-142).
+    no_credential: Option<String>,
     /// `HUSHRUN_TOKEN` is set, and this backend doesn't get it.
     withheld: bool,
     /// Why the server last refused a request, when it was for the caller (401, 403) or for
@@ -718,7 +722,12 @@ pub enum Local {
     Unnamed,
     /// The repository's files name `base`, `named_by` package.json or hushrun.yaml, and nothing
     /// here signs in to it: no login for it, no token that goes there, no ID token, outside CI.
-    SignedOut { base: String, named_by: NamedBy },
+    /// \[ADR 0141\] In a hosted sandbox, what lines say of it in the platform's words.
+    SignedOut {
+        base: String,
+        named_by: NamedBy,
+        no_credential: Option<String>,
+    },
 }
 
 impl Local {
@@ -841,16 +850,58 @@ fn hushrun_shaped(token: &str) -> bool {
 
 /// \[ADR 0141\] The saved session for `url`'s origin, good now; in a Cursor cloud agent's sandbox,
 /// one it gets now, with Cursor's ID token, when none is saved and `trusted`: the backend is on
-/// hushrun's host or the environment named it (C-142).
-fn saved_session(env: &Env, url: &LedgerUrl, trusted: bool) -> Option<crate::session::Session> {
+/// hushrun's host or the environment named it (C-142). An error says why the one it asked for
+/// wasn't had.
+fn saved_session(
+    env: &Env,
+    url: &LedgerUrl,
+    trusted: bool,
+) -> Result<Option<crate::session::Session>, crate::session::NoSession> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
-    crate::session::load_for(&crate::credentials::origin(url), now).or_else(|| {
-        trusted
-            .then(|| crate::session::for_cursor(env, url, now))
-            .flatten()
+    match crate::session::load_for(&crate::credentials::origin(url), now) {
+        Some(session) => Ok(Some(session)),
+        None if trusted => crate::session::for_cursor(env, url, now),
+        None => Ok(None),
+    }
+}
+
+/// \[ADR 0141\] The hosted platform's sandbox this runs in (C-140): a platform row, never an
+/// agent's on someone's machine.
+pub fn hosted_sandbox(env: &Env) -> Option<&'static hushrun_ci::platforms::Platform> {
+    hushrun_ci::sandbox(env).filter(|p| p.kind == hushrun_ci::platforms::Kind::Platform)
+}
+
+/// \[ADR 0141\] What a line says of a hosted sandbox with no credential for a server, in the
+/// platform's words (C-141): what was tried and what came of it (`tried`, such as Cursor's ID
+/// token and the server's answer, whose words say what to do), else where that platform's
+/// credential comes from. Never `hushrun login` nor `HUSHRUN_TOKEN`: an agent there can't sign
+/// in, and its platform's credential is another. `None` outside a hosted platform's sandbox.
+pub fn sandbox_no_credential(
+    env: &Env,
+    tried: Option<&crate::session::NoSession>,
+) -> Option<String> {
+    let how = hushrun_ci::platforms::credential(hosted_sandbox(env)?)?;
+    Some(match tried {
+        Some(tried) if tried.answered => tried.why.clone(),
+        Some(tried) => format!("{}; {how}", tried.why),
+        None => format!("this sandbox has no credential for it: {how}"),
     })
+}
+
+/// Whether results are shared here: the one answer doctor's `shared` and `results` lines,
+/// `whoami`, `ready`'s note and the session-start hook give (C-17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shared {
+    /// A server, with a credential it hasn't refused: results go there, and passes there skip
+    /// checks here.
+    Yes,
+    /// A server that gets no credential from here, or refused this one (401, 403): nothing is
+    /// shared, for this reason.
+    No(String),
+    /// This machine's directory: nothing is shared.
+    Local,
 }
 
 /// Where this machine keeps its results, `<cache dir>/results` (C-11), whether or not a backend
@@ -890,12 +941,16 @@ impl Backend {
                 && !env.agent_set()
                 && matches!(&server.store, Store::Server(s) if s.signed_out());
             if let (true, Some(dir)) = (signed_out, local_directory()) {
-                let base = match &server.store {
-                    Store::Server(s) => s.base.clone(),
-                    Store::File(..) => url,
+                let (base, no_credential) = match server.store {
+                    Store::Server(s) => (s.base, s.no_credential),
+                    Store::File(..) => (url, None),
                 };
-                return Backend::directory(dir, Local::SignedOut { base, named_by })
-                    .map(Selection::On);
+                let local = Local::SignedOut {
+                    base,
+                    named_by,
+                    no_credential,
+                };
+                return Backend::directory(dir, local).map(Selection::On);
             }
             return Ok(Selection::On(server));
         }
@@ -1001,6 +1056,8 @@ impl Backend {
         let id_token_first = in_github && oidc.is_some();
         let withheld = given.is_some() && !sends && !id_token_first;
         let mut signed_in_machine = None;
+        // \[ADR 0141\] Why the session a Cursor cloud agent asked for wasn't had (C-142).
+        let mut no_session = None;
         let (token, mut credential) = match given.filter(|_| sends && !id_token_first) {
             Some(token) if env.agent().is_some() => (Some(token), Credential::Agent),
             Some(token) if crate::session::is_session_token(&token) => {
@@ -1033,8 +1090,14 @@ impl Backend {
                     let trusted = matches!(named_by, NamedBy::Environment | NamedBy::Agent)
                         || crate::credentials::origin(&url) == hosted::origin();
                     match saved_session(&env, &url, trusted) {
-                        Some(session) => (Some(session.token), Credential::Session { saved: true }),
-                        None => (None, Credential::Nothing),
+                        Ok(Some(session)) => {
+                            (Some(session.token), Credential::Session { saved: true })
+                        }
+                        Ok(None) => (None, Credential::Nothing),
+                        Err(why) => {
+                            no_session = Some(why);
+                            (None, Credential::Nothing)
+                        }
                     }
                 }
             },
@@ -1059,6 +1122,9 @@ impl Backend {
         let reads_as = (credential == Credential::Nothing)
             .then(|| hushrun_ci::github::asks_as(&env))
             .flatten();
+        let no_credential = (credential == Credential::Nothing)
+            .then(|| sandbox_no_credential(&env, no_session.as_ref()))
+            .flatten();
         let options = Options {
             budget: Some(SERVER_BUDGET),
             token: token.clone().map(Secret::new),
@@ -1071,6 +1137,7 @@ impl Backend {
                 base: url.to_string(),
                 named_by,
                 credential,
+                no_credential,
                 withheld,
                 refusal: RefCell::new(None),
                 token,
@@ -1155,6 +1222,29 @@ impl Backend {
         }
     }
 
+    /// Whether results are shared here, the one definition every command reads (C-17): with a
+    /// server, unless it refused this run's credential (401, 403, a machine it wants), or gets
+    /// none from here; never from this machine's directory.
+    pub fn shared(&self) -> Shared {
+        let Store::Server(server) = &self.store else {
+            return Shared::Local;
+        };
+        if let Some(Refusal::NoToken(why) | Refusal::Credential(why) | Refusal::Machine(why)) =
+            server.refusal.borrow().as_ref()
+        {
+            return Shared::No(why.clone());
+        }
+        if server.credential == Credential::Nothing && server.gitlab_id_token().is_none() {
+            return Shared::No(
+                server
+                    .no_credential
+                    .clone()
+                    .unwrap_or_else(|| "requests carry no token".to_string()),
+            );
+        }
+        Shared::Yes
+    }
+
     /// The credential a server backend's requests carry.
     pub fn credential(&self) -> Option<&Credential> {
         match &self.store {
@@ -1172,7 +1262,9 @@ impl Backend {
             // \[ADR 0067\] The repository names a backend that nobody here signed in to.
             Store::File(_, _, local) => matches!(local, Local::SignedOut { .. }),
         };
-        named_here && !Env::from_process().agent_set()
+        // \[ADR 0141\] Nor does an agent in a hosted sandbox sign in (C-141).
+        let env = Env::from_process();
+        named_here && !env.agent_set() && hosted_sandbox(&env).is_none()
     }
 
     /// `GET {base}/v0`: the org, who the credential is to it, and, for an agent token, the
@@ -2457,6 +2549,14 @@ impl Server {
             error_code(body).as_deref(),
             Some("machine_required" | "machine_unknown")
         );
+        // \[ADR 0141\] A hosted sandbox's agent can't sign in: the platform's words, not the
+        // server's (C-141).
+        if let (401, Credential::Nothing, Some(words)) =
+            (status, &self.credential, &self.no_credential)
+        {
+            *self.refusal.borrow_mut() = Some(Refusal::NoToken(words.clone()));
+            return anyhow!("{}: {what}: {status}: {words}", self.base);
+        }
         let kind = match status {
             401 if self.credential == Credential::Nothing => Some(Refusal::NoToken(why())),
             // \[ADR 0141\] The network was to add the credential, and didn't: not set up (C-141).

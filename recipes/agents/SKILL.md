@@ -3,7 +3,7 @@ name: hushrun
 description: Use before every git push in a repository that uses hushrun, when hushrun's pre-push hook refuses a push, when a line starts with "hushrun:", and when asked to set hushrun up. hushrun skips a check that this exact code already passed, here and, once the repository shares its results, in CI, so running checks here first means CI doesn't run them again.
 compatibility: hushrun 0.11.0 or newer for `hushrun guide`, 0.14.0 or newer for `hushrun build`; everything else here works with any hushrun.
 metadata:
-  hushrun-skill: "4"
+  hushrun-skill: "5"
 ---
 
 # hushrun
@@ -88,6 +88,11 @@ When a person asks you to add hushrun to a repository, run `npx hushrun init --y
 It prints a sign-in link and a code: show both to the person and wait, since only they can approve
 it. Then show them the diff. `hushrun guide` covers the rest, such as setting up with no account,
 a person in several organizations, and sandboxes with no browser.
+
+init writes a hosted agent platform's hooks only for the platforms `--agent-clouds` names, such as
+`npx hushrun init --yes --agent-clouds claude-code`. Run in such a platform's sandbox, init's plan
+names it and prints that command. What it lists after, the allowed hosts, the credential and the
+setup script in the platform's settings, only a person can do: tell them, word for word.
 
 ## Never
 

@@ -3,6 +3,8 @@
 - **Status:** proposed; phases 1 to 3 are built (local reuse, the run memo, sharing through the relay)
 - **Date:** 2026-11-18
 - **Rules:** B-50 to B-62 (draft); B-13, B-14, B-15, B-22, B-25 to B-34 read for C and C++
+- **Amended by:** [0166](0166-a-sandboxs-fetch-of-go-packages-and-c-objects.md): `hushrun build
+  fetch` fetches Go packages and C and C++ objects too
 
 ## Context
 

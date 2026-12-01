@@ -1,6 +1,8 @@
 # 0050. init reads what CI runs, wherever it is written
 
 - **Status:** accepted
+- **Amended by:** [0169](0169-a-program-ci-fills-in-from-env.md) (a program CI fills in from
+  its env, and the lines init could also wrap)
 - **Date:** 2026-11-05
 - **Rules:** C-10, C-14, C-15, C-22
 - **Amends:** [0037](0037-any-language-from-cis-own-files.md): items 1, 2, 3 and 6, its reading rules

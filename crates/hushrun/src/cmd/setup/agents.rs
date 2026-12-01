@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use hushrun_ci::platforms::{Kind, Platform};
+
 use crate::skill::{self, State};
 
 /// The skill.
@@ -40,7 +42,7 @@ pub enum Cloud {
 }
 
 impl Cloud {
-    const ALL: [Cloud; 8] = [
+    pub const ALL: [Cloud; 8] = [
         Cloud::ClaudeCode,
         Cloud::Cursor,
         Cloud::Copilot,
@@ -67,6 +69,271 @@ impl Cloud {
 
     fn parse(word: &str) -> Option<Cloud> {
         Cloud::ALL.into_iter().find(|cloud| cloud.word() == word)
+    }
+
+    /// \[ADR 0168\] The files init writes for it, from the repository's root: where its hooks
+    /// are.
+    pub fn paths(self) -> &'static [&'static str] {
+        match self {
+            Cloud::ClaudeCode => &[".claude/settings.json"],
+            Cloud::Cursor => &[
+                ".cursor/hooks.json",
+                CURSOR_SCRIPT,
+                ".cursor/environment.json",
+            ],
+            Cloud::Copilot => &[
+                ".github/hooks/hushrun.json",
+                ".github/workflows/copilot-setup-steps.yml",
+            ],
+            Cloud::Devcontainer => &[".devcontainer/devcontainer.json"],
+            Cloud::Antigravity => &[ANTIGRAVITY_HOOKS],
+            Cloud::Codex | Cloud::Jules | Cloud::Devin => &[],
+        }
+    }
+
+    /// \[ADR 0168\] The cloud of a hosted platform of C-140's table, by its id.
+    pub fn of_platform(id: &str) -> Option<Cloud> {
+        Some(match id {
+            "claude-code-web" => Cloud::ClaudeCode,
+            "cursor-cloud" => Cloud::Cursor,
+            "copilot-cloud" => Cloud::Copilot,
+            "codex-cloud" => Cloud::Codex,
+            "antigravity-remote" => Cloud::Antigravity,
+            _ => return None,
+        })
+    }
+}
+
+/// \[ADR 0168\] A command an agent cloud's files start through npx, so with the repository's own
+/// hushrun, and the first release that does what they start it for (C-145). This one table says
+/// it: init reads it to check the repository's pin, and so does `hushrun doctor`. A row's command
+/// is what follows `npx --no-install hushrun ` in the file; a command can have more than one row,
+/// each for something it does.
+#[derive(Debug)]
+pub struct Need {
+    pub starts: &'static str,
+    /// The first release that has it.
+    pub since: &'static str,
+    /// What for, as a line says it after `which needs hushrun <since> or later`.
+    pub what: &'static str,
+}
+
+impl Need {
+    pub fn version(&self) -> semver::Version {
+        semver::Version::parse(self.since).expect("NEEDS holds versions")
+    }
+
+    /// What a line says of it in the file at `path`.
+    pub fn started_by(&self, path: &str) -> String {
+        format!(
+            "{path} starts `hushrun {}`, which needs hushrun {} or later {}",
+            self.starts, self.since, self.what
+        )
+    }
+}
+
+/// \[ADR 0168\] Each row of it: the release where the command, or what it does there, came.
+pub const NEEDS: &[Need] = &[
+    Need {
+        starts: "flush",
+        since: "0.20.0",
+        what: "to send what a session passed",
+    },
+    Need {
+        starts: "login --session",
+        since: "0.20.0",
+        what: "to make the agent's session",
+    },
+    Need {
+        starts: "build pull",
+        since: "0.20.0",
+        what: "to pull the baked store",
+    },
+    Need {
+        starts: "hook session-start",
+        since: "0.20.0",
+        what: "to warm a cloud session and tell the agent what passed",
+    },
+    Need {
+        starts: "hook session-start",
+        since: "0.22.0",
+        what: "to pull the package store there too",
+    },
+    Need {
+        starts: "hook session-start --format antigravity",
+        since: "0.22.0",
+        what: "to answer in Antigravity's format",
+    },
+    Need {
+        starts: "hook stop",
+        since: "0.22.0",
+        what: "to send what an agent passed when it is idle",
+    },
+];
+
+/// \[ADR 0168\] The rows of [`NEEDS`] that `text` starts through npx.
+fn needs_of(text: &str) -> impl Iterator<Item = &'static Need> + '_ {
+    NEEDS
+        .iter()
+        .filter(move |need| text.contains(&format!("{} {}", runner(true), need.starts)))
+}
+
+/// \[ADR 0168\] Each file of `clouds` that starts hushrun through npx, as `planned` leaves it in
+/// `root` (the plan's text, else the file's), with the newest row of [`NEEDS`] it starts.
+pub fn needs(root: &Path, clouds: &[Cloud], planned: &[File]) -> Vec<(String, &'static Need)> {
+    let mut found = Vec::new();
+    for path in clouds.iter().flat_map(|cloud| cloud.paths()) {
+        let text = match planned.iter().find(|file| file.path == *path) {
+            Some(file) => file.text.clone(),
+            None => match std::fs::read_to_string(root.join(path)) {
+                Ok(text) => text,
+                Err(_) => continue,
+            },
+        };
+        let rows: Vec<&'static Need> = needs_of(&text).collect();
+        if let Some(need) = newest_of(rows.iter().copied()) {
+            found.push(((*path).to_string(), need));
+        }
+    }
+    found
+}
+
+/// The newest of `needs`: of rows as new, the one whose command is the most exact, then the first.
+pub fn newest<'a>(needs: &'a [(String, &'static Need)]) -> Option<&'a (String, &'static Need)> {
+    needs
+        .iter()
+        .reduce(|a, b| if newer(b.1, a.1) { b } else { a })
+}
+
+fn newest_of(needs: impl Iterator<Item = &'static Need>) -> Option<&'static Need> {
+    needs.reduce(|a, b| if newer(b, a) { b } else { a })
+}
+
+/// Whether `b` goes before `a` as what a file needs.
+fn newer(b: &Need, a: &Need) -> bool {
+    (b.version(), b.starts.len()) > (a.version(), a.starts.len())
+}
+
+/// \[ADR 0168\] The hosted platform of C-140's table this runs in, and its cloud.
+pub fn hosted_cloud(env: &hushrun_ci::Env) -> Option<(&'static Platform, Cloud)> {
+    let platform = hushrun_ci::sandbox(env).filter(|p| p.kind == Kind::Platform)?;
+    Some((platform, Cloud::of_platform(platform.id)?))
+}
+
+/// \[ADR 0168\] What init says when it runs in a hosted platform's sandbox (C-145): which, the
+/// command that adds that cloud's files unless `--agent-clouds` names it already, and what only a
+/// person can do in that platform's settings, for an agent to tell them.
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    pub platform: &'static Platform,
+    pub cloud: Cloud,
+    /// `--agent-clouds` names it.
+    pub named: bool,
+    pub command: Option<String>,
+    /// The allowed hosts, the credential and the setup script, a line each.
+    pub steps: Vec<String>,
+}
+
+impl Sandbox {
+    /// For a run with `args`, whose clouds are `clouds`, whose backend is `backend` when its files
+    /// name one: `None` outside a hosted platform's sandbox.
+    pub fn here(
+        env: &hushrun_ci::Env,
+        args: &crate::cli::InitArgs,
+        clouds: &[Cloud],
+        backend: Option<&str>,
+    ) -> Option<Sandbox> {
+        let (platform, cloud) = hosted_cloud(env)?;
+        let named = clouds.contains(&cloud);
+        let command = (!named).then(|| {
+            let mut all = clouds.to_vec();
+            all.push(cloud);
+            let words: Vec<&str> = all.iter().map(|c| c.word()).collect();
+            let mut command = format!(
+                "{} init --agent-clouds {}",
+                crate::cmd::ready::hushrun(),
+                words.join(",")
+            );
+            if args.local {
+                command.push_str(" --local");
+            }
+            if let Some(org) = &args.org {
+                command.push_str(&format!(" --org {org}"));
+            }
+            if args.yes {
+                command.push_str(" --yes");
+            }
+            command
+        });
+        let hosts = crate::cmd::doctor::sandbox::hosts(backend, None);
+        let hosts: Vec<&str> = hosts.iter().map(|(host, _, _)| host.as_str()).collect();
+        let allowed = format!(
+            "Allowed hosts: {}",
+            crate::cmd::doctor::sandbox::allowlist_line(Some(platform), &hosts)
+        );
+        // The platform's credential in the words C-141's lines use where they find none: one phrase,
+        // beside the platforms' table.
+        let credential =
+            hushrun_ci::platforms::credential(platform).unwrap_or("the one its docs name");
+        let setup = setup_step(cloud);
+        Some(Sandbox {
+            platform,
+            cloud,
+            named,
+            command,
+            steps: vec![
+                allowed,
+                format!("Credential: {credential}"),
+                format!("Setup script: {setup}"),
+            ],
+        })
+    }
+
+    /// Its lines in init's text.
+    pub fn print(&self) {
+        let name = self.platform.name;
+        match &self.command {
+            Some(command) => println!(
+                "\nThis runs in {name}, a hosted agent's sandbox. init writes its hooks only when --agent-clouds names it:\n  {command}"
+            ),
+            None => println!("\nThis runs in {name}, a hosted agent's sandbox."),
+        }
+        println!(
+            "What only a person can do, in {} settings:",
+            self.platform.possessive()
+        );
+        for step in &self.steps {
+            println!("  - {step}");
+        }
+    }
+
+    /// Its field in the plan as JSON, `agentCloud`.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "platform": self.platform.id,
+            "name": self.platform.name,
+            "cloud": self.cloud.word(),
+            "named": self.named,
+            "command": self.command,
+            "steps": self.steps,
+        })
+    }
+}
+
+/// \[ADR 0168\] What a cloud's setup script does, in that platform's settings, which only a person
+/// can change. Its credential is `hushrun_ci::platforms::credential`'s, and its hosts C-140's
+/// table's.
+fn setup_step(cloud: Cloud) -> String {
+    match cloud {
+        Cloud::ClaudeCode => "one in the environment's settings that installs the dependencies, such as npm ci, which installs hushrun; the SessionStart hook pulls the stores once the session has its variables".into(),
+        Cloud::Cursor => "point the environment's environment.json location at the committed .cursor/environment.json, whose install runs .cursor/hushrun-install.sh, once it is merged to the default branch, which Builds read".into(),
+        Cloud::Copilot => "merge .github/workflows/copilot-setup-steps.yml to the default branch, where Copilot reads it".into(),
+        Cloud::Codex => "the environment's setup script installs the dependencies, swaps HUSHRUN_BEARER for a session and fetches results while there is a network, as recipes/agent-clouds/codex-setup.sh does".into(),
+        Cloud::Antigravity => format!(
+            "paste recipes/agent-clouds/antigravity-env-setup.sh into the remote project's Environment setup script, with your install command, and for a private repository's pulls put HUSHRUN_REGISTRY_TOKEN in the project's secret store, never in the script: {ANTIGRAVITY_SETUP_URL}"
+        ),
+        // No hosted platform of C-140's table is one of these.
+        Cloud::Jules | Cloud::Devin | Cloud::Devcontainer => "the one its docs name".into(),
     }
 }
 
@@ -124,6 +391,7 @@ pub fn parse_clouds(words: &[String]) -> Result<Vec<Cloud>, String> {
 /// \[ADR 0142\] The clouds init writes files for: `--agent-clouds`, and none without it (a
 /// repository's own `.claude/settings.json` is no sign the team wants hooks there). A person at a terminal (no `--yes`, `--dry-run` or JSON) who named none is told how,
 /// in one line: init asks nothing more of the terminal, whose answers its other questions read.
+/// \[ADR 0168\] In a hosted platform's sandbox, [`Sandbox`] says it instead, in the plan.
 pub fn chosen(
     args: &crate::cli::InitArgs,
     root: &Path,
@@ -140,7 +408,8 @@ pub fn chosen(
     }
     let found = clouds_in(root);
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    if terminal && !args.yes && !args.dry_run && !json {
+    let hosted = hosted_cloud(&hushrun_ci::Env::from_process()).is_some();
+    if terminal && !args.yes && !args.dry_run && !json && !hosted {
         eprintln!(
             "hushrun: which agent clouds does your team use? hushrun init --agent-clouds {} adds their hooks{}",
             Cloud::ALL.map(Cloud::word).join(","),
@@ -364,6 +633,9 @@ const ANTIGRAVITY_STOP_TIMEOUT_SECONDS: u64 = 30;
 /// \[ADR 0165\] What init says when `antigravity` is named: the Environment setup recipe lives in
 /// the remote project's settings, so init can't write it.
 const ANTIGRAVITY_SETUP_LINE: &str = "hushrun: Antigravity's Environment setup is in the remote project's settings, so init can't write it: paste recipes/agent-clouds/antigravity-env-setup.sh there, which installs hushrun and pulls the baked and package stores: https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/antigravity-env-setup.sh";
+/// \[ADR 0168\] The Environment setup recipe, on GitHub's `main`.
+const ANTIGRAVITY_SETUP_URL: &str =
+    "https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/antigravity-env-setup.sh";
 
 /// \[ADR 0165\] hushrun's group in `.agents/hooks.json` (C-145): `SessionStart` runs `hook
 /// session-start` and `Stop` runs `hook stop`, both in Antigravity's format, and each prints `{}`
@@ -394,9 +666,9 @@ fn cursor_install_script() -> &'static str {
     include_str!("../../../../../recipes/agent-clouds/cursor-hushrun-install.sh")
 }
 
-/// \[ADR 0164\] The install scripts an earlier hushrun wrote, which init replaces: none yet. A
-/// change to the script adds the text it replaces here.
-const OLD_CURSOR_SCRIPTS: [&str; 0] = [];
+/// \[ADR 0164\] The install scripts an earlier hushrun wrote, which init replaces. A change to the
+/// script adds the text it replaces here: \[ADR 0167\] 0.22's, which recorded nothing.
+const OLD_CURSOR_SCRIPTS: [&str; 1] = [include_str!("old/cursor-hushrun-install-0.22.sh")];
 
 /// What the install script in a repository is, next to this hushrun's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,10 +697,10 @@ fn script_file(found: Option<&str>, older: &[&str]) -> Option<File> {
     let change = match script_state(found, older) {
         Script::Current | Script::Edited => return None,
         Script::Absent => {
-            "Cursor's install script: pull the baked store and fetch results while Cursor builds the environment"
+            "Cursor's install script: pull the baked store and fetch results while Cursor builds the environment, and record what it did for hushrun doctor"
         }
         Script::Older => {
-            "Cursor's install script: an older copy becomes the one that pulls the baked store and fetches results"
+            "Cursor's install script: an older copy becomes the one that pulls the baked store, fetches results and records what it did for hushrun doctor"
         }
     };
     Some(File {
@@ -718,6 +990,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             [SKILLS[0]]
         );
+    }
+
+    /// The section of `text` under `heading`, up to the next heading of its level.
+    fn section<'a>(text: &'a str, heading: &str) -> &'a str {
+        let start = text.find(heading).unwrap_or_else(|| panic!("{heading:?}"));
+        let rest = &text[start + heading.len()..];
+        &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+    }
+
+    // covers: C-24 (ADR 0168: an agent asked to set hushrun up learns that init writes an agent
+    // cloud's files only when --agent-clouds names it, and that the platform's settings are the
+    // person's)
+    #[test]
+    fn setting_hushrun_up_names_the_agent_clouds_and_leaves_their_settings_to_the_person() {
+        for (text, name) in [(SKILL, "SKILL.md"), (skill::GUIDE, "GUIDE.md")] {
+            let setup = section(text, "## Setting hushrun up")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for says in [
+                "--agent-clouds",
+                "hosted",
+                "only a person",
+                "allowed hosts",
+                "credential",
+                "setup script",
+            ] {
+                assert!(setup.contains(says), "{name}: {says:?} in {setup}");
+            }
+        }
+        // Each word of it, as --agent-clouds takes them, in the guide.
+        let guide = section(skill::GUIDE, "## Setting hushrun up");
+        for cloud in Cloud::ALL {
+            assert!(guide.contains(cloud.word()), "{}", cloud.word());
+        }
     }
 
     // covers: C-24 (ADR 0067: the skill is one text too, and init --local writes it)
@@ -1161,7 +1468,8 @@ mod tests {
             said.lines().collect::<Vec<_>>(),
             [
                 "hushrun build pull token=pull-token",
-                "hushrun fetch token=pull-token"
+                "hushrun fetch token=pull-token",
+                "hushrun hook record cursor-build build-pull=0 fetch=0 token=pull-token"
             ],
             "{said}"
         );
@@ -1179,7 +1487,8 @@ mod tests {
         );
         assert_eq!(lines[2], "hushrun build pull token=pull-token", "{said}");
         assert_eq!(lines[3], "hushrun fetch token=pull-token", "{said}");
-        assert_eq!(lines.len(), 4, "{said}");
+        assert!(lines[4].starts_with("hushrun hook record"), "{said}");
+        assert_eq!(lines.len(), 5, "{said}");
         // A store someone named is theirs: no sudo for the pull.
         let (said, code) = run_install_script("1000", true, false, Some("/home/me/baked"));
         assert_eq!(code, 0);
@@ -1195,11 +1504,223 @@ mod tests {
             said.lines().collect::<Vec<_>>(),
             [
                 "hushrun build pull token=pull-token",
-                "hushrun fetch token=pull-token"
+                "hushrun fetch token=pull-token",
+                "hushrun hook record cursor-build build-pull=1 fetch=0 token=pull-token"
             ],
             "{said}"
         );
     }
+
+    // covers: C-145, C-170
+    #[cfg(unix)]
+    #[test]
+    fn cursors_install_script_records_what_each_step_did_last() {
+        for (uid, sudo, fails, pulled) in [("0", false, false, 0), ("1000", true, true, 1)] {
+            let (said, code) = run_install_script(uid, sudo, fails, None);
+            assert_eq!(code, 0, "{said}");
+            assert_eq!(
+                said.lines().last(),
+                Some(
+                    format!(
+                        "hushrun hook record cursor-build build-pull={pulled} fetch=0 token=pull-token"
+                    )
+                    .as_str()
+                ),
+                "{said}"
+            );
+        }
+        // The script an earlier hushrun wrote, which doesn't record, is replaced by init.
+        assert!(OLD_CURSOR_SCRIPTS.contains(&include_str!("old/cursor-hushrun-install-0.22.sh")));
+        assert_eq!(
+            script_state(
+                Some(include_str!("old/cursor-hushrun-install-0.22.sh")),
+                &OLD_CURSOR_SCRIPTS
+            ),
+            Script::Older
+        );
+    }
+
+    /// Every hook and step the clouds' files hold, written through npx in an empty repository.
+    fn written_through_npx() -> Vec<File> {
+        let dir = tempfile::tempdir().unwrap();
+        cloud_files(dir.path(), &Cloud::ALL, true)
+    }
+
+    // covers: C-145 (ADR 0168: one table says which release each command the clouds' files start
+    // through npx needs, and it can't drift from the files)
+    #[test]
+    fn each_command_the_clouds_files_start_through_npx_has_a_release_in_the_table() {
+        let this = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let files = written_through_npx();
+        let prefix = format!("{} ", runner(true));
+        let mut started = std::collections::BTreeSet::new();
+        for file in &files {
+            // Each file is one of its cloud's paths, where init and doctor look.
+            assert!(
+                Cloud::ALL
+                    .iter()
+                    .any(|c| c.paths().contains(&file.path.as_str())),
+                "{}",
+                file.path
+            );
+            for (at, _) in file.text.match_indices(&prefix) {
+                let rest = &file.text[at + prefix.len()..];
+                let row = NEEDS
+                    .iter()
+                    .filter(|need| rest.starts_with(need.starts))
+                    .max_by_key(|need| need.starts.len())
+                    .unwrap_or_else(|| panic!("{}: no row of NEEDS for {rest:.40}", file.path));
+                started.insert(row.starts);
+            }
+        }
+        for need in NEEDS {
+            assert!(
+                need.version() <= this,
+                "{need:?} is newer than this hushrun"
+            );
+            assert!(started.contains(need.starts), "no file starts {need:?}");
+        }
+        // Each hosted platform of C-140's table is a cloud init knows.
+        for platform in hushrun_ci::platforms::PLATFORMS
+            .iter()
+            .filter(|p| p.kind == Kind::Platform)
+        {
+            let cloud = Cloud::of_platform(platform.id)
+                .unwrap_or_else(|| panic!("{}: no cloud", platform.id));
+            assert!(
+                hushrun_ci::platforms::credential(platform).is_some(),
+                "{}",
+                platform.id
+            );
+            assert!(!setup_step(cloud).contains("docs name"), "{}", platform.id);
+        }
+    }
+
+    // covers: C-145 (ADR 0168)
+    #[test]
+    fn each_clouds_files_need_the_release_of_the_newest_command_they_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let need = |clouds: &[Cloud], planned: &[File]| {
+            let found = needs(root, clouds, planned);
+            newest(&found).map(|(path, need)| (path.clone(), need.starts, need.since))
+        };
+        let npx = |cloud: Cloud| cloud_files(root, &[cloud], true);
+        assert_eq!(
+            need(&[Cloud::ClaudeCode], &npx(Cloud::ClaudeCode)),
+            Some((
+                ".claude/settings.json".into(),
+                "hook session-start",
+                "0.22.0"
+            ))
+        );
+        assert_eq!(
+            need(&[Cloud::Cursor], &npx(Cloud::Cursor)),
+            Some((".cursor/hooks.json".into(), "flush", "0.20.0"))
+        );
+        assert_eq!(
+            need(&[Cloud::Copilot], &npx(Cloud::Copilot)),
+            Some((
+                ".github/workflows/copilot-setup-steps.yml".into(),
+                "login --session",
+                "0.20.0"
+            ))
+        );
+        assert_eq!(
+            need(&[Cloud::Antigravity], &npx(Cloud::Antigravity)),
+            Some((
+                ".agents/hooks.json".into(),
+                "hook session-start --format antigravity",
+                "0.22.0"
+            ))
+        );
+        for cloud in [
+            Cloud::Codex,
+            Cloud::Jules,
+            Cloud::Devin,
+            Cloud::Devcontainer,
+        ] {
+            assert_eq!(need(&[cloud], &npx(cloud)), None, "{cloud:?}");
+        }
+        // From PATH, hushrun is whatever is installed: nothing pinned to check.
+        let path = cloud_files(root, &Cloud::ALL, false);
+        assert_eq!(need(&Cloud::ALL, &path), None);
+        // A file the plan leaves as it is is read from the repository.
+        let written = npx(Cloud::Antigravity);
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        std::fs::write(root.join(".agents/hooks.json"), &written[0].text).unwrap();
+        assert_eq!(
+            need(&[Cloud::Antigravity], &[]).map(|(_, _, since)| since),
+            Some("0.22.0")
+        );
+        // Only the clouds named.
+        assert_eq!(need(&[Cloud::Cursor], &[]), None);
+    }
+
+    // covers: C-145 (ADR 0168: an older hushrun that runs a hook it lacks the command of, or none
+    // installed, ends it cleanly: exit 0, and nothing on stdout, which the agent would read, or
+    // `{}` for Antigravity's)
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_an_older_hushrun_runs_ends_cleanly() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut hooks: Vec<(String, String)> = Vec::new();
+        for file in written_through_npx() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&file.text) else {
+                continue;
+            };
+            let mut stack = vec![&value];
+            while let Some(value) = stack.pop() {
+                match value {
+                    serde_json::Value::Object(map) => {
+                        for key in ["command", "bash"] {
+                            if let Some(command) = map.get(key).and_then(|v| v.as_str()) {
+                                hooks.push((file.path.clone(), command.to_string()));
+                            }
+                        }
+                        stack.extend(map.values());
+                    }
+                    serde_json::Value::Array(items) => stack.extend(items),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(hooks.len(), 6, "{hooks:?}");
+        // hushrun 0.15's answer to a command it lacks, as clap gives it; and npx with no hushrun.
+        for (npx, says) in [
+            (
+                "echo \"error: unrecognized subcommand '$4'\" >&2; exit 2",
+                "an older hushrun",
+            ),
+            (
+                "echo 'npm error npx canceled due to missing packages' >&2; exit 1",
+                "no hushrun",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("npx");
+            std::fs::write(&fake, format!("#!/bin/sh\n{npx}\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for (path, command) in &hooks {
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", command])
+                    .env_clear()
+                    .env("PATH", dir.path())
+                    .env("CLAUDE_CODE_REMOTE", "true")
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(0), "{says}: {path}: {command}");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let expected = if path == ANTIGRAVITY_HOOKS {
+                    "{}\n"
+                } else {
+                    ""
+                };
+                assert_eq!(stdout, expected, "{says}: {path}: {command}");
+            }
+        }
+    }
+
     // covers: C-145, C-168
     #[test]
     fn an_earlier_inits_build_pull_becomes_session_start_and_the_rest_stays() {

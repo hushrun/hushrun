@@ -1501,6 +1501,11 @@ fn fetched_sandbox(dir: &Path, fake: &FakeBuild) -> Machine {
     set_origin(&b, "https://github.com/acme/shop.git");
     let (said, stderr) = fetch(&b, fake, &[]);
     assert!(said.contains("Fetched 2 compiled crates"), "{said}{stderr}");
+    // No build of the repository compiled C or Go: the line names neither.
+    assert!(
+        !said.contains("C and C++") && !said.contains("Go"),
+        "{said}"
+    );
     b
 }
 
@@ -1538,7 +1543,15 @@ fn a_fetch_asks_for_each_check_it_names_and_gets_only_that_checks_manifest() {
     let (said, stderr) = fetch(&b, &fake, &["lint", "build"]);
     assert!(said.contains("Fetched 2 compiled crates"), "{said}{stderr}");
     let opens = fake.opens();
-    let named: Vec<_> = opens.iter().rev().take(2).map(|o| o.check).collect();
+    // The check's own `open`s, `rustc/1`'s: the fetch asks other kinds' manifests apart (C and
+    // C++'s, where this machine has a C compiler).
+    let named: Vec<_> = opens
+        .iter()
+        .rev()
+        .filter(|o| o.kind == "rustc/1")
+        .take(2)
+        .map(|o| o.check)
+        .collect();
     assert!(named.iter().all(Option::is_some), "{opens:?}");
     assert_ne!(named[0], named[1]);
 }

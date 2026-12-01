@@ -371,3 +371,73 @@ fn version() {
         .success()
         .stdout(predicate::str::starts_with("hushrun "));
 }
+
+/// Each `git` the worktree digest starts, as a stand-in on `PATH` that logs its arguments and
+/// runs the real one, and the digest it gave.
+#[cfg(unix)]
+fn gits_of_a_worktree_digest(r: &Repo) -> (Vec<String>, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let shim = r.root.join("../shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let log = r.root.join("../gits.log");
+    let _ = std::fs::remove_file(&log);
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        real.display()
+    );
+    std::fs::write(shim.join("git"), script).unwrap();
+    std::fs::set_permissions(shim.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![shim];
+    paths.extend(std::env::split_paths(&path));
+    let digest = stdout(
+        hushrun(&r.root, &r.cache)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .args(["digest", "--worktree"]),
+    );
+    let gits = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (gits, digest)
+}
+
+// covers: D-10
+// A worktree digest is what every `hushrun run` pays, twice when the command runs (before it, and
+// after, to see the files didn't change under it), and each git it starts costs about 10 ms on
+// macOS: it asks git once for the index and whether it is split, then `add -A` and `write-tree`,
+// and reads HEAD only for a split index.
+#[cfg(unix)]
+#[test]
+fn a_worktree_digest_starts_git_three_times() {
+    let r = repo();
+    write(&r.root, "services/api/new.go", b"package main\n");
+    let (gits, digest) = gits_of_a_worktree_digest(&r);
+    assert_eq!(gits.len(), 3, "{gits:#?}");
+    assert!(gits[0].contains("rev-parse"), "{gits:#?}");
+    assert!(gits[1].contains("add -A"), "{gits:#?}");
+    assert!(gits[2].contains("write-tree"), "{gits:#?}");
+    git::commit_all(&r.root, "new");
+    assert_eq!(
+        digest,
+        stdout(hushrun(&r.root, &r.cache).arg("digest")),
+        "the worktree's digest is that of the commit"
+    );
+
+    // A split index starts from HEAD instead, as D-10 says, and reads it.
+    git::run(&r.root, &["update-index", "--split-index"], None);
+    write(&r.root, "services/web/new.ts", b"export {}\n");
+    let (gits, digest) = gits_of_a_worktree_digest(&r);
+    assert!(
+        gits.iter().any(|g| g.contains("read-tree HEAD")),
+        "{gits:#?}"
+    );
+    git::commit_all(&r.root, "split");
+    assert_eq!(digest, stdout(hushrun(&r.root, &r.cache).arg("digest")));
+}

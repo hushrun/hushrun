@@ -33,13 +33,13 @@ use crate::cli::{GlobalOpts, RunArgs};
 use crate::cmd::build_session::{self, system_time};
 use crate::cmd::init::origin_repository;
 use crate::cmd::setup::{checks, variants};
-use crate::context::{self, Content, Source};
+use crate::context::{self, Content, Source, Subject};
 use crate::exit::Exit;
 use crate::measure::{self, Judged};
 use crate::output::Outputs;
 use crate::results::{
-    self, Backend, Ended, ExternalInput, Off, RanAnyway, Refusal, RunEnvironment, RunResult,
-    Selection, Verdict,
+    self, Backend, Ended, ExternalInput, RanAnyway, Refusal, RunEnvironment, RunResult, Selection,
+    Verdict,
 };
 use crate::units;
 use crate::units::words::took;
@@ -106,8 +106,10 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             }
             Some(backend)
         }
-        // \[ADR 0067\] Said once: a CI job that shares nothing would otherwise look as if it did.
-        Ok(Selection::Off(off @ Off::InCi)) => {
+        // \[ADR 0067\] Said once, whatever turned them off: a run that never skips and never says
+        // why looks as if it would (C-11). A run inside another, such as a bake's, which empties
+        // HUSHRUN_BACKEND on purpose, doesn't repeat it.
+        Ok(Selection::Off(off)) => {
             if Env::from_process().get(variants::INSIDE_A_RUN).is_none() {
                 say.line(format_args!(
                     "{check} running without skipping: results are off: {}",
@@ -116,7 +118,6 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             }
             None
         }
-        Ok(Selection::Off(_)) => None,
         Err(err) => {
             say.line(format_args!(
                 "{check} running without skipping: results are off ({err:#})"
@@ -1866,8 +1867,11 @@ impl Code {
         if !self.live {
             return Ok(true);
         }
-        let now = current(global, args)?;
-        Ok(now.digest == self.digest && now.external == self.external)
+        // Only the files and what the scope declares outside them: not the repository's name,
+        // which asks git again (C-10).
+        let (content, subject) = content_now(global, args)?;
+        let external = content.external(&subject.scope)?;
+        Ok(subject.digest == self.digest && external == self.external)
     }
 }
 
@@ -2192,14 +2196,7 @@ struct Current {
 /// The worktree as `git add -A && git commit` would record it (D-10), or `--rev`; `--digest`
 /// as given.
 fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
-    let snapshot = match &args.content.rev {
-        Some(rev) => Snapshot::Rev(rev.clone()),
-        None => Snapshot::Worktree,
-    };
-    let content = Content::open(global, Source::Repo(snapshot)).map_err(|f| f.error)?;
-    let subject = content
-        .subject(&args.content.scopes, args.content.digest)
-        .map_err(|f| f.error)?;
+    let (content, subject) = content_now(global, args)?;
     let repository = repository_of(&content);
     let external = content.external(&subject.scope)?;
     Ok(Current {
@@ -2212,6 +2209,19 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
         repository,
         policy: content.policy,
     })
+}
+
+/// The content as [`current`] reads it, and the selected scope's digest of it.
+fn content_now(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<(Content, Subject)> {
+    let snapshot = match &args.content.rev {
+        Some(rev) => Snapshot::Rev(rev.clone()),
+        None => Snapshot::Worktree,
+    };
+    let content = Content::open(global, Source::Repo(snapshot)).map_err(|f| f.error)?;
+    let subject = content
+        .subject(&args.content.scopes, args.content.digest)
+        .map_err(|f| f.error)?;
+    Ok((content, subject))
 }
 
 /// The repository a result recorded here names (C-10), as [`Code::result`] takes it: the CI

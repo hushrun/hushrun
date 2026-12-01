@@ -685,11 +685,22 @@ pub(crate) fn fetch_commit(root: &Path, remote: &str, sha: &str) -> Result<(), E
 /// The tree `git add -A && git commit` would record now, built in a temporary index so the
 /// real index is never modified (D-10).
 pub(crate) fn worktree_tree(root: &Path) -> Result<String, Error> {
-    let index = run_text(
+    // One git for the index and, on a second line, the shared index it refers to when it is
+    // split: every `hushrun run` digests the worktree, and each git costs about 10 ms on macOS.
+    let paths = run_text(
         root,
-        ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+            "--shared-index-path",
+        ],
         &[],
     )?;
+    let mut lines = paths.lines();
+    let index = lines.next().unwrap_or_default();
+    let split = lines.next().is_some_and(|shared| !shared.trim().is_empty());
     let dir = tempfile::tempdir().map_err(|source| Error::Io {
         path: std::env::temp_dir(),
         source,
@@ -697,24 +708,17 @@ pub(crate) fn worktree_tree(root: &Path) -> Result<String, Error> {
     let temp_index = dir.path().join("index");
     let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", temp_index.as_os_str())];
 
-    let split = run_text(
-        root,
-        ["config", "--type=bool", "--get", "core.splitIndex"],
-        &[],
-    )
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let has_head = run_text(
-        root,
-        ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        &[],
-    )
-    .map(|v| !v.is_empty())
-    .unwrap_or(false);
-    let index = Path::new(&index);
+    let index = Path::new(index);
     if split {
         // A split index refers to shared files: start from HEAD instead (every file is
         // re-hashed, which is slower but correct).
+        let has_head = run_text(
+            root,
+            ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            &[],
+        )
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
         let tree: &[&str] = if has_head {
             &["read-tree", "HEAD"]
         } else {

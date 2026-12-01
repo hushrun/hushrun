@@ -4,6 +4,8 @@
 - **Date:** 2026-11-28
 - **Rules:** C-145 changed; relies on B-64, B-65, B-240, C-140, C-142 and C-144
 - **Amends:** [0143](0143-a-baked-store-pulled-into-a-fixed-sandbox.md)
+- **Amended by:** [0167](0167-doctor-says-what-a-sandbox-lacks-and-what-its-setup-did.md) (the
+  install script records what it did, and init replaces 0.22's)
 
 ## Context
 

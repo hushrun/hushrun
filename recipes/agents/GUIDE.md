@@ -163,8 +163,8 @@ fails a check: report the check's own result.
 **Across machines.** Where the org shares compiled code through its backend, `hushrun run NAME --
 COMMAND` also reuses what the org's other machines compiled, Go packages among them, through Go's
 `GOCACHEPROG`. `hushrun build share on|observe|off` sets how much this machine takes part, and is
-the person's too. `hushrun build fetch` saves, in a sandbox's setup, what its later phases reuse
-without the network.
+the person's too. `hushrun build fetch` saves, in a sandbox's setup, the compiled crates, Go
+packages and C and C++ objects its later phases reuse without the network.
 
 ## Test files one by one
 
@@ -198,6 +198,16 @@ If the person belongs to several organizations and none is named like the reposi
 init lists them, changes nothing and exits with status 2. Ask which one, then run
 `npx hushrun init --yes --org <slug>`.
 
+init writes the hooks of a hosted agent platform, and its setup files, only for the platforms
+`--agent-clouds` names, comma-separated: `claude-code`, `cursor`, `copilot`, `codex`, `jules`,
+`devin`, `devcontainer` and `antigravity`, such as `npx hushrun init --yes --agent-clouds
+claude-code`. A repository's own `.claude/settings.json` doesn't make init add hooks there: ask the
+person which platforms the team uses. Run in a hosted platform's sandbox, init's plan names it and
+prints the command that adds its files (`agentCloud` in `--format json`'s plan), then what only a
+person can do in that platform's settings: the allowed hosts, the credential and the setup script.
+Tell the person those lines as they are; you can't change those settings from the sandbox. When the
+repository's `package.json` pins a hushrun older than those files need, init's plan raises it.
+
 In a sandbox with no browser, a person gives you one variable, `HUSHRUN_AGENT`. Some sandboxes have
 `HUSHRUN_TOKEN` and `HUSHRUN_MACHINE_KEY` instead. Without any, checks still run but share nothing:
 say so instead of trying to sign in, which `HUSHRUN_AGENT` refuses anyway.
@@ -205,8 +215,11 @@ say so instead of trying to sign in, which `HUSHRUN_AGENT` refuses anyway.
 ## Other commands
 
 - `hushrun whoami` says where `hushrun run` records results, with which credential, and who the
-  backend says you are. `hushrun doctor` checks the setup and says what to fix. Both change
-  nothing, and are worth running when results aren't shared and nobody knows why.
+  backend says you are. `hushrun doctor` checks the setup and says what to fix. In a hosted
+  sandbox it also names a toolchain older than the repository asks for, and says whether the
+  platform ran hushrun's setup there: when, for which commit, and what each step did. Both change
+  nothing, and are worth running when results aren't shared, or a session starts cold, and nobody
+  knows why. Tell the person what doctor says the platform's settings need.
 - `hushrun login`, `hushrun logout` and `hushrun token` sign in, sign out and make agent tokens:
   they are the person's. Don't run them unless the person asks.
 - `hushrun flush` sends the results that waited on this machine while the backend was out of

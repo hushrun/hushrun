@@ -33,6 +33,7 @@ pub mod reach;
 pub mod releases;
 pub mod results;
 pub mod session;
+pub mod setup_record;
 pub mod signing;
 pub mod skill;
 pub mod units;

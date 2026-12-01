@@ -1,7 +1,7 @@
 #!/bin/sh
 # hushrun init writes this for Cursor's cloud agents. Cursor runs it while it builds the
 # environment's snapshot: it installs hushrun, pulls the repository's newest baked store into
-# /hushrun, and fetches the newest results. It always exits 0.
+# /hushrun, fetches the newest results, and records what it did. It always exits 0.
 set +e
 # Root, directly or through sudo when sudo needs no password; else this user, and a step that
 # needs root fails without stopping the rest.
@@ -21,6 +21,9 @@ if command -v hushrun >/dev/null 2>&1; then
     $root ${root:+--preserve-env=HUSHRUN_REGISTRY_TOKEN,HUSHRUN_BACKEND,HUSHRUN_HOST} \
       "$(command -v hushrun)" build pull
   fi
+  pulled=$?
   hushrun fetch
+  # What ran, for `hushrun doctor` in the agents this Build starts.
+  hushrun hook record cursor-build "build-pull=$pulled" "fetch=$?" >/dev/null 2>&1
 fi
 exit 0

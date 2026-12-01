@@ -487,12 +487,53 @@ fn results_stay_on_this_machine_without_a_server_or_turn_off() {
     cmd.env("HUSHRUN_CACHE_DIR", r.root.join("other-cache"));
     assert!(ran(cmd, &["run", "unit", "--", "git", "--version"]).ran());
 
-    // An empty HUSHRUN_BACKEND turns results off: it always runs.
+    // An empty HUSHRUN_BACKEND turns results off: it always runs, and says why, once, before
+    // COMMAND, as every reason results are off does.
     for _ in 0..2 {
         let mut cmd = r.hushrun();
         cmd.env("HUSHRUN_BACKEND", "");
-        assert!(ran(cmd, &["run", "unit", "--", "git", "--version"]).ran());
+        let off = ran(cmd, &["run", "unit", "--", "git", "--version"]);
+        assert!(off.ran(), "{}", off.stderr);
+        assert_eq!(
+            off.stderr
+                .matches("hushrun: unit running without skipping: results are off: HUSHRUN_BACKEND is empty\n")
+                .count(),
+            1,
+            "{}",
+            off.stderr
+        );
     }
+    // `-q` silences it, and so does running inside another run, such as a bake's.
+    for (name, value, flag) in [
+        ("HUSHRUN_BACKEND", "", "-q"),
+        ("HUSHRUN_INSIDE_RUN", "1", ""),
+    ] {
+        let mut cmd = r.hushrun();
+        cmd.env("HUSHRUN_BACKEND", "").env(name, value);
+        let args: Vec<&str> = [flag, "run", "unit", "--", "git", "--version"]
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .collect();
+        let quiet = ran(cmd, &args);
+        assert!(quiet.ran(), "{}", quiet.stderr);
+        assert!(
+            !quiet.stderr.contains("results are off"),
+            "{}",
+            quiet.stderr
+        );
+    }
+    // So does an empty HUSHRUN_CACHE_DIR, which leaves no directory for this machine's results.
+    let mut cmd = r.hushrun();
+    cmd.env("HUSHRUN_CACHE_DIR", "");
+    let off = ran(cmd, &["run", "unit", "--", "git", "--version"]);
+    assert!(off.ran(), "{}", off.stderr);
+    assert!(
+        off.stderr.contains(
+            "hushrun: unit running without skipping: results are off: there is no cache directory"
+        ),
+        "{}",
+        off.stderr
+    );
 
     // A backend that isn't an https:// server, such as a directory: it runs, and says why.
     for url in ["file:///tmp/results", "mem://results"] {

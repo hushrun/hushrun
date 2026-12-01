@@ -18,14 +18,17 @@
 //! too. A start within [`STAMP_MINUTES`] of another on the same commit skips the steps and says
 //! what that one said, and a lock keeps two starts, or a start and a step an earlier one left
 //! running, from pulling at once.
+//!
+//! \[ADR 0167\] What the steps did is its run in the setup record (`crate::setup_record`,
+//! C-170), which `hushrun doctor` reads too.
 
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +40,8 @@ use crate::cmd::hook_input;
 use crate::cmd::ready::{self, State, Target};
 use crate::exit::Exit;
 use crate::output::Format;
-use crate::results::{Backend, Credential, Selection};
+use crate::results::{Backend, Selection, Shared};
+use crate::setup_record::{self, By, Run};
 
 /// The default budget, in seconds: well under the 60 seconds Claude Code gives a command hook,
 /// with room for `npx` to start hushrun.
@@ -65,7 +69,7 @@ pub const STAMP_MINUTES: u64 = 10;
 /// One step, in the order they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Step {
+pub enum Step {
     /// `hushrun build pull` (B-240): the baked compiled code, into `/hushrun`. A public
     /// repository's needs no credential.
     BuildPull,
@@ -79,7 +83,7 @@ pub(crate) enum Step {
 
 /// The steps, in order. \[ADR 0163\] `hushrun packages pull` goes between the other two: the baked
 /// packages, before anything installs.
-pub(crate) const STEPS: &[Step] = &[Step::BuildPull, Step::PackagesPull, Step::Fetch];
+pub const STEPS: &[Step] = &[Step::BuildPull, Step::PackagesPull, Step::Fetch];
 
 impl Step {
     /// How lines name it: the command.
@@ -91,8 +95,17 @@ impl Step {
         }
     }
 
+    /// \[ADR 0167\] Its word in the setup record and in `hushrun hook record`.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Step::BuildPull => "build-pull",
+            Step::PackagesPull => "packages-pull",
+            Step::Fetch => "fetch",
+        }
+    }
+
     /// hushrun's arguments that run it.
-    fn args(self) -> &'static [&'static str] {
+    pub(crate) fn args(self) -> &'static [&'static str] {
         match self {
             Step::BuildPull => &["build", "pull", "-q"],
             Step::PackagesPull => &["packages", "pull", "-q"],
@@ -112,7 +125,7 @@ impl Step {
 /// Why a step wasn't run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Skip {
+pub enum Skip {
     NoCredential,
     NoTime,
 }
@@ -129,7 +142,7 @@ impl Skip {
 /// What became of a step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Outcome {
+pub enum Outcome {
     Done,
     /// It ended with this exit code (or none, for a signal).
     Failed(Option<i32>),
@@ -145,7 +158,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    fn said(&self) -> String {
+    pub(crate) fn said(&self) -> String {
         match self {
             Outcome::Done => "done".into(),
             Outcome::Failed(Some(code)) => format!("failed (exit {code})"),
@@ -158,7 +171,7 @@ impl Outcome {
     }
 
     /// What a step's exit code says.
-    fn of_exit(code: Option<i32>) -> Outcome {
+    pub(crate) fn of_exit(code: Option<i32>) -> Outcome {
         match code {
             Some(0) => Outcome::Done,
             Some(code) if code == Exit::NotPublished as i32 => Outcome::NotPublished,
@@ -235,10 +248,10 @@ pub(crate) enum Sharing {
 /// \[C-11, C-13\] Where results go from here: what `hushrun run` would pick.
 fn sharing(root: Option<&Path>) -> Sharing {
     match Backend::select(root) {
-        Ok(Selection::On(backend)) if backend.local().is_some() => Sharing::NoCredential,
-        Ok(Selection::On(backend)) => match backend.credential() {
-            None | Some(Credential::Nothing) => Sharing::NoCredential,
-            Some(_) => Sharing::Shared,
+        // What doctor and whoami say of sharing here (C-17).
+        Ok(Selection::On(backend)) => match backend.shared() {
+            Shared::Yes => Sharing::Shared,
+            Shared::No(_) | Shared::Local => Sharing::NoCredential,
         },
         Ok(Selection::Off(_)) => Sharing::Off,
         Err(_) => Sharing::NoCredential,
@@ -247,7 +260,7 @@ fn sharing(root: Option<&Path>) -> Sharing {
 
 /// What `hushrun ready` said, as the context tells it: names of checks only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Summary {
+pub struct Summary {
     /// The commit, short.
     pub code: String,
     pub passed: Vec<String>,
@@ -498,86 +511,18 @@ fn hold(cmd: &mut Command, lock: Option<&File>) {
     };
 }
 
-/// \[ADR 0165\] What a start's steps did, for a start soon after: `<cache dir>/session-start.stamp`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Stamp {
-    /// The repository's root.
-    pub root: PathBuf,
-    /// HEAD and its tree.
-    pub head: String,
-    pub tree: String,
-    pub steps: Vec<(Step, Outcome)>,
-    /// What `ready` said, when it answered in time.
-    pub summary: Option<Summary>,
-    /// When the steps ended, in seconds since the epoch.
-    pub time: u64,
-}
-
-impl Stamp {
-    /// Whether it stands for a start in `root` at `head` (with `tree`) at `now`: the same commit,
-    /// no step left running, and at most [`STAMP_MINUTES`] old.
-    pub(crate) fn stands_for(&self, root: &Path, head: &str, tree: &str, now: u64) -> bool {
-        self.root == root
-            && self.head == head
-            && self.tree == tree
-            && !self
-                .steps
-                .iter()
-                .any(|(_, outcome)| *outcome == Outcome::StillRunning)
-            && now >= self.time
-            && now - self.time <= STAMP_MINUTES * 60
-    }
-
-    fn read(path: &Path) -> Option<Stamp> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-    }
-
-    fn write(&self, path: &Path) {
-        let Ok(json) = serde_json::to_vec(self) else {
-            return;
-        };
-        let partial = path.with_extension("stamp.partial");
-        if std::fs::write(&partial, json).is_ok() {
-            let _ = std::fs::rename(&partial, path);
-        }
-    }
-}
-
-fn epoch_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// HEAD and its tree, in `root`.
-fn head_and_tree(root: &Path) -> Option<(String, String)> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD", "HEAD^{tree}"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let mut lines = text.lines();
-    Some((lines.next()?.to_string(), lines.next()?.to_string()))
-}
-
-/// What a start says when the lock is held: the steps of the start that holds it, as its stamp
+/// What a start says when the lock is held: the steps of the start that holds it, as its run
 /// has them when it left one running, else every step as still running. None starts.
 fn held(
-    stamp: Option<&Stamp>,
+    stamp: Option<&Run>,
     root: &Path,
     head: Option<&str>,
     credential: bool,
 ) -> Vec<(Step, Outcome)> {
     if let Some(stamp) = stamp.filter(|stamp| {
-        stamp.root == root
-            && Some(stamp.head.as_str()) == head
+        stamp.root.as_deref() == Some(root)
+            && stamp.head.is_some()
+            && stamp.head.as_deref() == head
             && stamp
                 .steps
                 .iter()
@@ -638,9 +583,12 @@ fn session_start(
     let sharing = sharing(Some(&root));
     let credential = sharing == Sharing::Shared;
     let cache = crate::context::cache_dir().filter(|dir| std::fs::create_dir_all(dir).is_ok());
-    let stamp_path = cache.as_ref().map(|dir| dir.join("session-start.stamp"));
-    let stamp = stamp_path.as_deref().and_then(Stamp::read);
-    let commit = head_and_tree(&root);
+    // \[ADR 0167\] This command's run in the setup record: its stamp.
+    let stamp = cache
+        .as_deref()
+        .and_then(|dir| setup_record::read(dir).ok())
+        .and_then(|mut runs| runs.remove(&By::SessionStart));
+    let commit = setup_record::commit(&root);
     let lock = cache.as_ref().and_then(|dir| {
         std::fs::OpenOptions::new()
             .create(true)
@@ -658,7 +606,7 @@ fn session_start(
             eprintln!("hushrun: session-start: {line}");
         }
     };
-    let now = epoch_seconds();
+    let now = setup_record::now_ms();
     let standing = locked
         .then_some(())
         .and(stamp.as_ref())
@@ -667,7 +615,7 @@ fn session_start(
     let (steps, kept) = if let Some((stamp, _)) = standing {
         note(&format!(
             "the steps ran {}s ago on this commit, so they are skipped",
-            now - stamp.time
+            (now - stamp.at) / 1000
         ));
         (stamp.steps.clone(), Some(stamp.summary.clone()))
     } else if !locked {
@@ -716,16 +664,12 @@ fn session_start(
     let mut stamp = (locked && !skipped)
         .then_some(())
         .zip(commit)
-        .map(|((), (head, tree))| Stamp {
-            root: root.clone(),
-            head,
-            tree,
-            steps: steps.clone(),
-            summary: None,
-            time: epoch_seconds(),
-        });
-    if let (Some(stamp), Some(path)) = (&stamp, &stamp_path) {
-        stamp.write(path);
+        .map(|((), commit)| Run::now(Some(root.clone()), Some(commit), steps.clone()));
+    if let Some(stamp) = &stamp
+        && let Some(dir) = &cache
+        && let Err(err) = setup_record::write(dir, By::SessionStart, stamp)
+    {
+        tracing::debug!("session-start: can't record its run: {err}");
     }
     drop(lock);
     // What it says when `ready` doesn't answer in time: printed by the watchdog, which ends
@@ -756,11 +700,16 @@ fn session_start(
             }
         }
     };
-    if let (Some(stamp), Some(path)) = (&mut stamp, &stamp_path)
+    // What `ready` said joins this start's run only while the record still holds that run: a
+    // start since, which wrote its own, keeps it.
+    if let Some(stamp) = &mut stamp
         && summary.is_some()
+        && let Some(dir) = &cache
     {
         stamp.summary = summary.clone();
-        stamp.write(path);
+        if let Err(err) = setup_record::update(dir, By::SessionStart, stamp) {
+            tracing::debug!("session-start: can't record what ready said: {err}");
+        }
     }
     say(&render(
         format,
@@ -1063,44 +1012,36 @@ mod tests {
         );
     }
 
-    fn stamp() -> Stamp {
-        Stamp {
-            root: PathBuf::from("/repo"),
-            head: "h".into(),
-            tree: "t".into(),
+    fn stamp() -> Run {
+        Run {
+            root: Some(std::path::PathBuf::from("/repo")),
+            head: Some("h".into()),
+            tree: Some("t".into()),
             steps: vec![
                 (Step::BuildPull, Outcome::Done),
                 (Step::PackagesPull, Outcome::NotPublished),
                 (Step::Fetch, Outcome::Failed(Some(3))),
             ],
             summary: Some(summary()),
-            time: 1_000,
+            at: 1_000_000,
         }
     }
 
     // covers: C-168
     #[test]
-    fn a_stamp_stands_for_the_same_commit_for_ten_minutes() {
-        let root = Path::new("/repo");
+    fn a_stamp_reads_back_as_it_was_written() {
         let s = stamp();
-        assert!(s.stands_for(root, "h", "t", 1_000));
-        assert!(s.stands_for(root, "h", "t", 1_000 + 600));
-        assert!(!s.stands_for(root, "h", "t", 1_000 + 601));
-        assert!(!s.stands_for(root, "h", "t", 999), "a clock that went back");
-        assert!(!s.stands_for(root, "other", "t", 1_000));
-        assert!(!s.stands_for(root, "h", "other", 1_000));
-        assert!(!s.stands_for(Path::new("/elsewhere"), "h", "t", 1_000));
-        // A step left running may have ended since: the steps run again.
-        let mut running = stamp();
-        running.steps[1].1 = Outcome::StillRunning;
-        assert!(!running.stands_for(root, "h", "t", 1_000));
-        // It reads back as it was written, outcomes and all.
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("session-start.stamp");
-        s.write(&path);
-        assert_eq!(Stamp::read(&path), Some(s));
-        std::fs::write(&path, "{").expect("write");
-        assert_eq!(Stamp::read(&path), None);
+        setup_record::write(dir.path(), By::SessionStart, &s).expect("write");
+        assert_eq!(
+            setup_record::read(dir.path()).expect("read")[&By::SessionStart],
+            s
+        );
+        assert_eq!(
+            Step::BuildPull.word(),
+            "build-pull",
+            "the word the record and `hook record` share"
+        );
     }
 
     // covers: C-168

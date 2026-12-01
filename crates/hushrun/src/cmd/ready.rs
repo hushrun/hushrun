@@ -764,12 +764,14 @@ fn runs(content: &Content, branch: Option<&str>, files_here: bool, report: &mut 
             (Ok(None), None) if here.is_some() => (NOT_HERE.into(), State::Missing),
             (Ok(None), None) => ("no pass yet for this exact code".into(), State::Missing),
             (Err(err), _) => {
-                let why = match backend.refusal() {
-                    Some(_) => {
-                        let org = backend.org().unwrap_or_default();
+                let org = backend.org().unwrap_or_default();
+                // What `whoami` and doctor say of sharing here, in the same words (C-17).
+                let why = match (backend.refusal(), backend.shared()) {
+                    (Some(_), results::Shared::No(why)) => format!("{org} didn't answer: {why}"),
+                    (Some(_), _) => {
                         format!("{org} didn't answer for this sign-in; `hushrun whoami` says why")
                     }
-                    None => format!("can't read earlier results ({err})"),
+                    (None, _) => format!("can't read earlier results ({err})"),
                 };
                 report.checks.push(ci(&label, &why));
                 continue;

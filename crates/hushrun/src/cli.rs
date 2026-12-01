@@ -511,8 +511,9 @@ pub enum BuildCommand {
     /// How much this machine takes part in the org's shared store of compiled code: on,
     /// observe or off. It can lower the org's shared mode here, never raise it.
     Share(BuildShareArgs),
-    /// Fetch the crates the org's newest build of each check named used (of this repository,
-    /// with none named), so later runs reuse them with no network and no token.
+    /// Fetch the compiled crates, Go packages and C and C++ objects the org's newest build of
+    /// each check named used (of this repository, with none named), so later runs reuse them
+    /// with no network and no token.
     ///
     /// For a sandbox's setup phase, which has the network and a credential. It takes an agent
     /// token in HUSHRUN_AGENT, an agent or a personal token in HUSHRUN_TOKEN, a person's sign-in
@@ -786,6 +787,21 @@ pub enum HookCommand {
     /// 0.
     #[command(name = "stop", hide = true)]
     Stop,
+    /// What a sandbox's setup script runs last: records what its steps did here, for `hushrun
+    /// doctor`, each step by the exit code it ended with.
+    #[command(name = "record", hide = true)]
+    Record(RecordArgs),
+}
+
+/// `hushrun hook record` (C-170).
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    /// The setup that ran.
+    #[arg(value_enum)]
+    pub by: crate::setup_record::By,
+    /// Each step it ran, in order, with the exit code it ended with: build-pull=0, fetch=1.
+    #[arg(value_name = "STEP=CODE", value_parser = crate::setup_record::parse_step)]
+    pub steps: Vec<(crate::cmd::session_start::Step, i32)>,
 }
 
 /// `hushrun hook session-start` (C-168).
@@ -991,9 +1007,11 @@ pub struct InitArgs {
     pub bake: bool,
 
     /// The agent clouds your team uses, comma-separated: claude-code, cursor, copilot, codex,
-    /// jules, devin, devcontainer, or none. init writes their files: hooks that send what a
-    /// session passed before it ends, Copilot's setup steps, a dev container's feature. Without
-    /// it, init writes none of them, and at a terminal says which this repository has files for.
+    /// jules, devin, devcontainer, antigravity, or none. init writes their files: hooks that send
+    /// what a session passed before it ends, Copilot's setup steps, a dev container's feature, and
+    /// raises a pinned hushrun too old for them. Without it, init writes none of them, and at a
+    /// terminal says which this repository has files for; in a hosted agent's sandbox, its plan
+    /// says the command that adds that platform's, and what only a person can do in its settings.
     #[arg(
         long,
         value_name = "LIST",

@@ -382,7 +382,9 @@ ok 4 adds zero
 hushrun takes the first of these:
 
 1. **`HUSHRUN_BACKEND`**, when it is set. Empty (`HUSHRUN_BACKEND=`), it turns results off: the
-   command always runs, and nothing is recorded.
+   command always runs, nothing is recorded, not even on this machine, and the run says so,
+   `hushrun: fmt running without skipping: results are off: HUSHRUN_BACKEND is empty`. To keep
+   results on this machine only, unset it instead.
 2. **The repository's backend**, which `package.json` names:
 
    ```json
@@ -434,6 +436,19 @@ brings it back; you have at most 20 machines in an org, and past that the sign-i
 page to revoke one on. `hushrun whoami` shows the key. For deploys, your
 machine's events count while you are a member of the org, unless the dashboard makes the repository CI-only
 ([ADR 0031](../adr/0031-membership-is-trust.md)).
+
+### What a run costs
+
+A run digests the repository's files before the command, to find a pass, and again after it, to
+record a pass only if the files didn't change under it. Each digest runs `git add -A` and
+`git write-tree` on a copy of the index, about as long as `git status`: some 50 to 100 ms in a
+repository of 800 files on a laptop. So a skip costs about 0.1 s, and a check that runs about
+0.2 s more than the command alone. A backend adds its own round trips: one request to look up,
+and one to record, the skip included. To a server across the internet each is a few tenths of a
+second, which is most of what a skip costs there. Plain and wrapped runs of one check can
+alternate in one target folder: with build reuse off, nothing a run gives the command changes
+what cargo compiles. A check with `tests` gives cargo a target runner, which runs test binaries
+and compiles nothing.
 
 ## In CI: GitHub Actions
 
@@ -931,6 +946,14 @@ hushrun: build: 32 of 35 crates reused, 3 built, saving about 17s
   the store, and turning reuse on doesn't make cargo rebuild what it built already. A
   `RUSTC_WRAPPER` you set, such as sccache's, stays, and then no Rust crate is reused. A CMake build
   folder gets the launcher when it is configured inside `hushrun run`.
+- **Plain and wrapped runs can alternate.** With reuse on or in `observe`, a run gives the command
+  `RUSTC_WRAPPER`, CMake's `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER`,
+  `MAKEFILES` and hushrun's own variables; with reuse off, none of them. cargo doesn't count the
+  wrapper in what makes a crate fresh, so `cargo clippy` and `hushrun run clippy -- cargo clippy`
+  in turn, in one target folder, compile nothing again: on starship 1.26, neither order rebuilt a
+  crate, after a source change or without one. A build script that prints
+  `cargo:rerun-if-env-changed=` for one of those variables runs again at each switch;
+  `cargo build -vv` names the variable.
 - **When it saves time.** Each new worktree or clone, with its own target folder, reuses what the
   others compiled, and so does a build after `cargo clean`, or of a file whose date changed but
   whose bytes didn't, which cargo would compile again. A program, a binary or a test binary, is

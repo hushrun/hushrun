@@ -6,6 +6,130 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **`hushrun build fetch --format json` says what it kept of each kind** (B-36): `kinds` lists
+  each kind and platform it asked for with the blocks its manifests `named` and the `blocks` and
+  `bytes` it kept, and `not_fetched` each kind whose manifest the backend didn't give, with
+  `why`. `blocks`, `bytes` and `hints` stay the totals. The fetch's `saved.json` in the store is
+  `hushrun.build-prefetched/v2`; a `v1` fetch is still read.
+- **`hushrun doctor --format json`'s `toolchain` and `setup` checks hold an object of their own**
+  ([ADR 0167](docs/adr/0167-doctor-says-what-a-sandbox-lacks-and-what-its-setup-did.md), C-140,
+  C-170): `toolchain: {tool, from, needs, state, found?}` and `setup: {by, state, stale?, at?,
+  commit?, steps?}`, in `hushrun.doctor/v1`'s schema. Additive: every other check is as it was.
+- **Session-start's stamp is its run in the setup record** (C-168, C-170):
+  `<cache dir>/setup.json` (`hushrun.setup/v1`) in place of `session-start.stamp`, which is no
+  longer read, so the first start after an upgrade runs its steps again.
+- **Cursor's install script records what it did** (C-145, C-170): last, it runs `hushrun hook
+  record cursor-build build-pull=<code> fetch=<code>`, and still always exits 0. `hushrun init
+  --agent-clouds cursor` replaces 0.22's script, which recorded nothing, when nobody edited it.
+  So does `recipes/agent-clouds/antigravity-env-setup.sh`, as `antigravity-setup`.
+- **init reads a program CI fills in from its env**
+  ([ADR 0169](docs/adr/0169-a-program-ci-fills-in-from-env.md), C-15): a step written
+  `${{ env.CARGO }} test --workspace`, where the job's or the workflow's `env` sets `CARGO: cargo`,
+  is `cargo test`'s check, wrapped as written. When an earlier step may set the variable to another
+  program through `$GITHUB_ENV`, as ripgrep's cross builds set `CARGO=cross`, init lists the line
+  under "Could also wrap" with the reason, under the name its program's line would take: a later,
+  lesser line such as `cargo +nightly test --benches` no longer takes `test`. A suggestion's `why`
+  in the plan's JSON can now say this too.
+
+### Added
+
+- Contract: **`hushrun init` in a hosted agent's sandbox says which, and what adds its files**
+  ([ADR 0168](docs/adr/0168-agent-cloud-files-a-pin-and-a-sandbox-can-tell.md), C-145, C-15). Run
+  in a platform's sandbox of C-140's table (Claude Code on the web, Cursor's cloud agents,
+  Copilot's, Codex cloud, Antigravity's Remote Agents), terminal or not, init's plan names it,
+  prints the command that adds that cloud's files unless `--agent-clouds` names it already, and
+  lists what only a person can do in the platform's settings: the allowed hosts, the credential and
+  the setup script, so an agent can tell them. init still writes a cloud's files only for the
+  clouds `--agent-clouds` names. New contract, additive: the JSON plan's `agentCloud`
+  (`platform`, `name`, `cloud`, `named`, `command`, `steps`), present only in such a sandbox.
+- Contract: **the skill is revision 5, and its "Setting hushrun up" names `--agent-clouds`** (C-24,
+  C-28): init writes a hosted platform's hooks only for the platforms the flag names, and the
+  platform's settings are the person's. `hushrun guide`'s setup section names each of the flag's
+  words and the plan's `agentCloud`. `hushrun skill update` rewrites a copy of revision 4 or older.
+- Contract: **the init plan's JSON gives the documentation a person could leave out of one scope**
+  ([ADR 0170](docs/adr/0170-documentation-a-person-leaves-out-of-one-scope.md), C-15): the one
+  scope's entry of `hushrun.init-plan/v1` gains `leaveOut`, the root's Markdown files and
+  `docs/**` that nothing init can read names or runs, as `exclude` patterns. New contract: the
+  `leaveOut` field.
+- **A sandbox's fetch keeps Go packages and C and C++ objects**
+  ([ADR 0166](docs/adr/0166-a-sandboxs-fetch-of-go-packages-and-c-objects.md), B-36): `hushrun
+  fetch` and `hushrun build fetch` ask the backend for the newest `go/1` manifest (in a Go
+  module) and `cc/1` manifest (for the C compiler's target triple) beside the Rust one, and keep
+  what they name for 24 hours, so a sandbox that goes offline after its setup reuses them as it
+  reuses Rust's crates, with the same checks as any download. A Go module's run from a fetch gets
+  Go's cache program. A kind an older backend refuses is named in one line, and the rest is
+  fetched. The backend needs nothing new.
+- **`hushrun doctor` names a toolchain older than the repository needs** (C-140), in a sandbox or
+  with `--hosts`: `rust-version`, the channel `rust-toolchain(.toml)` pins, `engines.node`,
+  `.nvmrc`, `.node-version` and go.mod's `go`, each against the tool here, in `counts_from`'s
+  words, such as `needs rust 1.95 or newer (Cargo.toml's rust-version), this is rust 1.94.0`, with
+  what fixes it in the environment's setup script. It installs nothing to find out (go is asked
+  with `GOTOOLCHAIN=local`, and rustc isn't asked where rustup would install the pinned toolchain),
+  and never fails for it.
+- **`hushrun doctor` says whether the platform ran hushrun's setup here** (C-170): for each setup
+  the sandbox runs (the session-start hook; Cursor's Build of `.cursor/hushrun-install.sh`;
+  Antigravity's Environment setup script), when it ran, for which commit, and what each step did
+  (`build pull done`, `none published yet`, `failed (exit 1): why`), stale when it ran for another
+  commit than HEAD or 24 hours or more ago, decided when doctor reads it; or that it never ran
+  here, with what to check (for Cursor: the environment.json location, the default branch, root).
+  The new, hidden `hushrun hook record BY STEP=CODE...` is how a setup script records its run.
+- **`hushrun init --agent-clouds` raises a pinned hushrun too old for the files it writes**
+  (ADR 0168, C-145). The hooks start hushrun through `npx --no-install`, so in a sandbox they run
+  the repository's own: a repository pinning `^0.15.0` got hooks for `hook session-start` (0.20.0),
+  the package store (0.22.0) or Antigravity's format (0.22.0) that did nothing. init compares
+  package.json's range, and the version its lockfile resolved (npm, pnpm, Yarn, Bun), with the
+  release each file needs, says so under package.json, and raises the range to this release's,
+  `^0.23.0`, and installs it, as it adds hushrun: shown with `--dry-run`, applied with `--yes`.
+  One table says which release each command needs, and `hushrun doctor`'s new `agent clouds`
+  check reads it too, for the hooks a repository already has. A hook an older hushrun runs still
+  ends cleanly: exit 0, and nothing on stdout but Antigravity's `{}`.
+- **init proposes leaving documentation out of one scope, and writes none of it** (ADR 0170,
+  C-15): where init keeps a repository in one scope, its plan lists those files with the
+  `hushrun.yaml` lines of a scope that leaves them out, so that a change to only the README can
+  skip every check. A file any tracked file names (`include_str!("../README.md")`, a build script's
+  `read_dir("docs/…")`) stays in, and nothing is proposed in a repository that runs a tool that
+  reads Markdown without naming it, such as dprint, Prettier, markdownlint, typos, lychee, mdBook
+  or pre-commit. init can't see a test that reads every file, so a person decides.
+
+### Fixed
+
+- **`hushrun run` says why it won't skip whatever turned results off** (C-11). An empty
+  `HUSHRUN_BACKEND` or an empty `HUSHRUN_CACHE_DIR` ran the command, recorded nothing and never
+  skipped without a word, as if results were on. The run now says so once, before the command, as
+  it already did in CI with nothing named: `hushrun: fmt running without skipping: results are
+  off: HUSHRUN_BACKEND is empty`. `-q`, and a run inside another such as a bake's, stay quiet. An
+  empty `HUSHRUN_BACKEND` still means off, not unset: to keep results on this machine only, unset
+  it.
+- **A run starts git fewer times** (D-10). The worktree digest every `hushrun run` makes, before
+  the command and again after it, asked git three times before `git add -A`: for the index, for
+  `core.splitIndex`, and for HEAD. It now asks once, `git rev-parse --git-path index
+  --shared-index-path`, which also tells an index that is split without `core.splitIndex`, and
+  reads HEAD only for a split index. The check after the command no longer asks git for the
+  `origin` remote, which only the record needs. That is five fewer git processes for a check
+  that runs and two fewer for a skip, about 10 ms each on macOS.
+- **init reads a quoted value with spaces written to `$GITHUB_ENV`** (ADR 0169, C-15): `echo
+  "FLAGS=--target ${{ matrix.target }}" >> $GITHUB_ENV` sets FLAGS alone, rather than counting as
+  a line that may set any variable, so the job's other variables are read exactly.
+- **A hosted sandbox with no credential is told its platform's, not to sign in** (C-140, C-141,
+  C-142): in a Cursor cloud agent's sandbox, the session hushrun asks for with Cursor's ID token
+  is no longer dropped when it fails: `whoami`, `doctor` and `hushrun run` say what was tried and
+  what came of it, such as the server's `Cursor team … isn't linked to acme: an owner or admin
+  links it on the dashboard's Agents page`, or the socket's error. In any hosted platform's
+  sandbox, those lines name that platform's credential (`HUSHRUN_AGENT` for Claude Code on the
+  web, the linked Cursor team, Copilot's setup steps, Codex's `HUSHRUN_BEARER`) and never
+  `hushrun login` or `HUSHRUN_TOKEN`. doctor's `credential` line is a warning when a named
+  backend gets nothing, and `shared` is no longer `ok` when the server refused this sandbox:
+  doctor, `whoami`, `ready` and `hook session-start` read one answer to whether results are
+  shared, and with results off its `credential` and `shared` lines say why. doctor says `Cursor
+  cloud agents' sandbox`. `hushrun init`'s plan in a hosted sandbox names the credential in the
+  same words, and says `What only a person can do, in Cursor cloud agents' settings`.
+- **The agent cloud probe asks a host under `*.r2.cloudflarestorage.com`**
+  (`scripts/agent-cloud-probe.sh`), which the allowlist's wildcard covers, instead of the apex,
+  which it doesn't, and says that an HTTP status or a TLS handshake failure from it means the
+  storage service was reached.
+
 ## [0.22.0] - 2026-11-30
 
 ### Changed

@@ -3,14 +3,18 @@
 What to put in each hosted agent platform so a session skips what this exact code already passed
 (ADR 0140 to 0143). Replace `acme` with your organization and `shop` with the repository's name.
 `hushrun init --agent-clouds <list>` writes the hooks, Cursor's install script and Copilot's setup
-steps for you.
+steps for you. Run in one of these platforms' sandboxes, init's plan names it, prints the command
+that adds its files, and lists what only a person can do in its settings: the hosts to allow, the
+credential and the setup script. Where package.json pins hushrun, the hooks run that one through
+`npx`: init raises a pin older than the files need (`hook session-start` needs 0.20.0, its package
+store pull and Antigravity's hooks 0.22.0), and `hushrun doctor` says when it is.
 
 | File | Platform | What it does |
 |---|---|---|
 | `claude-code-settings.json` | Claude Code on the web | `.claude/settings.json`: when a cloud session starts, `hushrun hook session-start` pulls the baked store and the package store and fetches the newest results (its setup script has no secrets), then tells Claude what this code already passed; when a session stops, sends waiting results |
 | `cursor.Dockerfile` | Cursor cloud agents | `.cursor/Dockerfile`: the hushrun binary; the baked store is pulled by the Build, not kept in a layer |
 | `cursor-hooks.json` | Cursor cloud agents | `.cursor/hooks.json`: sends waiting results when an agent stops |
-| `cursor-hushrun-install.sh` | Cursor cloud agents | `.cursor/hushrun-install.sh`: while Cursor builds the environment, installs hushrun if it is missing, pulls the baked store into `/hushrun` and fetches the newest results; always exits 0 |
+| `cursor-hushrun-install.sh` | Cursor cloud agents | `.cursor/hushrun-install.sh`: while Cursor builds the environment, installs hushrun if it is missing, pulls the baked store into `/hushrun`, fetches the newest results and records what it did for `hushrun doctor`; always exits 0 |
 | `cursor-environment.json` | Cursor cloud agents | `.cursor/environment.json`: `install` runs that script, after the install command already there |
 | `copilot-setup-steps.yml` | GitHub Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`: a session from the job's ID token, and the baked store |
 | `copilot-hooks.json` | GitHub Copilot cloud agent | `.github/hooks/hushrun.json`: sends waiting results when the session ends |
@@ -60,6 +64,16 @@ A dev container gets hushrun from its feature, `ghcr.io/hushrun/features/hushrun
 
 The hosts to allow, where a platform limits the network: `api.hushrun.com`,
 `registry.hushrun.com` and `*.r2.cloudflarestorage.com`. `hushrun doctor` checks them.
+
+In a sandbox, `hushrun doctor` also says whether the platform ran hushrun's setup there: the
+session-start hook, Cursor's install script and Antigravity's setup script each record what they
+did in `setup.json` in hushrun's cache directory (the scripts through `hushrun hook record`, from
+hushrun 0.23.0), and doctor says when each ran, for which commit, and what each step did, or that
+it never ran and what to check. Session-start's run there is also its stamp: a start on the same
+commit within 10 minutes runs no step again. It names a toolchain older than the repository asks
+for (`rust-version`, `rust-toolchain.toml`, `engines.node`, `.nvmrc`, go.mod's `go`) and what to
+put in the environment's setup script, such as `rustup toolchain install stable && rustup default
+stable`.
 
 Antigravity keeps a remote project's setup script in its settings, so `hushrun init` can't write
 it: paste `antigravity-env-setup.sh` there whole, and edit its install command (`npm ci`).

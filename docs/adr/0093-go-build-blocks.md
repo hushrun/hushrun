@@ -3,6 +3,8 @@
 - **Status:** accepted
 - **Date:** 2026-11-16
 - **Rules:** B-39 to B-47; B-25, B-26, B-29, B-34 read for Go
+- **Amended by:** [0166](0166-a-sandboxs-fetch-of-go-packages-and-c-objects.md): `hushrun build
+  fetch` fetches Go packages and C and C++ objects too
 
 ## Context
 

@@ -21,7 +21,9 @@ use crate::context::{Content, Source};
 use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
-mod sandbox;
+pub(crate) mod sandbox;
+mod setup_runs;
+mod toolchains;
 
 /// Clock skew beyond this is a warning: P-6 compares `passed` and `failed` within 60 s.
 const SKEW_WARNING: Duration = Duration::from_secs(30);
@@ -47,13 +49,44 @@ impl Level {
     }
 }
 
+/// One check's line, and what JSON adds to it under a key of its own: \[ADR 0167\] `toolchain` and
+/// `setup`.
+struct Check {
+    name: &'static str,
+    level: Level,
+    detail: String,
+    more: Option<(&'static str, serde_json::Value)>,
+}
+
 struct Report {
-    checks: Vec<(&'static str, Level, String)>,
+    checks: Vec<Check>,
 }
 
 impl Report {
     fn add(&mut self, name: &'static str, level: Level, detail: impl Into<String>) {
-        self.checks.push((name, level, detail.into()));
+        self.checks.push(Check {
+            name,
+            level,
+            detail: detail.into(),
+            more: None,
+        });
+    }
+
+    /// A line whose JSON holds `value` under `key` besides.
+    fn add_with(
+        &mut self,
+        name: &'static str,
+        level: Level,
+        detail: impl Into<String>,
+        key: &'static str,
+        value: serde_json::Value,
+    ) {
+        self.checks.push(Check {
+            name,
+            level,
+            detail: detail.into(),
+            more: Some((key, value)),
+        });
     }
 }
 
@@ -74,8 +107,8 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
         Level::Ok,
         match app.run.provider {
             Provider::Local if hushrun_ci::sandbox(&app.env).is_some() => format!(
-                "local run (not CI): {}'s sandbox",
-                hushrun_ci::sandbox(&app.env).map_or("an agent", |p| p.name)
+                "local run (not CI): {} sandbox",
+                hushrun_ci::sandbox(&app.env).map_or("an agent's".into(), |p| p.possessive())
             ),
             Provider::Local if app.env.agent_set() => {
                 "local run (not CI), as HUSHRUN_AGENT says".to_string()
@@ -98,6 +131,7 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
 
     agent_string(&mut report, app);
     skills(&mut report, app);
+    agent_clouds(&mut report, app);
 
     // Where `hushrun run` records results, and as whom (C-17): before hushrun.yaml, which a
     // repository that only uses `hushrun run` doesn't have.
@@ -110,7 +144,22 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
     );
     // \[ADR 0140\] In a coding agent's sandbox, or with --hosts: the platform, the credential's
     // source, the hosts, the allowlist's entry and what is shared (C-140).
-    sandbox::check(&mut report, &app.env, identity.place.as_ref(), args.hosts);
+    let sandbox = sandbox::check(
+        &mut report,
+        &app.env,
+        identity.place.as_ref(),
+        identity.shared.as_ref(),
+        identity.off.as_deref(),
+        args.hosts,
+    );
+    // \[ADR 0167\] There too: whether this machine's toolchains are the ones the repository asks
+    // for, and what the platform's setup did here (C-140, C-170). Neither changes anything, or
+    // fails doctor.
+    if let Some(platform) = sandbox {
+        let root = crate::cmd::login::repository_root(app.global);
+        toolchains::check(&mut report, root.as_deref());
+        setup_runs::check(&mut report, platform, root.as_deref(), app.now.millis());
+    }
 
     // Configuration.
     let content = match Content::open(app.global, Source::Repo(Snapshot::default())) {
@@ -485,6 +534,68 @@ fn skills(report: &mut Report, app: &App<'_>) {
             "no copy of hushrun's skill for coding agents: hushrun init writes the repository's",
         );
     }
+}
+
+/// \[ADR 0168\] Whether the hushrun package.json pins has what the agent clouds' hooks in the
+/// repository start through npx (C-145), as init's plan reads it: one table, `setup::agents::NEEDS`,
+/// and one verdict, `setup::pin::Pin::verdict`. Nothing to say without such a hook, or a pin.
+fn agent_clouds(report: &mut Report, app: &App<'_>) {
+    use setup::agents::{self, Cloud};
+    use setup::pin::{Pin, Verdict};
+    let Some(root) = crate::cmd::skill::repository_root(app.global) else {
+        return;
+    };
+    let Ok(package) = std::fs::read_to_string(root.join("package.json")) else {
+        return;
+    };
+    let Some(pin) = Pin::read(&root, &package, &setup::npm_package_name()) else {
+        return;
+    };
+    let needs = agents::needs(&root, &Cloud::ALL, &[]);
+    let Some((path, need)) = agents::newest(&needs) else {
+        return;
+    };
+    let clouds: Vec<&str> = Cloud::ALL
+        .iter()
+        .filter(|cloud| {
+            needs
+                .iter()
+                .any(|(p, _)| cloud.paths().contains(&p.as_str()))
+        })
+        .map(|cloud| cloud.word())
+        .collect();
+    let fix = format!(
+        "`{} init --agent-clouds {} --yes` raises it",
+        crate::cmd::ready::hushrun(),
+        clouds.join(",")
+    );
+    let (level, said) = match pin.verdict(&need.version()) {
+        Verdict::Meets => (
+            Level::Ok,
+            format!(
+                "the agent clouds' hooks need hushrun {} or later, and {} has it",
+                need.since,
+                pin.said()
+            ),
+        ),
+        Verdict::Older => (
+            Level::Warning,
+            format!(
+                "{}, and {} is older, so the hook does nothing in a sandbox: {fix}",
+                need.started_by(path),
+                pin.said()
+            ),
+        ),
+        Verdict::Unknown => (
+            Level::Warning,
+            format!(
+                "{}, and which hushrun {} installs can't be told from here",
+                need.started_by(path),
+                pin.said()
+            ),
+        ),
+    };
+    report.add("agent clouds", level, said);
 }
 
 /// \[ADR 0046\] `HUSHRUN_AGENT`: whether hushrun can read it, and whether its key can sign. A string
@@ -881,18 +992,30 @@ fn gitlab(report: &mut Report, app: &App<'_>, policy: &Policy) {
 }
 
 fn finish(app: &App<'_>, report: Report) -> CmdResult {
-    let failed = report.checks.iter().any(|(_, l, _)| *l == Level::Error);
+    let failed = report.checks.iter().any(|c| c.level == Level::Error);
     match app.global.format {
         Format::Json => output::print_json(&json!({
             "schema": "hushrun.doctor/v1",
             "ok": !failed,
-            "checks": report.checks.iter().map(|(name, level, detail)| json!({
-                "check": name, "status": level.as_str(), "detail": detail,
-            })).collect::<Vec<_>>(),
+            "checks": report.checks.iter().map(|c| {
+                let mut check = json!({
+                    "check": c.name, "status": c.level.as_str(), "detail": c.detail,
+                });
+                if let Some((key, value)) = &c.more {
+                    check[*key] = value.clone();
+                }
+                check
+            }).collect::<Vec<_>>(),
         }))?,
         _ => {
             let mut text = String::new();
-            for (name, level, detail) in &report.checks {
+            for Check {
+                name,
+                level,
+                detail,
+                ..
+            } in &report.checks
+            {
                 let mark = match level {
                     Level::Ok => "ok  ",
                     Level::Warning => "warn",

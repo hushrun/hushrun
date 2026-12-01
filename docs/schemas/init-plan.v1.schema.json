@@ -23,7 +23,8 @@
           "dir": {"description": "A project's directory, relative to the root; empty for the root.", "type": "string"},
           "include": {"type": "array", "items": {"type": "string"}},
           "exclude": {"type": "array", "items": {"type": "string"}},
-          "external": {"description": "What the project builds against outside the repository.", "type": "array", "items": {"type": "string"}}
+          "external": {"description": "What the project builds against outside the repository.", "type": "array", "items": {"type": "string"}},
+          "leaveOut": {"description": "(ADR 0170) For the one scope: the documentation nothing init can read names or runs, as `exclude` patterns (each of the root's Markdown files by name, and `docs/**`), which a person could leave out of it with a scope of their own in hushrun.yaml. init writes none of it: it can't see a check that reads files it doesn't name, such as a test that reads every file. The notes give the lines to use.", "type": "array", "items": {"type": "string"}}
         }
       }
     },
@@ -166,7 +167,7 @@
       }
     },
     "suggestions": {
-      "description": "Lines init could also wrap, for a person to decide; init applies none. Each is a test script: in a job whose id or `name` holds test, spec, check, unit or integration, in any case, a command the table of commands doesn't know that runs a script of the repository whose file name has a word (split at `-`, `_`, `.` and a capital after a small letter) such as test, tests, spec, check, unit, integration, runtests or testall, as `./scripts/test.sh`, `bash scripts/ci/test.sh` or `./runtest` do. Or (ADR 0055) a task of the repository's own, `cargo xtask <task>`, in any job, that the table doesn't know: one whose task isn't a task runner's name and that doesn't run with `--check`. A script or a task can deploy or write reports, which a skip wouldn't, so a person decides. A line the shell or CI changes, or that a `cd` moves where init can't follow, isn't one, nor is a command a wrapped script runs.",
+      "description": "Lines init could also wrap, for a person to decide; init applies none. Each is a test script: in a job whose id or `name` holds test, spec, check, unit or integration, in any case, a command the table of commands doesn't know that runs a script of the repository whose file name has a word (split at `-`, `_`, `.` and a capital after a small letter) such as test, tests, spec, check, unit, integration, runtests or testall, as `./scripts/test.sh`, `bash scripts/ci/test.sh` or `./runtest` do. Or (ADR 0055) a task of the repository's own, `cargo xtask <task>`, in any job, that the table doesn't know: one whose task isn't a task runner's name and that doesn't run with `--check`. A script or a task can deploy or write reports, which a skip wouldn't, so a person decides. Or (ADR 0169) a line the table knows whose program is `${{ env.NAME }}`, which an earlier step may set to another program through `$GITHUB_ENV`, as a cross build sets `CARGO=cross`: `why` says what it may become, and what else of its words hushrun can't vouch for. A line the shell or CI changes, or that a `cd` moves where init can't follow, isn't one, nor is a command a wrapped script runs.",
       "type": "array",
       "items": {
         "type": "object",
@@ -177,7 +178,7 @@
           "job": {"description": "The job's id.", "type": "string"},
           "line": {"description": "The line it starts on, from 1.", "type": "integer", "minimum": 1},
           "dir": {"description": "The directory it runs in, relative to the root, `/`-separated: empty at the root.", "type": "string"},
-          "check": {"description": "The check it would be: its script's file name without the extension, or (ADR 0055) its task, made a name, as `hushrun run --` names it. When another command here has that name, or another job runs the same command, its job's id goes in front, then a number, as init names what it wraps.", "type": "string"},
+          "check": {"description": "The check it would be: its script's file name without the extension, or (ADR 0055) its task, made a name, as `hushrun run --` names it. When another command here has that name, or another job runs the same command, its job's id goes in front, then a number, as init names what it wraps. (ADR 0169) A line whose program may change takes the name its program's line would, among the lines init wraps.", "type": "string"},
           "before": {"description": "The command, as init read it.", "type": "string"},
           "after": {"description": "The line to use in its place: `hushrun run [--scope <scope>] <check> -- <before>`.", "type": "string"},
           "setup": {"description": "Whether its job has hushrun once init is done, as a job's `setup` says: added, present or none. With none, its job needs hushrun installed first.", "enum": ["added", "present", "none"]},
@@ -206,6 +207,20 @@
         "required": ["path", "change"],
         "additionalProperties": false,
         "properties": {"path": {"type": "string"}, "change": {"type": "string"}}
+      }
+    },
+    "agentCloud": {
+      "description": "Only in a plan made in a hosted platform's sandbox (C-140, C-145; ADR 0168): which platform, the command that adds its cloud's files unless --agent-clouds names it already, and what only a person can do in that platform's settings. Absent anywhere else.",
+      "type": "object",
+      "required": ["platform", "name", "cloud", "named", "command", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "platform": {"description": "The platform's id in C-140's table, such as `claude-code-web`.", "type": "string"},
+        "name": {"description": "The platform's name, such as `Claude Code on the web`.", "type": "string"},
+        "cloud": {"description": "Its word for --agent-clouds, such as `claude-code`.", "type": "string"},
+        "named": {"description": "Whether --agent-clouds names it.", "type": "boolean"},
+        "command": {"description": "The init command that adds its files, with the clouds named and its own; null when --agent-clouds names it already.", "type": ["string", "null"]},
+        "steps": {"description": "What only a person can do in the platform's settings, a sentence each, in order: the allowed hosts, the credential, the setup script.", "type": "array", "items": {"type": "string"}}
       }
     },
     "notes": {"description": "What else the plan says, a sentence each: why it wraps nothing; what the org gets and what hushrun.yaml gets from it once signed in, as `<heading>: <line>`; why one scope; what to change by hand.", "type": "array", "items": {"type": "string"}}

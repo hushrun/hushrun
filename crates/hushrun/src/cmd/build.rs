@@ -138,8 +138,19 @@ fn fetch(global: &GlobalOpts, place: &Place, checks: &[String]) -> CmdResult {
             })
             .collect()
     };
+    // The kinds whose blocks a later run here could ask for (B-36, as a bake asks, B-63): Go's
+    // packages in a Go module, for `GOOS_GOARCH`; C and C++ objects for the C compiler's target
+    // triple. `rustc/1` comes with each check's own `open`.
+    let folder = std::env::current_dir().ok();
+    let mut wanted = Vec::new();
+    if let Some(platform) = folder.as_deref().and_then(hushrun_build::go::probe::env_of) {
+        wanted.push((hushrun_build::model::Kind::Go, platform));
+    }
+    if let Some(triple) = folder.as_deref().and_then(cc_target) {
+        wanted.push((hushrun_build::model::Kind::Cc, triple));
+    }
     let relay = std::sync::Arc::new(crate::cmd::build_relay::Relay::start(config).map_err(failed)?);
-    let fetched = relay.fetch_for_later(&checks);
+    let fetched = relay.fetch_for_later(&checks, &wanted);
     // What the relay said on the way, such as a store's host it couldn't reach (B-26).
     if global.quiet == 0 {
         for line in relay.take_lines() {
@@ -152,26 +163,77 @@ fn fetch(global: &GlobalOpts, place: &Place, checks: &[String]) -> CmdResult {
             "blocks": fetched.blocks,
             "bytes": fetched.bytes,
             "hints": fetched.hints,
+            "kinds": fetched.kinds.iter().map(|k| json!({
+                "kind": k.kind.word(),
+                "platform": k.platform,
+                "named": k.named,
+                "blocks": k.blocks,
+                "bytes": k.bytes,
+            })).collect::<Vec<_>>(),
+            "not_fetched": fetched.missed.iter().map(|m| json!({
+                "kind": m.kind.word(),
+                "platform": m.platform,
+                "why": m.why,
+            })).collect::<Vec<_>>(),
             "store": store,
             "good_for_hours": 24,
         }))?;
         return Ok(Exit::Ok);
     }
     if global.quiet == 0 {
+        for missed in &fetched.missed {
+            eprintln!(
+                "hushrun: build fetch: no {} for {} were fetched, so a later run here compiles them: {}",
+                fetched_noun(missed.kind, 2),
+                missed.platform,
+                missed.why
+            );
+        }
         output::print(&format!(
-            "Fetched {} compiled {} ({}) and {} {} for later runs here, good for 24 hours. No token was kept.\n",
-            fetched.blocks,
-            if fetched.blocks == 1 {
-                "crate"
-            } else {
-                "crates"
-            },
+            "Fetched {} ({}) and {} {} for later runs here, good for 24 hours. No token was kept.\n",
+            fetched_what(&fetched),
             size(fetched.bytes),
             fetched.hints,
             if fetched.hints == 1 { "hint" } else { "hints" },
         ))?;
     }
     Ok(Exit::Ok)
+}
+
+/// What a fetch kept, in words (B-36): its compiled crates always, then each other kind whose
+/// manifests named any block, such as `2 compiled crates, 31 Go packages, 3 C and C++ objects`.
+/// A kind no build of the repository compiled (C in a Rust repository) is left out.
+fn fetched_what(fetched: &crate::cmd::build_relay::saved::Fetched) -> String {
+    use hushrun_build::model::Kind;
+    let rust = fetched
+        .kinds
+        .iter()
+        .find(|k| k.kind == Kind::Rustc)
+        .map_or(0, |k| k.blocks);
+    let mut parts = vec![format!("{rust} {}", fetched_noun(Kind::Rustc, rust))];
+    parts.extend(
+        fetched
+            .kinds
+            .iter()
+            .filter(|k| k.kind != Kind::Rustc && k.named > 0)
+            .map(|k| format!("{} {}", k.blocks, fetched_noun(k.kind, k.blocks))),
+    );
+    parts.join(", ")
+}
+
+/// The words for `count` blocks of `kind` in a fetch's lines.
+fn fetched_noun(kind: hushrun_build::model::Kind, count: usize) -> &'static str {
+    use hushrun_build::model::Kind;
+    match (kind, count == 1) {
+        (Kind::Rustc, true) => "compiled crate",
+        (Kind::Rustc, false) => "compiled crates",
+        (Kind::Go, true) => "Go package",
+        (Kind::Go, false) => "Go packages",
+        (Kind::Cc, true) => "C or C++ object",
+        (Kind::Cc, false) => "C and C++ objects",
+        (_, true) => "block",
+        (_, false) => "blocks",
+    }
 }
 
 /// `hushrun build status --format json`'s `baked`: the state of the baked store named, its word
