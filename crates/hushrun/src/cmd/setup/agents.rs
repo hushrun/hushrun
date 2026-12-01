@@ -271,7 +271,11 @@ impl Sandbox {
             "Allowed hosts: {}",
             crate::cmd::doctor::sandbox::allowlist_line(Some(platform), &hosts)
         );
-        let (credential, setup) = person_steps(cloud);
+        // The platform's credential in the words C-141's lines use where they find none: one phrase,
+        // beside the platforms' table.
+        let credential =
+            hushrun_ci::platforms::credential(platform).unwrap_or("the one its docs name");
+        let setup = setup_step(cloud);
         Some(Sandbox {
             platform,
             cloud,
@@ -294,7 +298,10 @@ impl Sandbox {
             ),
             None => println!("\nThis runs in {name}, a hosted agent's sandbox."),
         }
-        println!("What only a person can do, in {name}'s settings:");
+        println!(
+            "What only a person can do, in {} settings:",
+            self.platform.possessive()
+        );
         for step in &self.steps {
             println!("  - {step}");
         }
@@ -313,37 +320,20 @@ impl Sandbox {
     }
 }
 
-/// \[ADR 0168\] Where a cloud's credential comes from, and what its setup script does: each in
-/// that platform's settings, which only a person can change. The hosts are C-140's table's.
-fn person_steps(cloud: Cloud) -> (&'static str, String) {
+/// \[ADR 0168\] What a cloud's setup script does, in that platform's settings, which only a person
+/// can change. Its credential is `hushrun_ci::platforms::credential`'s, and its hosts C-140's
+/// table's.
+fn setup_step(cloud: Cloud) -> String {
     match cloud {
-        Cloud::ClaudeCode => (
-            "to share results with CI and the team, the environment variable HUSHRUN_AGENT, set to the string `hushrun token create` prints; without it, results stay in the session",
-            "one in the environment's settings that installs the dependencies, such as npm ci, which installs hushrun; the SessionStart hook pulls the stores once the session has its variables".into(),
-        ),
-        Cloud::Cursor => (
-            "no secret: an owner or admin links the Cursor team under Cursor teams on the dashboard's Agents page; without the link, results stay in the sandbox",
-            "point the environment's environment.json location at the committed .cursor/environment.json, whose install runs .cursor/hushrun-install.sh, once it is merged to the default branch, which Builds read".into(),
-        ),
-        Cloud::Copilot => (
-            "no secret: the setup steps' job swaps its ID token for a session, for a repository the organization connected (hushrun init connects it)",
-            "merge .github/workflows/copilot-setup-steps.yml to the default branch, where Copilot reads it".into(),
-        ),
-        Cloud::Codex => (
-            "a bearer token from `hushrun token create --bearer`, stored as the environment's secret HUSHRUN_BEARER, which the setup script swaps for a session",
-            "the environment's setup script installs the dependencies, swaps that token for a session and fetches results while there is a network, as recipes/agent-clouds/codex-setup.sh does".into(),
-        ),
-        Cloud::Antigravity => (
-            "HUSHRUN_REGISTRY_TOKEN for a private repository's pulls, and HUSHRUN_AGENT to share results, in the project's secret store if it has one, never in the setup script",
-            format!(
-                "paste recipes/agent-clouds/antigravity-env-setup.sh into the remote project's Environment setup script, with your install command: {ANTIGRAVITY_SETUP_URL}"
-            ),
+        Cloud::ClaudeCode => "one in the environment's settings that installs the dependencies, such as npm ci, which installs hushrun; the SessionStart hook pulls the stores once the session has its variables".into(),
+        Cloud::Cursor => "point the environment's environment.json location at the committed .cursor/environment.json, whose install runs .cursor/hushrun-install.sh, once it is merged to the default branch, which Builds read".into(),
+        Cloud::Copilot => "merge .github/workflows/copilot-setup-steps.yml to the default branch, where Copilot reads it".into(),
+        Cloud::Codex => "the environment's setup script installs the dependencies, swaps HUSHRUN_BEARER for a session and fetches results while there is a network, as recipes/agent-clouds/codex-setup.sh does".into(),
+        Cloud::Antigravity => format!(
+            "paste recipes/agent-clouds/antigravity-env-setup.sh into the remote project's Environment setup script, with your install command, and for a private repository's pulls put HUSHRUN_REGISTRY_TOKEN in the project's secret store, never in the script: {ANTIGRAVITY_SETUP_URL}"
         ),
         // No hosted platform of C-140's table is one of these.
-        Cloud::Jules | Cloud::Devin | Cloud::Devcontainer => (
-            "the one its docs name",
-            "the one its docs name".into(),
-        ),
+        Cloud::Jules | Cloud::Devin | Cloud::Devcontainer => "the one its docs name".into(),
     }
 }
 
@@ -1597,8 +1587,12 @@ mod tests {
         {
             let cloud = Cloud::of_platform(platform.id)
                 .unwrap_or_else(|| panic!("{}: no cloud", platform.id));
-            let (credential, setup) = person_steps(cloud);
-            assert!(!credential.contains("docs name") && !setup.contains("docs name"));
+            assert!(
+                hushrun_ci::platforms::credential(platform).is_some(),
+                "{}",
+                platform.id
+            );
+            assert!(!setup_step(cloud).contains("docs name"), "{}", platform.id);
         }
     }
 

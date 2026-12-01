@@ -149,6 +149,7 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
         &app.env,
         identity.place.as_ref(),
         identity.shared.as_ref(),
+        identity.off.as_deref(),
         args.hosts,
     );
     // \[ADR 0167\] There too: whether this machine's toolchains are the ones the repository asks

@@ -89,6 +89,7 @@ pub(super) fn check(
     env: &hushrun_ci::Env,
     place: Option<&Place>,
     shared: Option<&Shared>,
+    off: Option<&str>,
     asked: bool,
 ) -> Option<Option<&'static Platform>> {
     let detected = hushrun_ci::detection(env);
@@ -101,7 +102,7 @@ pub(super) fn check(
         None if asked => report.add("sandbox", Level::Ok, "no coding agent's sandbox detected"),
         None => return None,
     }
-    let (level, line) = credential_check(env, place, shared);
+    let (level, line) = credential_check(env, place, shared, off);
     report.add("credential", level, line);
     let backend = match place {
         Some(Place::Server { base, .. }) => Some(base.as_str()),
@@ -154,7 +155,7 @@ pub(super) fn check(
         },
         allowlist,
     );
-    let (level, line) = shared_check(place, shared);
+    let (level, line) = shared_check(place, shared, off);
     report.add("shared", level, line);
     Some(platform)
 }
@@ -166,6 +167,7 @@ fn credential_check(
     env: &hushrun_ci::Env,
     place: Option<&Place>,
     shared: Option<&Shared>,
+    off: Option<&str>,
 ) -> (Level, String) {
     let hosted = crate::results::hosted_sandbox(env).is_some();
     match (place, shared) {
@@ -182,7 +184,7 @@ fn credential_check(
                 ..
             }),
             _,
-        ) => (Level::Warning, credential_line(env, place)),
+        ) => (Level::Warning, credential_line(env, place, off)),
         (
             Some(Place::Directory {
                 local: Local::SignedOut { no_credential, .. },
@@ -198,7 +200,7 @@ fn credential_check(
                 })
             ),
         ),
-        _ => (Level::Ok, credential_line(env, place)),
+        _ => (Level::Ok, credential_line(env, place, off)),
     }
 }
 
@@ -253,8 +255,8 @@ pub fn sandbox_line(platform: &Platform) -> String {
     line
 }
 
-/// Where the credential comes from, by name only.
-pub fn credential_line(env: &hushrun_ci::Env, place: Option<&Place>) -> String {
+/// Where the credential comes from, by name only; with no place, results are off, for `off`.
+pub fn credential_line(env: &hushrun_ci::Env, place: Option<&Place>, off: Option<&str>) -> String {
     match place {
         Some(Place::Server { credential, .. }) => match credential {
             Credential::Agent => "HUSHRUN_AGENT (the agent token and its key)".to_string(),
@@ -279,13 +281,17 @@ pub fn credential_line(env: &hushrun_ci::Env, place: Option<&Place>) -> String {
         Some(Place::Directory { .. }) => {
             "none needed: results stay on this machine for this session".to_string()
         }
-        None => "none: results are off".to_string(),
+        None => off_line("none", off),
     }
 }
 
 /// What will be shared, as [`crate::results::Backend::shared`] says: a warning when a named
 /// server gets nothing from here.
-fn shared_check(place: Option<&Place>, shared: Option<&Shared>) -> (Level, String) {
+fn shared_check(
+    place: Option<&Place>,
+    shared: Option<&Shared>,
+    off: Option<&str>,
+) -> (Level, String) {
     match (place, shared) {
         (Some(Place::Server { base, .. }), Some(Shared::No(_))) => (
             Level::Warning,
@@ -293,12 +299,13 @@ fn shared_check(place: Option<&Place>, shared: Option<&Shared>) -> (Level, Strin
                 "nothing: {base} records no result from here, and no pass there skips a check here: the credential and results lines say why"
             ),
         ),
-        _ => (Level::Ok, shared_line(place)),
+        _ => (Level::Ok, shared_line(place, off)),
     }
 }
 
-/// What will be shared, where a server takes what this sandbox sends.
-pub fn shared_line(place: Option<&Place>) -> String {
+/// What will be shared, where a server takes what this sandbox sends; with no place, results are
+/// off, for `off`.
+pub fn shared_line(place: Option<&Place>, off: Option<&str>) -> String {
     match place {
         Some(Place::Server { base, .. }) => {
             format!("checks' results go to {base}, and passes there skip checks here")
@@ -313,7 +320,15 @@ pub fn shared_line(place: Option<&Place>) -> String {
             "nothing: results stay in this sandbox, and skip checks only within this session"
                 .to_string()
         }
-        None => "nothing: results are off".to_string(),
+        None => off_line("nothing", off),
+    }
+}
+
+/// `<what>: results are off`, and why, as the `results` line says it (C-11).
+fn off_line(what: &str, off: Option<&str>) -> String {
+    match off {
+        Some(why) => format!("{what}: results are off: {why}"),
+        None => format!("{what}: results are off"),
     }
 }
 
@@ -406,10 +421,10 @@ mod tests {
             local: Local::Unnamed,
         };
         assert_eq!(
-            credential_line(&env, Some(&dir)),
+            credential_line(&env, Some(&dir), None),
             "none needed: results stay on this machine for this session"
         );
-        assert!(shared_line(Some(&dir)).contains("only within this session"));
+        assert!(shared_line(Some(&dir), None).contains("only within this session"));
         let server = Place::Server {
             base: "https://api.hushrun.com/o/acme".into(),
             named_by: crate::results::NamedBy::Agent,
@@ -417,8 +432,23 @@ mod tests {
             withheld: false,
         };
         assert_eq!(
-            credential_line(&env, Some(&server)),
+            credential_line(&env, Some(&server), None),
             "HUSHRUN_AGENT (the agent token and its key)"
+        );
+    }
+
+    // covers: C-140
+    #[test]
+    fn with_results_off_the_lines_say_why() {
+        let env = hushrun_ci::Env::from_pairs([("CURSOR_AGENT_SOCKET", "/nonexistent")]);
+        let why = crate::results::Off::EmptyBackend.reason();
+        assert_eq!(
+            credential_line(&env, None, Some(why)),
+            "none: results are off: HUSHRUN_BACKEND is empty"
+        );
+        assert_eq!(
+            shared_line(None, Some(why)),
+            "nothing: results are off: HUSHRUN_BACKEND is empty"
         );
     }
 }
