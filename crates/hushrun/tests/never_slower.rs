@@ -1,0 +1,641 @@
+//! What `hushrun run NAME -- COMMAND` asks of its server, and when: the requests and the order of
+//! events behind the run guide's budget, never how long anything took. \[ADR 0171\] A pass this
+//! machine recorded skips with no request (C-171).
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant, SystemTime};
+
+use hushrun_testkit::env::Hermetic as _;
+use hushrun_testkit::fake_results::{FakeResults, Seen};
+use hushrun_testkit::git;
+use serde_json::{Value, json};
+
+/// Variables a test must never inherit: these tests may run in CI, or under a coding agent.
+const CLEARED: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "CIRCLECI",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "HUSHRUN_AGENT",
+    "HUSHRUN_AUTH",
+    "HUSHRUN_CONFIG",
+    "HUSHRUN_DETACH",
+    "HUSHRUN_FORMAT",
+    "HUSHRUN_HOST",
+    "HUSHRUN_INSIDE_RUN",
+    "HUSHRUN_INVOKED_BY",
+    "HUSHRUN_LOG",
+    "HUSHRUN_OWN_PASS_SECONDS",
+    "HUSHRUN_PROVIDER",
+    "HUSHRUN_BUILD",
+    "HUSHRUN_BUILD_SESSION",
+    "RUSTC_WRAPPER",
+    "npm_lifecycle_event",
+];
+
+const PACKAGE: &str = r#"{
+  "name": "shop",
+  "scripts": {
+    "test": "hushrun run unit -- sh checks/test.sh"
+  }
+}
+"#;
+
+/// The check every test here runs, as package.json's `test` script runs it.
+const UNIT: &[&str] = &["run", "unit", "--", "sh", "checks/test.sh"];
+
+/// A process a run leaves behind does its work: see `HUSHRUN_DETACH` (C-172).
+const DETACHED: (&str, &str) = ("HUSHRUN_DETACH", "on");
+/// The run does all of its work itself.
+const IN_THE_RUN: (&str, &str) = ("HUSHRUN_DETACH", "off");
+
+/// A repository whose one check passes, a cache of its own, and the fake as its backend.
+struct Repo {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    backend: String,
+}
+
+impl Repo {
+    fn new(fake: &FakeResults) -> Repo {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("real path");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("checks")).expect("mkdir");
+        std::fs::write(repo.join("package.json"), PACKAGE).expect("write");
+        std::fs::write(repo.join("checks/test.sh"), "exit 0\n").expect("write");
+        std::fs::write(repo.join("lib.txt"), "one\n").expect("write");
+        git::init(&repo, "sha1");
+        git::run(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/shop.git",
+            ],
+            None,
+        );
+        git::commit_all(&repo, "one");
+        Repo {
+            _dir: dir,
+            root,
+            repo,
+            backend: fake.url(),
+        }
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    fn command(&self, args: &[&str], vars: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        for var in CLEARED {
+            cmd.env_remove(var);
+        }
+        cmd.hermetic();
+        cmd.current_dir(&self.repo)
+            .env("HUSHRUN_BACKEND", &self.backend)
+            .env("HUSHRUN_TOKEN", FakeResults::TOKEN)
+            .env("HUSHRUN_CACHE_DIR", self.cache())
+            .env(
+                "HUSHRUN_CREDENTIALS",
+                self.root.join("none/credentials.json"),
+            )
+            .env("HUSHRUN_NO_UPDATE_CHECK", "1")
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args);
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        cmd
+    }
+
+    fn hushrun(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
+        self.command(args, vars).output().expect("hushrun")
+    }
+
+    /// `hushrun run unit -- sh checks/test.sh`, which must exit 0.
+    fn unit(&self, vars: &[(&str, &str)]) -> String {
+        let out = self.hushrun(UNIT, vars);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stderr(&out)
+    }
+
+    /// This machine's own pass of `key`, as its file has it.
+    fn own_pass(&self, key: &str) -> Option<Value> {
+        let dir = std::fs::read_dir(self.cache().join("passes")).ok()?;
+        let path = dir.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
+            let name = p.file_name().expect("name").to_string_lossy().into_owned();
+            name.starts_with(&format!("{key}-")) && name.ends_with(".json")
+        })?;
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    /// Rewrites this machine's own pass of `key` with `edit`, as time or another writer would.
+    fn edit_own_pass(&self, key: &str, edit: impl FnOnce(&mut Value)) {
+        let dir = self.cache().join("passes");
+        let path = std::fs::read_dir(&dir)
+            .expect("passes")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().expect("name").to_string_lossy().into_owned();
+                name.starts_with(&format!("{key}-")) && name.ends_with(".json")
+            })
+            .expect("an entry");
+        let mut entry: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        edit(&mut entry);
+        std::fs::write(&path, serde_json::to_vec_pretty(&entry).expect("json")).expect("write");
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The requests the fake got from the `from`th on, as `METHOD path-without-the-key`.
+fn requests(fake: &FakeResults, from: usize) -> Vec<String> {
+    fake.requests()[from..].iter().map(kind).collect()
+}
+
+fn kind(seen: &Seen) -> String {
+    let path = match seen.path.rsplit_once('/') {
+        Some((before, last)) if last.len() == 64 => before,
+        _ => seen.path.as_str(),
+    };
+    format!("{} {path}", seen.method)
+}
+
+/// The run key the fake recorded its one pass under.
+fn key_of_the_pass(fake: &FakeResults) -> String {
+    let passes: Vec<String> = fake
+        .recorded_by_key()
+        .into_iter()
+        .filter(|(_, result)| result["result"] == "pass")
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(passes.len(), 1, "{:?}", fake.recorded());
+    passes[0].clone()
+}
+
+/// A fail of `key` on the fake, newer than the pass there, as another machine would record it.
+fn fail_elsewhere(fake: &FakeResults, key: &str) {
+    let (_, mut fail) = fake
+        .recorded_by_key()
+        .into_iter()
+        .find(|(k, result)| k == key && result["result"] == "pass")
+        .expect("a pass");
+    fail["result"] = json!("fail");
+    fail["exitCode"] = json!(1);
+    fail["startedAt"] = json!("2099-01-01T00:00:00.000Z");
+    fake.record(key, fail);
+}
+
+/// Waits until `done` says so: what a process left behind does comes when it comes, and a test
+/// goes on as soon as it has.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < until, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// covers: C-171
+#[test]
+fn a_pass_this_machine_recorded_skips_without_asking_and_says_so() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let first = r.unit(&[IN_THE_RUN]);
+    assert!(first.contains("unit passed"), "{first}");
+    assert_eq!(
+        requests(&fake, 0),
+        ["GET v0/results", "POST v0/results"],
+        "{first}"
+    );
+    let key = key_of_the_pass(&fake);
+    let entry = r.own_pass(&key).expect("this machine's own pass");
+    assert_eq!(entry["state"], "trusted", "{entry}");
+    assert_eq!(entry["schema"], "hushrun.own-pass/v1");
+
+    // The same code again: no lookup, and the line says which kind of skip it was.
+    let seen = fake.requests().len();
+    let again = r.unit(&[IN_THE_RUN]);
+    assert!(
+        again.contains("unit skipped: this exact code passed")
+            && again.contains("; skipped on this machine's own pass, without asking acme"),
+        "{again}"
+    );
+    assert!(
+        !requests(&fake, seen).iter().any(|r| r.starts_with("GET")),
+        "{:?}",
+        requests(&fake, seen)
+    );
+    // The skip is counted all the same.
+    let skips = fake
+        .recorded()
+        .iter()
+        .filter(|r| r["result"] == "skip")
+        .count();
+    assert_eq!(skips, 1, "{:?}", fake.recorded());
+}
+
+// covers: C-171
+#[test]
+fn a_newer_fail_on_the_server_runs_the_check_again_once_the_refresh_saw_it() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.unit(&[DETACHED]);
+    let key = key_of_the_pass(&fake);
+    eventually("the pass is this machine's own", || {
+        r.own_pass(&key).is_some()
+    });
+    // Another machine records a fail of the same code. This one doesn't know yet, and skips.
+    fail_elsewhere(&fake, &key);
+    let seen = fake.requests().len();
+    let skipped = r.unit(&[DETACHED]);
+    assert!(
+        skipped.contains("skipped on this machine's own pass"),
+        "{skipped}"
+    );
+    // The process the skip left behind asks, and the fail contests the pass.
+    eventually("the refresh asked the server", || {
+        requests(&fake, seen).contains(&"GET v0/results".to_string())
+    });
+    eventually("the fail contested the pass", || {
+        r.own_pass(&key)
+            .is_some_and(|entry| entry["state"] == "contested")
+    });
+    // So the next run asks, and runs.
+    let ran = r.unit(&[DETACHED]);
+    assert!(
+        ran.contains("unit running: it failed on this exact code last time")
+            && ran.contains("unit passed"),
+        "{ran}"
+    );
+}
+
+// covers: C-171, C-172
+#[test]
+fn a_skip_returns_before_the_refresh_it_left_behind_is_answered() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.unit(&[IN_THE_RUN]);
+    let key = key_of_the_pass(&fake);
+    // From now on the server takes a while to answer anything.
+    let delay = Duration::from_millis(1500);
+    fake.delay(delay);
+    let seen = fake.requests().len();
+    // Its output is a pipe, as a tool call's or a CI step's is: the run must not leave it open.
+    let out = r.hushrun(UNIT, &[DETACHED]);
+    let returned = SystemTime::now();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("skipped on this machine's own pass"));
+    eventually("the refresh asked the server", || {
+        requests(&fake, seen).contains(&"GET v0/results".to_string())
+    });
+    let asked = fake.arrivals()[seen
+        + requests(&fake, seen)
+            .iter()
+            .position(|r| r == "GET v0/results")
+            .expect("asked")];
+    // The answer left the server no sooner than `delay` after it was asked: the run was back
+    // before that, so it waited for neither the process nor its answer.
+    assert!(
+        returned < asked + delay,
+        "the run returned {:?} after the refresh was asked",
+        returned.duration_since(asked)
+    );
+    eventually("the answer checked the pass again", || {
+        r.own_pass(&key)
+            .is_some_and(|entry| entry["checked_at"] != entry["recorded_at"])
+    });
+}
+
+// covers: C-171
+#[test]
+fn ci_another_credential_a_contested_pass_and_a_window_that_ended_all_ask() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.unit(&[IN_THE_RUN]);
+    let key = key_of_the_pass(&fake);
+    let asks = |vars: &[(&str, &str)]| {
+        let seen = fake.requests().len();
+        let said = r.unit(vars);
+        assert!(
+            !said.contains("this machine's own pass"),
+            "{vars:?}: {said}"
+        );
+        assert_eq!(
+            requests(&fake, seen).first().map(String::as_str),
+            Some("GET v0/results"),
+            "{vars:?}: {said}"
+        );
+        said
+    };
+    // In CI a run asks, always: nothing this machine keeps answers there.
+    asks(&[IN_THE_RUN, ("CI", "true")]);
+    // Another credential is another's pass.
+    asks(&[IN_THE_RUN, ("HUSHRUN_TOKEN", FakeResults::SESSION_TOKEN)]);
+    // A window of no length trusts nothing; and --force asks whatever is trusted.
+    asks(&[IN_THE_RUN, ("HUSHRUN_OWN_PASS_SECONDS", "0")]);
+    let seen = fake.requests().len();
+    let forced = r.hushrun(
+        &["run", "unit", "--force", "--", "sh", "checks/test.sh"],
+        &[IN_THE_RUN],
+    );
+    assert!(stderr(&forced).contains("unit running (--force)"));
+    assert_eq!(requests(&fake, seen)[0], "GET v0/results");
+
+    // The window ended 11 minutes after the server was last asked: the run asks, the answer is
+    // a pass, and from then on the pass is trusted again.
+    let trusted = r.unit(&[IN_THE_RUN]);
+    assert!(trusted.contains("this machine's own pass"), "{trusted}");
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as i64;
+    let before = now - 11 * 60 * 1000;
+    r.edit_own_pass(&key, |entry| {
+        entry["checked_at"] = json!(before);
+        entry["recorded_at"] = json!(before);
+    });
+    let asked = asks(&[IN_THE_RUN]);
+    assert!(
+        asked.contains("unit skipped: this exact code passed"),
+        "{asked}"
+    );
+    let entry = r.own_pass(&key).expect("entry");
+    assert!(
+        entry["checked_at"].as_i64().expect("time") >= now,
+        "{entry}"
+    );
+    let trusted = r.unit(&[IN_THE_RUN]);
+    assert!(trusted.contains("this machine's own pass"), "{trusted}");
+
+    // Contested, it asks until this machine passes the code again.
+    r.edit_own_pass(&key, |entry| entry["state"] = json!("contested"));
+    asks(&[IN_THE_RUN]);
+    asks(&[IN_THE_RUN]);
+}
+
+// covers: C-171, C-22
+#[test]
+fn ready_always_asks_and_what_it_hears_contests_the_pass() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.unit(&[IN_THE_RUN]);
+    let key = key_of_the_pass(&fake);
+    // `hushrun ready` tells a person the code is ready: it asks the server, own pass or not.
+    let seen = fake.requests().len();
+    let ready = r.hushrun(&["ready", "--format", "json"], &[IN_THE_RUN]);
+    let report: Value =
+        serde_json::from_slice(&ready.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&ready)));
+    assert_eq!(report["checks"][0]["state"], "passed", "{report:#}");
+    assert!(
+        requests(&fake, seen).contains(&"GET v0/results".to_string()),
+        "{:?}",
+        requests(&fake, seen)
+    );
+    assert_eq!(r.own_pass(&key).expect("entry")["state"], "trusted");
+
+    // A fail elsewhere: ready says so at once, and the run after it asks too.
+    fail_elsewhere(&fake, &key);
+    let ready = r.hushrun(&["ready", "--format", "json", "--strict"], &[IN_THE_RUN]);
+    let report: Value =
+        serde_json::from_slice(&ready.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&ready)));
+    // A fail is `missing`: ready's states are passed, missing and ci. The why says it failed.
+    assert_eq!(report["checks"][0]["state"], "missing", "{report:#}");
+    assert_eq!(
+        report["checks"][0]["why"], "it failed on this exact code last time",
+        "{report:#}"
+    );
+    assert_eq!(r.own_pass(&key).expect("entry")["state"], "contested");
+    let ran = r.unit(&[IN_THE_RUN]);
+    assert!(
+        ran.contains("unit running: it failed on this exact code last time"),
+        "{ran}"
+    );
+}
+
+// covers: C-171
+#[test]
+fn where_ci_reuses_only_cis_results_a_pass_here_is_contested_once_the_server_says_so() {
+    let fake = FakeResults::start();
+    fake.set_ci_reuses_only_ci("github.com/acme/shop");
+    let r = Repo::new(&fake);
+    r.unit(&[IN_THE_RUN]);
+    let key = key_of_the_pass(&fake);
+    // Only a lookup of what CI would find is told the setting: `hushrun ready` makes one.
+    let ready = r.hushrun(&["ready", "--format", "json"], &[IN_THE_RUN]);
+    assert!(!ready.stdout.is_empty(), "{}", stderr(&ready));
+    let entry = r.own_pass(&key).expect("entry");
+    assert_eq!(entry["state"], "contested", "{entry}");
+    assert!(
+        entry["contested_by"]
+            .as_str()
+            .expect("why")
+            .contains("CI reuses only CI's results"),
+        "{entry}"
+    );
+    let seen = fake.requests().len();
+    let said = r.unit(&[IN_THE_RUN]);
+    assert!(!said.contains("this machine's own pass"), "{said}");
+    assert_eq!(requests(&fake, seen)[0], "GET v0/results");
+}
+
+/// What an agent runs again, one check per language the cloud benches actually time.
+const LANGUAGES: &[(&str, &[&str])] = &[
+    ("unit", &["sh", "checks/test.sh"]),
+    ("clippy", &["sh", "checks/test.sh"]),
+    ("go", &["sh", "checks/test.sh"]),
+];
+
+// covers: C-171, C-172
+#[test]
+fn a_cursor_cloud_agent_skips_each_language_without_waiting_on_the_server() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // Both runs are the cloud agent. The pass is recorded as that agent's credential; a pass
+    // recorded as someone else must not skip here.
+    let cursor = [("CURSOR_AGENT_SOCKET", "/tmp/cursor.sock")];
+    for (name, command) in LANGUAGES {
+        let mut args = vec!["run", name, "--"];
+        args.extend_from_slice(command);
+        let out = r.hushrun(&args, &cursor);
+        assert!(out.status.success(), "{name}: {}", stderr(&out));
+        assert!(stderr(&out).contains("passed"), "{name}: {}", stderr(&out));
+    }
+    let seen = fake.requests().len();
+    // From here the server is slow. A Cursor cloud agent (CURSOR_AGENT_SOCKET, and no
+    // HUSHRUN_DETACH) must return without that wait: the skip waits for flush, ready or the
+    // stop hook.
+    let delay = Duration::from_millis(1500);
+    fake.delay(delay);
+    for (name, command) in LANGUAGES {
+        let mut args = vec!["run", name, "--"];
+        args.extend_from_slice(command);
+        let started = Instant::now();
+        let out = r.hushrun(&args, &cursor);
+        let elapsed = started.elapsed();
+        assert!(out.status.success(), "{name}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("skipped on this machine's own pass, without asking acme"),
+            "{name}: {}",
+            stderr(&out)
+        );
+        assert!(
+            elapsed < delay,
+            "{name} waited {elapsed:?} on a server that takes {delay:?}"
+        );
+    }
+    assert!(
+        requests(&fake, seen).is_empty(),
+        "the skips asked the server: {:?}",
+        requests(&fake, seen)
+    );
+    // The stop hook's flush sends them, still without a lookup.
+    let flushed = r.hushrun(&["flush"], &cursor);
+    assert!(flushed.status.success(), "{}", stderr(&flushed));
+    eventually("the three skips were recorded", || {
+        fake.recorded()
+            .iter()
+            .filter(|r| r["result"] == "skip")
+            .count()
+            == LANGUAGES.len()
+    });
+    assert!(
+        !requests(&fake, seen).iter().any(|r| r.starts_with("GET")),
+        "{:?}",
+        requests(&fake, seen)
+    );
+}
+
+/// sandboxrouting's 19 checks, and mdBook's three: the two shapes the cloud bench times.
+const NODE_CHECKS: &[&str] = &[
+    "lint",
+    "typecheck",
+    "test",
+    "back-lint",
+    "back-typecheck",
+    "back-test",
+    "back-build",
+    "dashboard-lint",
+    "dashboard-typecheck",
+    "dashboard-test",
+    "dashboard-build",
+    "action-lint",
+    "action-typecheck",
+    "action-test",
+    "action-build",
+    "web-lint",
+    "web-typecheck",
+    "web-test",
+    "web-build",
+];
+const RUST_CHECKS: &[&str] = &["fmt", "clippy", "mdbook-test"];
+
+fn run_check(repo: &Repo, name: &str, vars: &[(&str, &str)]) -> String {
+    let out = repo.hushrun(&["run", name, "--", "sh", "checks/test.sh"], vars);
+    assert!(out.status.success(), "{name}: {}", stderr(&out));
+    stderr(&out)
+}
+
+/// Every check in `names`, and how long the whole repeat took.
+fn repeat(repo: &Repo, names: &[&str], vars: &[(&str, &str)]) -> (Duration, String) {
+    let started = Instant::now();
+    let mut said = String::new();
+    for name in names {
+        said.push_str(&run_check(repo, name, vars));
+    }
+    (started.elapsed(), said)
+}
+
+// covers: C-171, C-172
+#[test]
+fn a_cursor_cloud_repeat_skips_nineteen_node_checks_and_three_rust_checks_without_the_server() {
+    let fake = FakeResults::start();
+    let repo = Repo::new(&fake);
+    let cursor = [("CURSOR_AGENT_SOCKET", "/tmp/cursor.sock")];
+    for name in NODE_CHECKS.iter().chain(RUST_CHECKS) {
+        let said = run_check(&repo, name, &cursor);
+        assert!(said.contains("passed"), "{name}: {said}");
+    }
+    // What a laptop pays to ask this server, from the design's measurements.
+    let delay = Duration::from_millis(300);
+    fake.delay(delay);
+
+    let seen = fake.requests().len();
+    let (node, said) = repeat(&repo, NODE_CHECKS, &cursor);
+    assert!(
+        said.contains("skipped on this machine's own pass"),
+        "{said}"
+    );
+    assert!(
+        requests(&fake, seen).is_empty(),
+        "the node repeat asked the server: {:?}",
+        requests(&fake, seen)
+    );
+    let (rust, said) = repeat(&repo, RUST_CHECKS, &cursor);
+    assert!(
+        said.contains("skipped on this machine's own pass"),
+        "{said}"
+    );
+    assert!(
+        requests(&fake, seen).is_empty(),
+        "the rust repeat asked the server: {:?}",
+        requests(&fake, seen)
+    );
+
+    // The same repeats asking every time: the cost before this rule.
+    let ask = [
+        ("CURSOR_AGENT_SOCKET", "/tmp/cursor.sock"),
+        ("HUSHRUN_OWN_PASS_SECONDS", "0"),
+    ];
+    let node_seen = fake.requests().len();
+    let (node_asking, _) = repeat(&repo, NODE_CHECKS, &ask);
+    let node_gets = requests(&fake, node_seen)
+        .iter()
+        .filter(|r| r.starts_with("GET"))
+        .count();
+    assert_eq!(
+        node_gets,
+        NODE_CHECKS.len(),
+        "{:?}",
+        requests(&fake, node_seen)
+    );
+    let rust_seen = fake.requests().len();
+    let (rust_asking, _) = repeat(&repo, RUST_CHECKS, &ask);
+    let rust_gets = requests(&fake, rust_seen)
+        .iter()
+        .filter(|r| r.starts_with("GET"))
+        .count();
+    assert_eq!(
+        rust_gets,
+        RUST_CHECKS.len(),
+        "{:?}",
+        requests(&fake, rust_seen)
+    );
+
+    eprintln!(
+        "cursor cloud repeat: 19 node checks {node:?} (asking {node_asking:?}); 3 rust checks {rust:?} (asking {rust_asking:?}); server delay {delay:?}"
+    );
+    assert!(
+        node.as_secs_f64() * 2.0 < node_asking.as_secs_f64(),
+        "19 node checks took {node:?} without asking and {node_asking:?} asking, server delay {delay:?}"
+    );
+    assert!(
+        rust.as_secs_f64() * 2.0 < rust_asking.as_secs_f64(),
+        "3 rust checks took {rust:?} without asking and {rust_asking:?} asking"
+    );
+}

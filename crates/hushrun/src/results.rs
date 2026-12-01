@@ -1464,6 +1464,7 @@ impl Backend {
                 if let (Some(_), Some(token)) = (&server.token, server.gitlab_id_token()) {
                     headers.push((hushrun_core::blocks::ID_TOKEN_HEADER, token.text().into()));
                 }
+                let asked_at = crate::outbox::now_ms();
                 let answer = server
                     .ledger
                     .json_get_with(&path, query.as_deref(), &headers);
@@ -1532,6 +1533,21 @@ impl Backend {
                     .filter(|result| {
                         result.schema == RESULT_SCHEMA && result.result != Verdict::Skip
                     });
+                // \[ADR 0171\] Whatever asked, the answer is news of this machine's own pass of the
+                // key, if it has one: checked again, or contested (C-171). Never in CI.
+                if !server.in_ci
+                    && let Some(dir) = crate::passes::directory()
+                {
+                    let said = crate::passes::Said {
+                        newest: result.as_ref().map(|result| result.result),
+                        ci_only: newest.ci_only,
+                    };
+                    if let Err(err) =
+                        crate::passes::observed(&dir, key, &server.base, said, asked_at)
+                    {
+                        tracing::debug!("this machine's own pass wasn't updated: {err}");
+                    }
+                }
                 // \[ADR 0142\] `hushrun fetch` keeps the answers, for a sandbox whose network goes
                 // (C-144). Never in CI.
                 if FETCHING.load(std::sync::atomic::Ordering::Relaxed)
@@ -1587,6 +1603,23 @@ impl Backend {
             for_job,
             ..Latest::default()
         })
+    }
+
+    /// Puts `result` in the outbox and returns without sending it (C-171): a skip of a pass the
+    /// server already took, which `hushrun flush`, `hushrun ready` or the stop hook sends. A local
+    /// ledger, CI, and a backend with nothing to send as record it now, as [`Self::record`] does.
+    pub fn enqueue(&self, key: &Digest, result: &RunResult) -> anyhow::Result<()> {
+        let Store::Server(server) = &self.store else {
+            return self.record(key, result);
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return self.record(key, result);
+        }
+        let Some(dir) = crate::outbox::directory() else {
+            return self.record(key, result);
+        };
+        crate::outbox::keep(&dir, key, &server.base, &server.outbox_credential(), result)
+            .map_err(|err| anyhow!("keeping the result to send later: {err}"))
     }
 
     /// Records `result` under `key`.
@@ -1669,10 +1702,15 @@ impl Backend {
                         machine.result_signature(&key.hex(), &body),
                     )
                 });
-                server
+                let sent_at = crate::outbox::now_ms();
+                let answer = server
                     .ledger
                     .json_request_with("POST", path, Some(&body), signature)
-                    .map_err(plain_or_unreachable)
+                    .map_err(plain_or_unreachable)?;
+                if (200..300).contains(&answer.0) {
+                    server.took(key, result, sent_at);
+                }
+                Ok(answer)
             }
         }
     }
@@ -1707,9 +1745,63 @@ impl Backend {
         }
     }
 
+    /// \[ADR 0171\] The pass of `key` this machine recorded on this server with this credential,
+    /// when it skips the key now without a request (C-171): the server took it, has said nothing
+    /// against it since, and was last asked within the window. Never in CI, nor for a backend
+    /// that only reads or carries no credential.
+    pub fn own_pass(&self, key: &Digest) -> Option<RunResult> {
+        let Store::Server(server) = &self.store else {
+            return None;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return None;
+        }
+        let entry = crate::passes::own(
+            &crate::passes::directory()?,
+            key,
+            &server.base,
+            &server.outbox_credential(),
+            crate::outbox::now_ms(),
+            crate::passes::window(),
+        )?;
+        Some(entry.result)
+    }
+
+    /// \[ADR 0171\] Asks the server about `key` when this machine has a pass of its own for it
+    /// that isn't contested, so that the answer checks it again or contests it (C-171): what the
+    /// process a skip leaves behind does.
+    pub fn refresh_own_pass(&self, key: &Digest) {
+        let Store::Server(server) = &self.store else {
+            return;
+        };
+        let trusted = crate::passes::directory()
+            .and_then(|dir| crate::passes::read(&dir, &key.hex(), &server.base))
+            .is_some_and(|entry| {
+                entry.state == crate::passes::State::Trusted
+                    && entry.credential == server.outbox_credential()
+            });
+        if server.in_ci || !trusted {
+            return;
+        }
+        // The lookup itself tells the entry what the server said.
+        if let Err(err) = self.latest(key) {
+            tracing::debug!("this machine's own pass wasn't checked again: {err:#}");
+        }
+    }
+
     /// \[ADR 0142\] Sends what the outbox holds for this server (C-143): a server, outside CI, with
     /// a credential. `None` otherwise, or when another flush is under way.
     pub fn flush(&self) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(true)
+    }
+
+    /// As [`Self::flush`], leaving a pending skip where it is (C-171): what `hushrun run` does
+    /// before it decides, so the next check doesn't pay for the last skip's record.
+    pub fn flush_decisions(&self) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(false)
+    }
+
+    fn flush_matching(&self, skips: bool) -> Option<crate::outbox::Flushed> {
         let Store::Server(server) = &self.store else {
             return None;
         };
@@ -1746,7 +1838,13 @@ impl Backend {
                 Err(err) => (Outcome::Unreachable, Some(format!("{err:#}"))),
             }
         };
-        match crate::outbox::flush(&dir, &server.base, &server.outbox_credential(), &mut send) {
+        match crate::outbox::flush_matching(
+            &dir,
+            &server.base,
+            &server.outbox_credential(),
+            skips,
+            &mut send,
+        ) {
             Ok(flushed) => flushed,
             Err(err) => {
                 tracing::debug!("flushing the outbox: {err}");
@@ -2257,7 +2355,8 @@ impl Backend {
                 machine.result_signature(&key.hex(), &body),
             )
         });
-        server
+        let sent_at = crate::outbox::now_ms();
+        let answer = server
             .ledger
             .json_request_with(
                 "POST",
@@ -2265,7 +2364,11 @@ impl Backend {
                 Some(&body),
                 signature,
             )
-            .map_err(plain_or_unreachable)
+            .map_err(plain_or_unreachable)?;
+        if (200..300).contains(&answer.0) {
+            server.took(key, result, sent_at);
+        }
+        Ok(answer)
     }
 }
 
@@ -2400,6 +2503,28 @@ impl Server {
             (_, None) => String::new(),
         };
         format!("{}: {whose}", self.credential.named())
+    }
+
+    /// \[ADR 0171\] The server took `result`, this machine's result of `key`, in answer to a
+    /// request sent at `sent_at`: the one place a pass becomes this machine's own (C-171), and a
+    /// fail contests the one there is. Never in CI.
+    fn took(&self, key: &Digest, result: &RunResult, sent_at: i64) {
+        if self.in_ci {
+            return;
+        }
+        let Some(dir) = crate::passes::directory() else {
+            return;
+        };
+        if let Err(err) = crate::passes::recorded(
+            &dir,
+            key,
+            &self.base,
+            &self.outbox_credential(),
+            result,
+            sent_at,
+        ) {
+            tracing::debug!("this machine's own pass wasn't kept: {err}");
+        }
     }
 
     fn says_ci(&self) -> bool {

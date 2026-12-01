@@ -95,6 +95,10 @@ struct State {
     proxy: bool,
     /// \[ADR 0141\] What `POST {base}/v0/sessions` carried, each: its bearer and its body.
     sessions: Vec<(String, Value)>,
+    /// How long it waits before each answer, as a server some way off does.
+    delay: Option<std::time::Duration>,
+    /// When each request of `seen` arrived, in the same order.
+    arrived: Vec<std::time::SystemTime>,
 }
 
 /// \[C-38\] One hint the fake keeps, where it is: what `PUT {base}/v0/units/hints/{sha256}` sent.
@@ -154,7 +158,14 @@ impl FakeResults {
     pub fn start() -> FakeResults {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
-        let server = Server::start(move |request| handle(&shared, request));
+        let server = Server::start(move |request| {
+            let reply = handle(&shared, request);
+            let delay = shared.lock().expect("fake results state").delay;
+            match (delay, reply) {
+                (Some(delay), Reply::Send(response)) => Reply::Later(delay, response),
+                (_, reply) => reply,
+            }
+        });
         FakeResults { server, state }
     }
 
@@ -165,6 +176,19 @@ impl FakeResults {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("fake results state")
+    }
+
+    /// Waits `delay` before each answer from now on, as a server some way off does: what a run
+    /// pays for each request it waits for.
+    pub fn delay(&self, delay: std::time::Duration) {
+        self.state().delay = Some(delay);
+    }
+
+    /// When each request so far arrived, in the order of [`FakeResults::requests`]: for tests of
+    /// what a run does before and after a request, by the order of events and never by how long
+    /// they took.
+    pub fn arrivals(&self) -> Vec<std::time::SystemTime> {
+        self.state().arrived.clone()
     }
 
     /// \[ADR 0147\] Holds `events` flakes in the last 30 days for the unit `key` (64 hex), the
@@ -368,6 +392,16 @@ impl FakeResults {
             .unwrap_or_else(|| json!({"state": "on", "generation": 0}))
     }
 
+    /// Records `result` under `key` (64 hex), the newest there, as another machine would have:
+    /// what a test adds behind a machine's back.
+    pub fn record(&self, key: &str, result: Value) {
+        self.state()
+            .results
+            .entry(key.to_string())
+            .or_default()
+            .push(result);
+    }
+
     /// Every result recorded, oldest first for each key.
     pub fn recorded(&self) -> Vec<Value> {
         self.state().results.values().flatten().cloned().collect()
@@ -461,6 +495,7 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
         authorization: bearer.clone(),
     });
     state.raw.push(request.clone());
+    state.arrived.push(std::time::SystemTime::now());
     let Some(path) = below else {
         return error(404, "not_found", "no such org");
     };

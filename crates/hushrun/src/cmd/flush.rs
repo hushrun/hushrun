@@ -2,7 +2,7 @@
 //! records to here, and says what it did. Run at the end of an agent's session, by the hooks
 //! `hushrun init` writes, so what a session passed reaches the backend before the sandbox goes.
 
-use crate::cli::{FetchArgs, GlobalOpts};
+use crate::cli::{FetchArgs, FlushArgs, GlobalOpts};
 use crate::cmd::login::repository_root;
 use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
@@ -58,7 +58,11 @@ pub fn send(global: &GlobalOpts) -> Flushed {
     }
 }
 
-pub fn run(global: &GlobalOpts) -> CmdResult {
+pub fn run(global: &GlobalOpts, args: &FlushArgs) -> CmdResult {
+    if args.detached {
+        left_behind(global, args);
+        return Ok(Exit::Ok);
+    }
     let flushed = send(global);
     if global.format == Format::Json {
         output::print_json(&serde_json::json!({
@@ -74,6 +78,24 @@ pub fn run(global: &GlobalOpts) -> CmdResult {
         eprintln!("hushrun: {}", said(&flushed));
     }
     Ok(Exit::Ok)
+}
+
+/// \[ADR 0172\] What the process a run left behind does (C-172), and says nothing of: it sends
+/// what the outbox holds, then asks the server about each own pass the run skipped on (C-171).
+/// It ends itself after [`crate::detach::MOST`]; what it leaves is in the outbox, for the next
+/// flush.
+fn left_behind(global: &GlobalOpts, args: &FlushArgs) {
+    crate::detach::bound();
+    let root = repository_root(global);
+    let Ok(Selection::On(backend)) = Backend::select(root.as_deref()) else {
+        return;
+    };
+    let _ = backend.flush();
+    for key in &args.refresh {
+        if let Ok(key) = hushrun_core::digest::Digest::from_hex(key) {
+            backend.refresh_own_pass(&key);
+        }
+    }
 }
 
 /// What a flush did, as a line says it after `hushrun: `.

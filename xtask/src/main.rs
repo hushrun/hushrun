@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod bench_run;
 mod build_replay;
 mod corpus;
 mod e2e;
@@ -21,6 +22,12 @@ commands:
       Check that every normative rule of a started milestone is covered by a test.
   bench-digest [--files N] [--mb M] [--changed K] [--runs R] [--dir DIR]
       Time `hushrun digest` on a synthetic repository against the plan's budgets.
+  bench-run [--runs N] [--allow X] [--delay-ms MS] [--files N] [--command TEXT]
+            [--place local|server|blackhole] [--finds skip|dirty|clean] [--no-check] [--bin PATH]
+      Time `hushrun run NAME -- COMMAND` against COMMAND run plainly, interleaved, for `true`,
+      `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
+      after a delay and on one that never answers; fails when a median is over the plain one
+      by more than 100 ms + 5%, times --allow.
   build-replay --repo PATH --work PATH [--hushrun PATH] [--mode observe|on|none] [...]
       Replay a repository's commits through hushrun's rustc wrapper, each exported to its own
       folder under --work, and report what was, or would have been, reused (build blocks).
@@ -49,6 +56,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("trace") => trace::run(&workspace_root(), &args[1..]),
         Some("bench-digest") => bench::run(&workspace_root(), &args[1..]),
+        Some("bench-run") => bench_run::run(&workspace_root(), &args[1..]),
         Some("build-replay") => build_replay::run(&args[1..]),
         Some("corpus") => corpus::run(&workspace_root(), &args[1..]),
         Some("e2e") => e2e::run(&workspace_root(), &args[1..]),

@@ -213,7 +213,7 @@ pub enum Command {
     /// A result `hushrun run` couldn't record waits in the outbox, in hushrun's cache directory,
     /// for 7 days. The next run and `hushrun ready` send it; so does this, at the end of an
     /// agent's session.
-    Flush,
+    Flush(FlushArgs),
     /// Agent tokens: let agents in sandboxes, and CI outside GitHub, record results without a
     /// browser (an org admin's).
     ///
@@ -690,6 +690,20 @@ pub enum BakeFrom {
     Store,
     /// The org's backend, as `hushrun build fetch` reads it.
     Backend,
+}
+
+/// `hushrun flush` (C-143).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct FlushArgs {
+    /// \[ADR 0172\] It is the process a run left behind (C-172): it says nothing, ends itself
+    /// after 30 s, and leaves what another flush is sending to that flush.
+    #[arg(long, hide = true)]
+    pub detached: bool,
+
+    /// \[ADR 0171\] A run key whose own pass on this machine to ask the server about (C-171),
+    /// 64 hex digits (repeatable).
+    #[arg(long, hide = true, value_name = "KEY")]
+    pub refresh: Vec<String>,
 }
 
 /// `hushrun fetch [CHECK]...` (C-144).

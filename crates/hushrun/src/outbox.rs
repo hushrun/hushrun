@@ -199,7 +199,9 @@ pub fn write(dir: &Path, entry: &Entry) -> io::Result<()> {
 }
 
 /// Keeps `result` of `key` for `base`, pending, with the lock held: a newer result replaces an
-/// older one still pending, and the same result (same body) is kept once.
+/// older one still pending, and the same result (same body) is kept once. A skip never replaces
+/// a pass or a fail that is still pending: the server has not taken that one yet, and a skip is
+/// only how long a pass saved (C-171).
 pub fn keep(
     dir: &Path,
     key: &Digest,
@@ -210,12 +212,20 @@ pub fn keep(
     let body = serde_json::to_vec(result)?;
     let id = Digest::of(&body).hex();
     let _lock = Lock::take(dir)?;
-    if let Some(existing) = read(dir, &key.hex(), base)
-        && existing.id == id
-        && existing.credential == credential
-        && existing.state == State::Pending
-    {
-        return Ok(());
+    if let Some(existing) = read(dir, &key.hex(), base) {
+        if existing.id == id
+            && existing.credential == credential
+            && existing.state == State::Pending
+        {
+            return Ok(());
+        }
+        if existing.state == State::Pending
+            && existing.credential == credential
+            && existing.result.result != crate::results::Verdict::Skip
+            && result.result == crate::results::Verdict::Skip
+        {
+            return Ok(());
+        }
     }
     write(
         dir,
@@ -287,6 +297,18 @@ pub fn flush(
     credential: &str,
     send: &mut dyn FnMut(&Entry) -> (Outcome, Option<String>),
 ) -> io::Result<Option<Flushed>> {
+    flush_matching(dir, base, credential, true, send)
+}
+
+/// As [`flush`], and a pending skip stays pending when `skips` is false: a run that is about to
+/// decide must not wait to record how long the last skip saved (C-171).
+pub fn flush_matching(
+    dir: &Path,
+    base: &str,
+    credential: &str,
+    skips: bool,
+    send: &mut dyn FnMut(&Entry) -> (Outcome, Option<String>),
+) -> io::Result<Option<Flushed>> {
     let Some(_lock) = Lock::try_take(dir)? else {
         return Ok(None);
     };
@@ -298,7 +320,8 @@ pub fn flush(
         let before = entry.state;
         let ours = entry.base == base && entry.credential == credential;
         let mut state = decide(entry.state, entry.created_at, now, None);
-        if state == State::Pending && ours && !down {
+        let hold_skip = !skips && entry.result.result == crate::results::Verdict::Skip;
+        if state == State::Pending && ours && !down && !hold_skip {
             let (outcome, why) = send(&entry);
             entry.attempts += 1;
             entry.last_error = why;
@@ -404,6 +427,37 @@ mod tests {
                 assert_eq!(decide(state, 0, 30 * day, outcome), state);
             }
         }
+    }
+
+    // covers: C-143, C-171
+    #[test]
+    fn a_skip_does_not_replace_a_pass_that_is_still_pending_and_a_run_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Digest::of(b"one");
+        keep(dir.path(), &key, "https://a/o/acme", "token", &result()).unwrap();
+        let mut skip = result();
+        skip.result = crate::results::Verdict::Skip;
+        keep(dir.path(), &key, "https://a/o/acme", "token", &skip).unwrap();
+        let entry = read(dir.path(), &key.hex(), "https://a/o/acme").unwrap();
+        assert_eq!(entry.result.result, crate::results::Verdict::Pass);
+
+        let mut tries = 0;
+        let flushed = flush_matching(dir.path(), "https://a/o/acme", "token", false, &mut |_| {
+            tries += 1;
+            (Outcome::Accepted, None)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((tries, flushed.sent), (1, 1));
+        keep(dir.path(), &key, "https://a/o/acme", "token", &skip).unwrap();
+        tries = 0;
+        let flushed = flush_matching(dir.path(), "https://a/o/acme", "token", false, &mut |_| {
+            tries += 1;
+            (Outcome::Accepted, None)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((tries, flushed.sent, flushed.pending), (0, 0, 1));
     }
 
     // covers: C-143

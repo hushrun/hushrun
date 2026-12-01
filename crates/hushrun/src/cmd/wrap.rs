@@ -96,7 +96,7 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
         Ok(Selection::On(backend)) => {
             // \[ADR 0142\] What waited while the backend was out of reach goes first (C-143).
             if Env::from_process().get(variants::INSIDE_A_RUN).is_none()
-                && let Some(flushed) = backend.flush()
+                && let Some(flushed) = backend.flush_decisions()
                 && flushed.sent > 0
             {
                 say.line(format_args!(
@@ -330,7 +330,19 @@ fn skip_or_run(
             let found = counting(backend, &code.key, job.as_deref(), None);
             anyway = passed(found.as_ref()).then_some(rule);
         } else {
-            let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
+            // \[ADR 0171\] A pass this machine recorded for this key, which the server has said
+            // nothing against a short while ago, skips with no request (C-171); never in CI.
+            let own = backend
+                .own_pass(&code.key)
+                .filter(|pass| reports_read.is_none() && pass.counts_in(job.as_deref(), variant));
+            let own_pass = own.is_some();
+            let latest = match own {
+                Some(pass) => Ok(results::Latest {
+                    result: Some(pass),
+                    ..results::Latest::default()
+                }),
+                None => backend.latest_for_job(&code.key, job.as_deref(), variant),
+            };
             // C-12: the repository lets CI skip only on passes CI recorded.
             let ci_only = match &latest {
                 Ok(latest) if latest.ci_only => "; skipped only on CI's passes",
@@ -382,8 +394,17 @@ fn skip_or_run(
                     };
                     let when = ago(now(global).millis_since(last.finished_at()));
                     // \[ADR 0048\] What the pass's reports said, which the skip stands in for.
+                    // \[ADR 0171\] Which kind of skip it was: the server wasn't asked.
+                    let unasked = if own_pass {
+                        format!(
+                            "; skipped on this machine's own pass, without asking {}",
+                            backend.org().unwrap_or_default()
+                        )
+                    } else {
+                        String::new()
+                    };
                     say.line(format_args!(
-                        "{check} skipped: this exact code passed{place} {when} (saves {}){}{ci_only}",
+                        "{check} skipped: this exact code passed{place} {when} (saves {}){}{ci_only}{unasked}",
                         took(last.duration_ms),
                         said(last.reports.as_ref()),
                     ));
@@ -407,6 +428,24 @@ fn skip_or_run(
                         last.reports.clone(),
                         None,
                     );
+                    // \[ADR 0171\] The skip's record waits, and this run doesn't send it, where a
+                    // process left behind or a hosted sandbox's stop hook will (C-171, C-172).
+                    // The server is asked after the skip, by that process where one may be left:
+                    // a newer fail there contests the pass, and the next run asks.
+                    if own_pass && crate::detach::holds_the_skip() {
+                        match backend.enqueue(&code.key, &skip) {
+                            Ok(()) => {
+                                crate::detach::start(global, &[code.key.hex()]);
+                                return ExitCode::SUCCESS;
+                            }
+                            Err(err) => {
+                                tracing::debug!("the skip wasn't kept to send later: {err:#}");
+                            }
+                        }
+                    }
+                    if own_pass {
+                        crate::detach::start(global, &[code.key.hex()]);
+                    }
                     if let Err(err) = backend.record(&code.key, &skip) {
                         // Without a machine to sign with, nothing this person or agent runs is
                         // recorded: worth one line (ADR 0028).
