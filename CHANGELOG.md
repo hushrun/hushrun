@@ -6,6 +6,16 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Fixed
+
+- **`hushrun run` says why it won't skip whatever turned results off** (C-11). An empty
+  `HUSHRUN_BACKEND` or an empty `HUSHRUN_CACHE_DIR` ran the command, recorded nothing and never
+  skipped without a word, as if results were on. The run now says so once, before the command, as
+  it already did in CI with nothing named: `hushrun: fmt running without skipping: results are
+  off: HUSHRUN_BACKEND is empty`. `-q`, and a run inside another such as a bake's, stay quiet. An
+  empty `HUSHRUN_BACKEND` still means off, not unset: to keep results on this machine only, unset
+  it.
+
 ## [0.22.0] - 2026-11-30
 
 ### Changed

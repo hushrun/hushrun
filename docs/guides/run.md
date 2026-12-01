@@ -382,7 +382,9 @@ ok 4 adds zero
 hushrun takes the first of these:
 
 1. **`HUSHRUN_BACKEND`**, when it is set. Empty (`HUSHRUN_BACKEND=`), it turns results off: the
-   command always runs, and nothing is recorded.
+   command always runs, nothing is recorded, not even on this machine, and the run says so,
+   `hushrun: fmt running without skipping: results are off: HUSHRUN_BACKEND is empty`. To keep
+   results on this machine only, unset it instead.
 2. **The repository's backend**, which `package.json` names:
 
    ```json

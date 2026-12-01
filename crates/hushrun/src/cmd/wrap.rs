@@ -38,8 +38,8 @@ use crate::exit::Exit;
 use crate::measure::{self, Judged};
 use crate::output::Outputs;
 use crate::results::{
-    self, Backend, Ended, ExternalInput, Off, RanAnyway, Refusal, RunEnvironment, RunResult,
-    Selection, Verdict,
+    self, Backend, Ended, ExternalInput, RanAnyway, Refusal, RunEnvironment, RunResult, Selection,
+    Verdict,
 };
 use crate::units;
 use crate::units::words::took;
@@ -106,8 +106,10 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             }
             Some(backend)
         }
-        // \[ADR 0067\] Said once: a CI job that shares nothing would otherwise look as if it did.
-        Ok(Selection::Off(off @ Off::InCi)) => {
+        // \[ADR 0067\] Said once, whatever turned them off: a run that never skips and never says
+        // why looks as if it would (C-11). A run inside another, such as a bake's, which empties
+        // HUSHRUN_BACKEND on purpose, doesn't repeat it.
+        Ok(Selection::Off(off)) => {
             if Env::from_process().get(variants::INSIDE_A_RUN).is_none() {
                 say.line(format_args!(
                     "{check} running without skipping: results are off: {}",
@@ -116,7 +118,6 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             }
             None
         }
-        Ok(Selection::Off(_)) => None,
         Err(err) => {
             say.line(format_args!(
                 "{check} running without skipping: results are off ({err:#})"
