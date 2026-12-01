@@ -22,6 +22,8 @@ use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
 mod sandbox;
+mod setup_runs;
+mod toolchains;
 
 /// Clock skew beyond this is a warning: P-6 compares `passed` and `failed` within 60 s.
 const SKEW_WARNING: Duration = Duration::from_secs(30);
@@ -47,13 +49,44 @@ impl Level {
     }
 }
 
+/// One check's line, and what JSON adds to it under a key of its own: \[ADR 0166\] `toolchain` and
+/// `setup`.
+struct Check {
+    name: &'static str,
+    level: Level,
+    detail: String,
+    more: Option<(&'static str, serde_json::Value)>,
+}
+
 struct Report {
-    checks: Vec<(&'static str, Level, String)>,
+    checks: Vec<Check>,
 }
 
 impl Report {
     fn add(&mut self, name: &'static str, level: Level, detail: impl Into<String>) {
-        self.checks.push((name, level, detail.into()));
+        self.checks.push(Check {
+            name,
+            level,
+            detail: detail.into(),
+            more: None,
+        });
+    }
+
+    /// A line whose JSON holds `value` under `key` besides.
+    fn add_with(
+        &mut self,
+        name: &'static str,
+        level: Level,
+        detail: impl Into<String>,
+        key: &'static str,
+        value: serde_json::Value,
+    ) {
+        self.checks.push(Check {
+            name,
+            level,
+            detail: detail.into(),
+            more: Some((key, value)),
+        });
     }
 }
 
@@ -110,7 +143,15 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
     );
     // \[ADR 0140\] In a coding agent's sandbox, or with --hosts: the platform, the credential's
     // source, the hosts, the allowlist's entry and what is shared (C-140).
-    sandbox::check(&mut report, &app.env, identity.place.as_ref(), args.hosts);
+    let sandbox = sandbox::check(&mut report, &app.env, identity.place.as_ref(), args.hosts);
+    // \[ADR 0166\] There too: whether this machine's toolchains are the ones the repository asks
+    // for, and what the platform's setup did here (C-140, C-170). Neither changes anything, or
+    // fails doctor.
+    if let Some(platform) = sandbox {
+        let root = crate::cmd::login::repository_root(app.global);
+        toolchains::check(&mut report, root.as_deref());
+        setup_runs::check(&mut report, platform, root.as_deref(), app.now.millis());
+    }
 
     // Configuration.
     let content = match Content::open(app.global, Source::Repo(Snapshot::default())) {
@@ -881,18 +922,30 @@ fn gitlab(report: &mut Report, app: &App<'_>, policy: &Policy) {
 }
 
 fn finish(app: &App<'_>, report: Report) -> CmdResult {
-    let failed = report.checks.iter().any(|(_, l, _)| *l == Level::Error);
+    let failed = report.checks.iter().any(|c| c.level == Level::Error);
     match app.global.format {
         Format::Json => output::print_json(&json!({
             "schema": "hushrun.doctor/v1",
             "ok": !failed,
-            "checks": report.checks.iter().map(|(name, level, detail)| json!({
-                "check": name, "status": level.as_str(), "detail": detail,
-            })).collect::<Vec<_>>(),
+            "checks": report.checks.iter().map(|c| {
+                let mut check = json!({
+                    "check": c.name, "status": c.level.as_str(), "detail": c.detail,
+                });
+                if let Some((key, value)) = &c.more {
+                    check[*key] = value.clone();
+                }
+                check
+            }).collect::<Vec<_>>(),
         }))?,
         _ => {
             let mut text = String::new();
-            for (name, level, detail) in &report.checks {
+            for Check {
+                name,
+                level,
+                detail,
+                ..
+            } in &report.checks
+            {
                 let mark = match level {
                     Level::Ok => "ok  ",
                     Level::Warning => "warn",

@@ -13,6 +13,17 @@ codes, environment variables, event formats, the ledger layout) are listed first
   `bytes` it kept, and `not_fetched` each kind whose manifest the backend didn't give, with
   `why`. `blocks`, `bytes` and `hints` stay the totals. The fetch's `saved.json` in the store is
   `hushrun.build-prefetched/v2`; a `v1` fetch is still read.
+- **`hushrun doctor --format json`'s `toolchain` and `setup` checks hold an object of their own**
+  ([ADR 0166](docs/adr/0166-doctor-says-what-a-sandbox-lacks-and-what-its-setup-did.md), C-140,
+  C-170): `toolchain: {tool, from, needs, state, found?}` and `setup: {by, state, stale?, at?,
+  commit?, steps?}`, in `hushrun.doctor/v1`'s schema. Additive: every other check is as it was.
+- **Session-start's stamp is its run in the setup record** (C-168, C-170):
+  `<cache dir>/setup.json` (`hushrun.setup/v1`) in place of `session-start.stamp`, which is no
+  longer read, so the first start after an upgrade runs its steps again.
+- **Cursor's install script records what it did** (C-145, C-170): last, it runs `hushrun hook
+  record cursor-build build-pull=<code> fetch=<code>`, and still always exits 0. `hushrun init
+  --agent-clouds cursor` replaces 0.22's script, which recorded nothing, when nobody edited it.
+  So does `recipes/agent-clouds/antigravity-env-setup.sh`, as `antigravity-setup`.
 
 ### Added
 
@@ -24,6 +35,20 @@ codes, environment variables, event formats, the ledger layout) are listed first
   reuses Rust's crates, with the same checks as any download. A Go module's run from a fetch gets
   Go's cache program. A kind an older backend refuses is named in one line, and the rest is
   fetched. The backend needs nothing new.
+- **`hushrun doctor` names a toolchain older than the repository needs** (C-140), in a sandbox or
+  with `--hosts`: `rust-version`, the channel `rust-toolchain(.toml)` pins, `engines.node`,
+  `.nvmrc`, `.node-version` and go.mod's `go`, each against the tool here, in `counts_from`'s
+  words, such as `needs rust 1.95 or newer (Cargo.toml's rust-version), this is rust 1.94.0`, with
+  what fixes it in the environment's setup script. It installs nothing to find out (go is asked
+  with `GOTOOLCHAIN=local`, and rustc isn't asked where rustup would install the pinned toolchain),
+  and never fails for it.
+- **`hushrun doctor` says whether the platform ran hushrun's setup here** (C-170): for each setup
+  the sandbox runs (the session-start hook; Cursor's Build of `.cursor/hushrun-install.sh`;
+  Antigravity's Environment setup script), when it ran, for which commit, and what each step did
+  (`build pull done`, `none published yet`, `failed (exit 1): why`), stale when it ran for another
+  commit than HEAD or 24 hours or more ago, decided when doctor reads it; or that it never ran
+  here, with what to check (for Cursor: the environment.json location, the default branch, root).
+  The new, hidden `hushrun hook record BY STEP=CODE...` is how a setup script records its run.
 
 ### Fixed
 

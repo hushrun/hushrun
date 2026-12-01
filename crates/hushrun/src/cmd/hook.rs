@@ -119,6 +119,7 @@ pub fn run(global: &GlobalOpts, command: &HookCommand) -> CmdResult {
         HookCommand::PrePush(args) => Ok(pre_push(global, args)),
         HookCommand::SessionStart(args) => Ok(crate::cmd::session_start::run(global, args)),
         HookCommand::Stop => Ok(crate::cmd::hook_stop::run(global)),
+        HookCommand::Record(args) => crate::setup_record::record(global, args),
     }
 }
 

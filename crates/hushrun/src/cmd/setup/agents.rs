@@ -394,9 +394,9 @@ fn cursor_install_script() -> &'static str {
     include_str!("../../../../../recipes/agent-clouds/cursor-hushrun-install.sh")
 }
 
-/// \[ADR 0164\] The install scripts an earlier hushrun wrote, which init replaces: none yet. A
-/// change to the script adds the text it replaces here.
-const OLD_CURSOR_SCRIPTS: [&str; 0] = [];
+/// \[ADR 0164\] The install scripts an earlier hushrun wrote, which init replaces. A change to the
+/// script adds the text it replaces here: \[ADR 0166\] 0.22's, which recorded nothing.
+const OLD_CURSOR_SCRIPTS: [&str; 1] = [include_str!("old/cursor-hushrun-install-0.22.sh")];
 
 /// What the install script in a repository is, next to this hushrun's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,7 +1161,8 @@ mod tests {
             said.lines().collect::<Vec<_>>(),
             [
                 "hushrun build pull token=pull-token",
-                "hushrun fetch token=pull-token"
+                "hushrun fetch token=pull-token",
+                "hushrun hook record cursor-build build-pull=0 fetch=0 token=pull-token"
             ],
             "{said}"
         );
@@ -1179,7 +1180,8 @@ mod tests {
         );
         assert_eq!(lines[2], "hushrun build pull token=pull-token", "{said}");
         assert_eq!(lines[3], "hushrun fetch token=pull-token", "{said}");
-        assert_eq!(lines.len(), 4, "{said}");
+        assert!(lines[4].starts_with("hushrun hook record"), "{said}");
+        assert_eq!(lines.len(), 5, "{said}");
         // A store someone named is theirs: no sudo for the pull.
         let (said, code) = run_install_script("1000", true, false, Some("/home/me/baked"));
         assert_eq!(code, 0);
@@ -1195,11 +1197,42 @@ mod tests {
             said.lines().collect::<Vec<_>>(),
             [
                 "hushrun build pull token=pull-token",
-                "hushrun fetch token=pull-token"
+                "hushrun fetch token=pull-token",
+                "hushrun hook record cursor-build build-pull=1 fetch=0 token=pull-token"
             ],
             "{said}"
         );
     }
+
+    // covers: C-145, C-170
+    #[cfg(unix)]
+    #[test]
+    fn cursors_install_script_records_what_each_step_did_last() {
+        for (uid, sudo, fails, pulled) in [("0", false, false, 0), ("1000", true, true, 1)] {
+            let (said, code) = run_install_script(uid, sudo, fails, None);
+            assert_eq!(code, 0, "{said}");
+            assert_eq!(
+                said.lines().last(),
+                Some(
+                    format!(
+                        "hushrun hook record cursor-build build-pull={pulled} fetch=0 token=pull-token"
+                    )
+                    .as_str()
+                ),
+                "{said}"
+            );
+        }
+        // The script an earlier hushrun wrote, which doesn't record, is replaced by init.
+        assert!(OLD_CURSOR_SCRIPTS.contains(&include_str!("old/cursor-hushrun-install-0.22.sh")));
+        assert_eq!(
+            script_state(
+                Some(include_str!("old/cursor-hushrun-install-0.22.sh")),
+                &OLD_CURSOR_SCRIPTS
+            ),
+            Script::Older
+        );
+    }
+
     // covers: C-145, C-168
     #[test]
     fn an_earlier_inits_build_pull_becomes_session_start_and_the_rest_stays() {

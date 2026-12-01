@@ -104,6 +104,33 @@ pub fn version_matches(prefix: &str, version: &str) -> bool {
     released && prefix.split('.').all(|want| segments.next() == Some(want))
 }
 
+/// \[ADR 0166\] Whether `version`, measured, is `least` or newer, as a repository's own files ask
+/// (`rust-version`, `go` in go.mod, `engines.node`'s `>=`), compared by dotted number: `1.95` is
+/// met by 1.95, 1.95.0 and 1.96.2, not by 1.94.9. A segment one side doesn't write counts as 0,
+/// and what follows the numbers, such as `-nightly` or `rc2`, is left out, as cargo compares
+/// `rust-version`. `least` with no number meets nothing.
+pub fn version_at_least(least: &str, version: &str) -> bool {
+    fn numbers(text: &str) -> Option<Vec<u64>> {
+        let end = text
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len());
+        text[..end]
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect()
+    }
+    let (Some(least), Some(version)) = (numbers(least), numbers(version)) else {
+        return false;
+    };
+    let width = least.len().max(version.len());
+    let padded = |list: Vec<u64>| {
+        let mut list = list;
+        list.resize(width, 0);
+        list
+    };
+    padded(version) >= padded(least)
+}
+
 /// A prefix as a rule may write it: dotted numbers, then anything a pre-release adds.
 fn is_version(text: &str) -> bool {
     let end = text
@@ -389,6 +416,37 @@ mod tests {
         assert!(!version_matches("1", "1.94.0-beta.2"));
         assert!(version_matches("1.94.0-nightly", "1.94.0-nightly"));
         assert!(version_matches("1.25rc2", "1.25rc2"));
+    }
+
+    // covers: C-140
+    #[test]
+    fn a_least_version_compares_by_dotted_number() {
+        for (least, version) in [
+            ("1.95", "1.95"),
+            ("1.95", "1.95.0"),
+            ("1.95", "1.96.2"),
+            ("1.95.0", "1.95"),
+            ("1.25", "1.25.14"),
+            ("1.9", "1.10"),
+            ("22", "22.1.0"),
+            ("18", "20.11.0"),
+            ("1.95", "1.95.0-nightly"),
+            ("1.25", "1.26rc1"),
+        ] {
+            assert!(version_at_least(least, version), "{least} {version}");
+        }
+        for (least, version) in [
+            ("1.95", "1.94.9"),
+            ("1.95.1", "1.95.0"),
+            ("1.10", "1.9"),
+            ("22", "20.11.0"),
+            ("", "1.95"),
+            ("1.95", ""),
+            ("1..2", "1.2"),
+            ("x", "1"),
+        ] {
+            assert!(!version_at_least(least, version), "{least} {version}");
+        }
     }
 
     // covers: C-8

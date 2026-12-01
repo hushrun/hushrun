@@ -83,12 +83,13 @@ fn host_of(origin: &str) -> String {
 }
 
 /// The checks: `sandbox`, then, in a sandbox or when asked, `hosts`, `allowlist` and `shared`.
+/// Whether it said them, with the sandbox's platform when there is one.
 pub(super) fn check(
     report: &mut Report,
     env: &hushrun_ci::Env,
     place: Option<&Place>,
     asked: bool,
-) {
+) -> Option<Option<&'static Platform>> {
     let detected = hushrun_ci::detection(env);
     let platform = match detected {
         hushrun_ci::Detected::Sandbox(platform) => Some(platform),
@@ -97,7 +98,7 @@ pub(super) fn check(
     match platform {
         Some(platform) => report.add("sandbox", sandbox_level(platform), sandbox_line(platform)),
         None if asked => report.add("sandbox", Level::Ok, "no coding agent's sandbox detected"),
-        None => return,
+        None => return None,
     }
     report.add("credential", Level::Ok, credential_line(env, place));
     let backend = match place {
@@ -152,6 +153,7 @@ pub(super) fn check(
         allowlist,
     );
     report.add("shared", Level::Ok, shared_line(place));
+    Some(platform)
 }
 
 /// What the `allowlist` line says: the hosts, and where the platform allows them.

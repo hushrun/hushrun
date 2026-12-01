@@ -10,7 +10,7 @@ steps for you.
 | `claude-code-settings.json` | Claude Code on the web | `.claude/settings.json`: when a cloud session starts, `hushrun hook session-start` pulls the baked store and the package store and fetches the newest results (its setup script has no secrets), then tells Claude what this code already passed; when a session stops, sends waiting results |
 | `cursor.Dockerfile` | Cursor cloud agents | `.cursor/Dockerfile`: the hushrun binary; the baked store is pulled by the Build, not kept in a layer |
 | `cursor-hooks.json` | Cursor cloud agents | `.cursor/hooks.json`: sends waiting results when an agent stops |
-| `cursor-hushrun-install.sh` | Cursor cloud agents | `.cursor/hushrun-install.sh`: while Cursor builds the environment, installs hushrun if it is missing, pulls the baked store into `/hushrun` and fetches the newest results; always exits 0 |
+| `cursor-hushrun-install.sh` | Cursor cloud agents | `.cursor/hushrun-install.sh`: while Cursor builds the environment, installs hushrun if it is missing, pulls the baked store into `/hushrun`, fetches the newest results and records what it did for `hushrun doctor`; always exits 0 |
 | `cursor-environment.json` | Cursor cloud agents | `.cursor/environment.json`: `install` runs that script, after the install command already there |
 | `copilot-setup-steps.yml` | GitHub Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`: a session from the job's ID token, and the baked store |
 | `copilot-hooks.json` | GitHub Copilot cloud agent | `.github/hooks/hushrun.json`: sends waiting results when the session ends |
@@ -60,6 +60,14 @@ A dev container gets hushrun from its feature, `ghcr.io/hushrun/features/hushrun
 
 The hosts to allow, where a platform limits the network: `api.hushrun.com`,
 `registry.hushrun.com` and `*.r2.cloudflarestorage.com`. `hushrun doctor` checks them.
+
+In a sandbox, `hushrun doctor` also says whether the platform ran hushrun's setup there: the
+session-start hook, Cursor's install script and Antigravity's setup script each record what they
+did (`hushrun hook record`), and doctor says when each ran, for which commit, and what each step
+did, or that it never ran and what to check. It names a toolchain older than the repository asks
+for (`rust-version`, `rust-toolchain.toml`, `engines.node`, `.nvmrc`, go.mod's `go`) and what to
+put in the environment's setup script, such as `rustup toolchain install stable && rustup default
+stable`.
 
 Antigravity keeps a remote project's setup script in its settings, so `hushrun init` can't write
 it: paste `antigravity-env-setup.sh` there whole, and edit its install command (`npm ci`).

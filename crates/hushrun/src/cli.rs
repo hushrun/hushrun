@@ -787,6 +787,21 @@ pub enum HookCommand {
     /// 0.
     #[command(name = "stop", hide = true)]
     Stop,
+    /// What a sandbox's setup script runs last: records what its steps did here, for `hushrun
+    /// doctor`, each step by the exit code it ended with.
+    #[command(name = "record", hide = true)]
+    Record(RecordArgs),
+}
+
+/// `hushrun hook record` (C-170).
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    /// The setup that ran.
+    #[arg(value_enum)]
+    pub by: crate::setup_record::By,
+    /// Each step it ran, in order, with the exit code it ended with: build-pull=0, fetch=1.
+    #[arg(value_name = "STEP=CODE", value_parser = crate::setup_record::parse_step)]
+    pub steps: Vec<(crate::cmd::session_start::Step, i32)>,
 }
 
 /// `hushrun hook session-start` (C-168).

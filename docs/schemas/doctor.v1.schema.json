@@ -18,7 +18,46 @@
         "properties": {
           "check": {"type": "string", "minLength": 1},
           "status": {"enum": ["ok", "warning", "error", "skipped"]},
-          "detail": {"type": "string"}
+          "detail": {"type": "string"},
+          "toolchain": {
+            "description": "[ADR 0166] On a `toolchain` check (C-140): what one of the repository's files asks of a tool, and how this machine's stands against it.",
+            "type": "object",
+            "required": ["tool", "from", "needs", "state"],
+            "additionalProperties": false,
+            "properties": {
+              "tool": {"enum": ["rust", "node", "go"]},
+              "from": {"type": "string", "description": "What asks it: `Cargo.toml's rust-version`, `rust-toolchain.toml`, `package.json's engines.node`, `.nvmrc`, `.node-version`, `go.mod`."},
+              "needs": {"type": "string", "description": "The version or channel as the file writes it."},
+              "state": {"enum": ["met", "unmet", "absent", "unknown", "not-installed"], "description": "`absent`: the tool isn't on PATH; `unknown`: it didn't say which it is; `not-installed`: rustup hasn't installed the toolchain the repository pins."},
+              "found": {"type": "string", "description": "The version this machine's tool said, when it said one."}
+            }
+          },
+          "setup": {
+            "description": "[ADR 0166] On a `setup` check (C-170): how one setup's run in the setup record stands, decided when doctor reads it.",
+            "type": "object",
+            "required": ["by", "state"],
+            "additionalProperties": false,
+            "properties": {
+              "by": {"enum": ["session-start", "cursor-build", "antigravity-setup"]},
+              "state": {"enum": ["current", "stale", "never"]},
+              "stale": {"enum": ["another-repository", "another-commit", "older-than-24h", "ahead-of-this-clock"]},
+              "at": {"type": "string", "description": "When its steps ended (RFC 3339), by this machine's clock."},
+              "commit": {"type": "string", "description": "HEAD when it ran."},
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["step", "outcome"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "step": {"enum": ["build-pull", "packages-pull", "fetch"]},
+                    "outcome": {"enum": ["done", "failed", "not-started", "skipped", "still-running", "not-published"]},
+                    "exit": {"type": "integer", "description": "The exit code of a step that failed."}
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }

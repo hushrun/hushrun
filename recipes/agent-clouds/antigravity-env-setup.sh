@@ -3,7 +3,8 @@
 # Environment setup script (its saved setup routine): Antigravity runs it after it clones the
 # repository. It installs hushrun if it is missing, pulls the repository's baked store (compiled
 # code) and package store, installs the dependencies through the package store, and fetches the
-# newest results, so the agent skips what this exact code already passed. It always exits 0.
+# newest results, so the agent skips what this exact code already passed. Last it records what it
+# did, which `hushrun doctor` in the agent's sandbox reads. It always exits 0.
 #
 # Spots marked [probe] are what docs/validation/antigravity-remote.md hasn't answered yet: whether
 # setup runs once (and is snapshotted) or once per conversation, whether it runs as root or with
@@ -80,16 +81,16 @@ if [ -n "$hushrun" ]; then
   # Both pulls swap a folder into place by renames in /, which takes root: directly, through
   # sudo when it needs no password, or else into folders under $HOME that the profile names.
   if [ -w / ]; then
-    "$hushrun" build pull; said $? "build pull"
-    "$hushrun" packages pull; said $? "packages pull"
+    "$hushrun" build pull; pulled=$?
+    "$hushrun" packages pull; packaged=$?
     if [ -n "$AGENT_USER" ]; then
       chown -R "$AGENT_USER" /hushrun /hushrun-packages 2>/dev/null
       chmod 755 /hushrun /hushrun-packages 2>/dev/null
     fi
   elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     keep=HUSHRUN_REGISTRY_TOKEN,HUSHRUN_PACKAGES_REGISTRY_TOKEN,HUSHRUN_PACKAGES_IMAGE,HUSHRUN_SANDBOX,HUSHRUN_BACKEND,HUSHRUN_HOST
-    sudo -n --preserve-env="$keep" "$hushrun" build pull; said $? "build pull"
-    sudo -n --preserve-env="$keep" "$hushrun" packages pull; said $? "packages pull"
+    sudo -n --preserve-env="$keep" "$hushrun" build pull; pulled=$?
+    sudo -n --preserve-env="$keep" "$hushrun" packages pull; packaged=$?
     # B-65: the agent owns the stores, mode 755, so its runs read them and nothing needs sudo.
     for store in /hushrun /hushrun-packages; do
       if [ -d "$store" ]; then
@@ -101,12 +102,14 @@ if [ -n "$hushrun" ]; then
     HUSHRUN_BUILD_LOWER="$HOME/.hushrun-store"
     HUSHRUN_PACKAGES_LOWER="$HOME/.hushrun-packages"
     export HUSHRUN_BUILD_LOWER HUSHRUN_PACKAGES_LOWER
-    "$hushrun" build pull; said $? "build pull"
-    "$hushrun" packages pull; said $? "packages pull"
+    "$hushrun" build pull; pulled=$?
+    "$hushrun" packages pull; packaged=$?
     profile_lines="$profile_lines
 export HUSHRUN_BUILD_LOWER=\"\$HOME/.hushrun-store\"
 export HUSHRUN_PACKAGES_LOWER=\"\$HOME/.hushrun-packages\""
   fi
+  said "$pulled" "build pull"
+  said "$packaged" "packages pull"
 
   # Your repository's install command: edit it. Through `hushrun packages exec` it reads the
   # package store (K-10); a plain `npm ci` downloads everything again.
@@ -127,7 +130,11 @@ $env_lines"
 
   # The newest results for this commit. It needs a credential (a hushrun token in the project's
   # settings); without one it says so and changes nothing.
-  "$hushrun" fetch
+  "$hushrun" fetch; fetched=$?
+
+  # What ran, for `hushrun doctor` in the agent's sandbox: in this user's cache directory.
+  "$hushrun" hook record antigravity-setup "build-pull=$pulled" "packages-pull=$packaged" \
+    "fetch=$fetched" >/dev/null 2>&1
 fi
 
 # [probe] Setup may run once and be snapshotted, or once per conversation: the block is replaced,

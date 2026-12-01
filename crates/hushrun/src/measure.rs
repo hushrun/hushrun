@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use hushrun_core::counts_from::{Rule, version_matches};
+use hushrun_core::counts_from::{Rule, version_at_least, version_matches};
 use hushrun_core::policy::is_env_name;
 
 use crate::cmd::setup::checks::LAUNCHERS;
@@ -245,35 +245,26 @@ pub fn judge(rule: &Rule, command: &[String], dir: &Path, root: &Path) -> Judged
         let Some(prefixes) = rule.tools.get(row.name) else {
             continue;
         };
-        let needs = format!("needs {} {}", row.name, either(prefixes));
+        let wants = Wants::Prefixes(prefixes.clone());
+        let needs = wants.needs(row.name, None);
         if let Some(how) = picks_its_own(command, row) {
             unmet.push(format!("{needs}, and {how} picks its own toolchain"));
             continue;
         }
         // Every PATH it may run by has to meet the rule.
         for path in paths_of(row, dir, root) {
-            match ask(row, dir, &path, TIMEOUT) {
-                Answer::Version(version)
-                    if prefixes.iter().any(|p| version_matches(p, &version)) =>
-                {
-                    let shown = format!("{}{version}", row.written);
+            match verdict(row, &wants, &needs, ask(row, dir, &path, &[], TIMEOUT)) {
+                Measured::Met { shown, version } => {
                     if tools.insert(row.name.to_string(), version.clone()) != Some(version) {
                         line.push(shown);
                     }
                 }
-                Answer::Version(version) => {
-                    unmet.push(format!("{needs}, this is {}{version}", row.written));
+                Measured::NotMet { line, .. } | Measured::Absent(line) => {
+                    unmet.push(line);
                     break;
                 }
-                Answer::Absent => {
-                    unmet.push(format!("{needs}, and {} isn't here", row.program));
-                    break;
-                }
-                Answer::Failed(why) => {
-                    unknown.push(format!(
-                        "{needs}, and hushrun can't tell which {} this is: {why}",
-                        row.name
-                    ));
+                Measured::Unknown(line) => {
+                    unknown.push(line);
                     break;
                 }
             }
@@ -290,6 +281,92 @@ pub fn judge(rule: &Rule, command: &[String], dir: &Path, root: &Path) -> Judged
             tools,
         }
     }
+}
+
+/// \[ADR 0166\] What a requirement asks of a tool's version: one of a rule's prefixes (C-25), or
+/// at least a version, as `rust-version`, go.mod's `go` and `engines.node`'s `>=` ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wants {
+    Prefixes(Vec<String>),
+    AtLeast(String),
+}
+
+impl Wants {
+    /// The one test of whether a measured `version` meets it.
+    pub fn met_by(&self, version: &str) -> bool {
+        match self {
+            Wants::Prefixes(prefixes) => prefixes.iter().any(|p| version_matches(p, version)),
+            Wants::AtLeast(least) => version_at_least(least, version),
+        }
+    }
+
+    /// How a line starts: `needs go 1.25`, `needs rust 1.95 or newer (Cargo.toml's
+    /// rust-version)`, with what asks it in brackets when `from` names it.
+    pub fn needs(&self, tool: &str, from: Option<&str>) -> String {
+        let what = match self {
+            Wants::Prefixes(prefixes) => either(prefixes),
+            Wants::AtLeast(least) => format!("{least} or newer"),
+        };
+        match from {
+            Some(from) => format!("needs {tool} {what} ({from})"),
+            None => format!("needs {tool} {what}"),
+        }
+    }
+}
+
+/// How a tool here stands against what is wanted of it, each with the line that says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Measured {
+    /// It meets it: `shown` is `go1.25.14`, `rust 1.95.0`, and `version` the number alone.
+    Met { shown: String, version: String },
+    /// Its version doesn't: `needs …, this is …`.
+    NotMet { line: String, version: String },
+    /// It isn't on the PATH: `needs …, and rustc isn't here`.
+    Absent(String),
+    /// It is there and didn't say which it is: `needs …, and hushrun can't tell …`.
+    Unknown(String),
+}
+
+/// The one place that words how `answer`, from `row`'s tool, stands against `wants`, whose line
+/// starts `needs`.
+fn verdict(row: &Row, wants: &Wants, needs: &str, answer: Answer) -> Measured {
+    match answer {
+        Answer::Version(version) if wants.met_by(&version) => Measured::Met {
+            shown: format!("{}{version}", row.written),
+            version,
+        },
+        Answer::Version(version) => Measured::NotMet {
+            line: format!("{needs}, this is {}{version}", row.written),
+            version,
+        },
+        Answer::Absent => Measured::Absent(format!("{needs}, and {} isn't here", row.program)),
+        Answer::Failed(why) => Measured::Unknown(format!(
+            "{needs}, and hushrun can't tell which {} this is: {why}",
+            row.name
+        )),
+    }
+}
+
+/// \[ADR 0166\] How `tool` (a row's name: `go`, `rust`, `node`, `xcode`) here, asked in `dir` with
+/// this process's PATH and `env` besides, stands against `wants`, which `from` asks; `None` for a
+/// tool with no row. `hushrun doctor` asks it so, with what keeps the tool from installing
+/// anything in `env`.
+pub fn measure(
+    tool: &str,
+    wants: &Wants,
+    from: &str,
+    dir: &Path,
+    env: &[(&str, &str)],
+) -> Option<Measured> {
+    let row = ROWS.iter().find(|row| row.name == tool)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let needs = wants.needs(row.name, Some(from));
+    Some(verdict(
+        row,
+        wants,
+        &needs,
+        ask(row, dir, &path, env, TIMEOUT),
+    ))
 }
 
 /// The PATHs `row`'s tool may be found by in a run: this process's, which is the command's, and for
@@ -329,8 +406,8 @@ fn installed_node(dir: &Path, root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What `row`'s tool says in `dir`, found by `path`, within `timeout`.
-fn ask(row: &Row, dir: &Path, path: &OsStr, timeout: Duration) -> Answer {
+/// What `row`'s tool says in `dir`, found by `path`, with `env` besides, within `timeout`.
+fn ask(row: &Row, dir: &Path, path: &OsStr, env: &[(&str, &str)], timeout: Duration) -> Answer {
     if !dir.is_dir() {
         return Answer::Failed(format!("{} isn't here", dir.display()));
     }
@@ -339,6 +416,7 @@ fn ask(row: &Row, dir: &Path, path: &OsStr, timeout: Duration) -> Answer {
         .args(row.args)
         .current_dir(dir)
         .env("PATH", path)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -914,7 +992,7 @@ mod tests {
             "read -r line; [ -z \"$line\" ] && echo v$(cat version)\n",
         );
         assert_eq!(
-            ask(row("node"), &work, &path_with(&bin), TIMEOUT),
+            ask(row("node"), &work, &path_with(&bin), &[], TIMEOUT),
             Answer::Version("24.1.0".into())
         );
     }
@@ -925,11 +1003,16 @@ mod tests {
     fn a_tool_that_cant_be_measured_says_why() {
         let dir = tempfile::tempdir().unwrap();
         let path = path_with(dir.path());
-        let failed =
-            |timeout: Duration, needle: &str| match ask(row("xcode"), dir.path(), &path, timeout) {
-                Answer::Failed(why) => assert!(why.contains(needle), "{why}"),
-                answer => panic!("{answer:?}"),
-            };
+        let failed = |timeout: Duration, needle: &str| match ask(
+            row("xcode"),
+            dir.path(),
+            &path,
+            &[],
+            timeout,
+        ) {
+            Answer::Failed(why) => assert!(why.contains(needle), "{why}"),
+            answer => panic!("{answer:?}"),
+        };
         tool(
             dir.path(),
             "xcodebuild",
@@ -946,7 +1029,7 @@ mod tests {
         // A directory that isn't there isn't a missing tool.
         let gone = dir.path().join("gone");
         assert!(matches!(
-            ask(row("go"), &gone, &path, TIMEOUT),
+            ask(row("go"), &gone, &path, &[], TIMEOUT),
             Answer::Failed(_)
         ));
     }
@@ -967,7 +1050,7 @@ mod tests {
             variables: &[],
         };
         assert_eq!(
-            ask(&nobody, dir.path(), &path_with(dir.path()), TIMEOUT),
+            ask(&nobody, dir.path(), &path_with(dir.path()), &[], TIMEOUT),
             Answer::Absent
         );
     }

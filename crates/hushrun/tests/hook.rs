@@ -3047,11 +3047,14 @@ fn a_second_session_start_on_the_same_commit_skips_the_steps() {
     assert!(r.npm("lint").status.success());
     let first = hook_with_payload(&r, &r.repo, ANTIGRAVITY, CLAUDE_CODE_WEB, Vec::new());
     assert!(stderr(&first).contains("fetch done"), "{}", stderr(&first));
-    let stamp: Value = serde_json::from_slice(
-        &std::fs::read(r.root.join("cache/session-start.stamp")).expect("stamp"),
-    )
-    .expect("json");
-    assert_eq!(stamp["head"], r.head(), "{stamp}");
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(r.root.join("cache/setup.json")).expect("record"))
+            .expect("json");
+    assert_eq!(
+        record["runs"]["session-start"]["head"],
+        r.head(),
+        "{record}"
+    );
     let asked = fake.requests().len();
     let second = hook_with_payload(&r, &r.repo, ANTIGRAVITY, CLAUDE_CODE_WEB, Vec::new());
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
@@ -3100,7 +3103,7 @@ fn session_start_starts_no_step_while_the_lock_is_held() {
         "{message}"
     );
     assert!(!cache.join("session-start.log").exists(), "a step started");
-    assert!(!cache.join("session-start.stamp").exists());
+    assert!(!cache.join("setup.json").exists());
     drop(lock);
     let out = hook_with_payload(&r, &r.repo, ANTIGRAVITY, CLAUDE_CODE_WEB, Vec::new());
     assert!(
@@ -3176,5 +3179,212 @@ fn hook_stop_flushes_only_once_the_agent_is_idle() {
         stderr(&plain).contains("nothing waits to be sent"),
         "{}",
         stderr(&plain)
+    );
+}
+
+/// `hushrun doctor --format json ARGS` with the variables of a sandbox: the checks named `name`,
+/// with the whole output checked against doctor's schema.
+fn doctor_checks(r: &Repo, vars: &[(&str, &str)], args: &[&str], name: &str) -> Vec<Value> {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    r.env(&mut cmd);
+    cmd.args(["doctor", "--format", "json"]).args(args);
+    for (var, value) in vars {
+        cmd.env(var, value);
+    }
+    let out = cmd.output().expect("hushrun");
+    let value: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout(&out), stderr(&out)));
+    schema::assert_valid(&schema::load("doctor.v1.schema.json"), &value);
+    value["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .filter(|check| check["check"] == name)
+        .cloned()
+        .collect()
+}
+
+/// The details of `checks`, one per line.
+fn details(checks: &[Value]) -> String {
+    checks
+        .iter()
+        .map(|check| format!("{}: {}", check["status"], check["detail"]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// covers: C-140 (doctor in a sandbox compares the toolchains the repository declares with this
+// machine's, a line each, starting nothing that installs one, and never fails for it)
+#[test]
+fn doctor_in_a_sandbox_names_a_toolchain_older_than_the_repository_needs() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake.url());
+    r.write(
+        "Cargo.toml",
+        "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nrust-version = \"1.95\"\n",
+    );
+    r.write("go.mod", "module example.com/shop\n\ngo 1.25\n");
+    r.write(".nvmrc", "22\n");
+    r.write(
+        "package.json",
+        &PACKAGE.replace(
+            "\"name\": \"shop\",",
+            "\"name\": \"shop\",\n  \"engines\": {\"node\": \">=18\"},",
+        ),
+    );
+    git::commit_all(&r.repo, "toolchains");
+    r.tool("rustc", "echo 'rustc 1.94.0 (4a4ef493e 2026-03-02)'\n");
+    // Asked so that go never downloads the toolchain go.mod names.
+    r.tool(
+        "go",
+        "[ \"$GOTOOLCHAIN\" = local ] || { echo downloading >&2; exit 9; }\necho go1.24.3\n",
+    );
+    r.tool("node", "echo v20.11.0\n");
+    // Only the fakes and the system's own tools: no rustup.
+    let path = format!("{}:/usr/bin:/bin", r.bin.display());
+    let mut vars = CLAUDE_CODE_WEB.to_vec();
+    vars.push(("PATH", &path));
+    let checks = doctor_checks(&r, &vars, &[], "toolchain");
+    let said = details(&checks);
+    for line in [
+        "\"warning\": \"needs rust 1.95 or newer (Cargo.toml's rust-version), this is rust 1.94.0: ",
+        "\"warning\": \"needs go 1.25 or newer (go.mod), this is go1.24.3: ",
+        "\"warning\": \"needs node 22 (.nvmrc), this is node 20.11.0: ",
+        "\"ok\": \"node 20.11.0 meets package.json's engines.node (>=18)\"",
+    ] {
+        assert!(said.contains(line), "{line}\n{said}");
+    }
+    assert!(said.contains("sh.rustup.rs"), "{said}");
+    assert!(!said.contains("error"), "{said}");
+    // The same repository outside a sandbox says nothing of it, and with --hosts the same.
+    assert!(doctor_checks(&r, &[("PATH", &path)], &[], "toolchain").is_empty());
+    assert_eq!(
+        details(&doctor_checks(
+            &r,
+            &[("PATH", &path)],
+            &["--hosts"],
+            "toolchain"
+        )),
+        said
+    );
+    // A tool that isn't here, or a file that doesn't read, is a line too.
+    std::fs::remove_file(r.bin.join("rustc")).expect("rm");
+    let said = details(&doctor_checks(&r, &vars, &[], "toolchain"));
+    assert!(
+        said.contains("needs rust 1.95 or newer (Cargo.toml's rust-version), and rustc isn't here"),
+        "{said}"
+    );
+}
+
+// covers: C-140, C-170 (doctor in Claude Code on the web says when the session-start hook ran,
+// for which commit, and what each of its steps did)
+#[test]
+fn doctor_says_what_the_session_start_hook_did_here() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake.url());
+    let said = details(&doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup"));
+    assert!(
+        said.contains("\"warning\": \"the session-start hook never ran here"),
+        "{said}"
+    );
+    assert!(said.contains(".claude/settings.json"), "{said}");
+    let out = session_start(&r, CLAUDE_CODE_WEB);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    let said = details(&checks);
+    let short = &r.head()[..7];
+    assert!(
+        said.contains(&format!(
+            "the session-start hook ran just now, for {short}: build pull "
+        )),
+        "{said}"
+    );
+    assert!(said.contains("; fetch done"), "{said}");
+    let setup = &checks[0]["setup"];
+    assert_eq!(setup["by"], "session-start", "{setup}");
+    assert_eq!(setup["state"], "current", "{setup}");
+    assert_eq!(setup["commit"], r.head(), "{setup}");
+    assert_eq!(setup["steps"][2]["step"], "fetch", "{setup}");
+    assert_eq!(setup["steps"][2]["outcome"], "done", "{setup}");
+    // Another commit makes it stale, decided when doctor reads it.
+    r.write("src/lib.txt", "two\n");
+    git::commit_all(&r.repo, "two");
+    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    assert_eq!(checks[0]["status"], "warning", "{}", details(&checks));
+    assert_eq!(checks[0]["setup"]["state"], "stale");
+    assert!(
+        details(&checks).contains(&format!(
+            "for another commit than HEAD ({})",
+            &r.head()[..7]
+        )),
+        "{}",
+        details(&checks)
+    );
+}
+
+// covers: C-145, C-170 (Cursor's Build leaves a record through `hushrun hook record`, and doctor
+// in a Cursor agent says whether the Build ran the script, for which commit, and when it never did,
+// what to check)
+#[test]
+fn doctor_in_a_cursor_agent_says_whether_the_build_ran_the_install_script() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake.url());
+    let cursor: &[(&str, &str)] = &[("CURSOR_AGENT_SOCKET", "/nonexistent/cursor.sock")];
+    let said = details(&doctor_checks(&r, cursor, &[], "setup"));
+    for needle in [
+        "\"warning\": \"Cursor's Build never ran .cursor/hushrun-install.sh here",
+        "environment.json location",
+        "default branch",
+        "root",
+    ] {
+        assert!(said.contains(needle), "{needle}\n{said}");
+    }
+    let out = r.hushrun(&["hook", "record", "cursor-build", "build-pull=0", "fetch=12"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let checks = doctor_checks(&r, cursor, &[], "setup");
+    let short = &r.head()[..7];
+    assert_eq!(
+        details(&checks),
+        format!(
+            "\"ok\": \"Cursor's Build ran .cursor/hushrun-install.sh just now, for {short}: build pull done; fetch none published yet\""
+        )
+    );
+    // A failed pull says so, and where to look.
+    let out = r.hushrun(&["hook", "record", "cursor-build", "build-pull=1", "fetch=0"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let checks = doctor_checks(&r, cursor, &[], "setup");
+    assert_eq!(checks[0]["status"], "warning");
+    assert!(
+        details(&checks).contains("build pull failed (exit 1)"),
+        "{}",
+        details(&checks)
+    );
+    assert_eq!(checks[0]["setup"]["steps"][0]["exit"], 1);
+    // Older than the 24 hours fetched results are read: stale, decided when read.
+    let path = r.root.join("cache/setup.json");
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("record")).expect("json");
+    let at = record["runs"]["cursor-build"]["at"].as_i64().expect("at");
+    record["runs"]["cursor-build"]["at"] = json!(at - 25 * 60 * 60 * 1000);
+    std::fs::write(&path, serde_json::to_vec(&record).expect("json")).expect("write");
+    let checks = doctor_checks(&r, cursor, &[], "setup");
+    assert_eq!(checks[0]["setup"]["state"], "stale");
+    assert!(
+        details(&checks).contains("hushrun-install.sh 25 h ago"),
+        "{}",
+        details(&checks)
+    );
+    assert!(details(&checks).contains("24 h"), "{}", details(&checks));
+    // A step it doesn't know, or a code that isn't one, is refused, and the record stays.
+    for bad in [
+        &["cursor-build", "install=0"][..],
+        &["cursor-build", "fetch=x"],
+    ] {
+        let out = r.hushrun(&[&["hook", "record"][..], bad].concat());
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", stderr(&out));
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).expect("record")).expect("json"),
+        record
     );
 }
