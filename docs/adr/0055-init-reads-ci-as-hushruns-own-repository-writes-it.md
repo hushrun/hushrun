@@ -1,6 +1,8 @@
 # 0055. init reads CI as hushrun's own repository writes it
 
 - **Status:** accepted
+- **Amended by:** [0170](0170-a-program-ci-fills-in-from-env.md) (a quoted value written to
+  `$GITHUB_ENV`)
 - **Date:** 2026-11-06
 - **Rules:** C-15, C-22, C-23
 - **Amends:** [0037](0037-any-language-from-cis-own-files.md): item 4, under which a

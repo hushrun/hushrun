@@ -6315,7 +6315,43 @@ fn a_test_script_is_suggested_with_its_line_and_never_applied() {
     assert_eq!(workflow.matches("hushrun run").count(), 1, "{workflow}");
 }
 
-// --- ADR 0050: what a tool's own remote cache keeps --------------------------------------------
+/// \[ADR 0170\] The text says why under a line whose program an earlier step may change, and
+/// init leaves the line as it is.
+// covers: C-15
+#[cfg(unix)]
+#[test]
+fn the_text_says_why_a_program_may_change() {
+    let (_server, fake) = Fake::start(true);
+    let r = Repo::new(&[
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            ".github/workflows/ci.yml",
+            "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CARGO: cargo\n    steps:\n      - uses: actions/checkout@v5\n      - run: cargo fmt --check\n      - run: echo \"CARGO=cross\" >> $GITHUB_ENV\n      - run: ${{ env.CARGO }} test --workspace\n",
+        ),
+    ]);
+    let dry = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}", dry.stderr);
+    assert!(
+        dry.stdout.contains(concat!(
+            "  .github/workflows/ci.yml, job test: ${{ env.CARGO }} test --workspace → hushrun run test -- ${{ env.CARGO }} test --workspace\n",
+            "    an earlier step may set CARGO to cross, so it may not run cargo: wrap it if each program it may run only runs checks\n",
+        )),
+        "{}",
+        dry.stdout
+    );
+    let out = ran(
+        r.hushrun(&fake),
+        &["init", "--local", "--yes", "--no-browser", "--no-run"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let workflow = r.read(".github/workflows/ci.yml");
+    assert!(
+        workflow.contains("      - run: ${{ env.CARGO }} test --workspace\n"),
+        "{workflow}"
+    );
+}
+
+// ---ADR 0050: what a tool's own remote cache keeps --------------------------------------------
 
 /// Why init leaves what runs through Turborepo, once its remote cache is set up.
 #[cfg(unix)]

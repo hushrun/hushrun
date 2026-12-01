@@ -24,6 +24,14 @@ codes, environment variables, event formats, the ledger layout) are listed first
   record cursor-build build-pull=<code> fetch=<code>`, and still always exits 0. `hushrun init
   --agent-clouds cursor` replaces 0.22's script, which recorded nothing, when nobody edited it.
   So does `recipes/agent-clouds/antigravity-env-setup.sh`, as `antigravity-setup`.
+- **init reads a program CI fills in from its env**
+  ([ADR 0170](docs/adr/0170-a-program-ci-fills-in-from-env.md), C-15): a step written
+  `${{ env.CARGO }} test --workspace`, where the job's or the workflow's `env` sets `CARGO: cargo`,
+  is `cargo test`'s check, wrapped as written. When an earlier step may set the variable to another
+  program through `$GITHUB_ENV`, as ripgrep's cross builds set `CARGO=cross`, init lists the line
+  under "Could also wrap" with the reason, under the name its program's line would take: a later,
+  lesser line such as `cargo +nightly test --benches` no longer takes `test`. A suggestion's `why`
+  in the plan's JSON can now say this too.
 
 ### Added
 
@@ -89,6 +97,9 @@ codes, environment variables, event formats, the ledger layout) are listed first
   reads HEAD only for a split index. The check after the command no longer asks git for the
   `origin` remote, which only the record needs. That is five fewer git processes for a check
   that runs and two fewer for a skip, about 10 ms each on macOS.
+- **init reads a quoted value with spaces written to `$GITHUB_ENV`** (ADR 0170, C-15): `echo
+  "FLAGS=--target ${{ matrix.target }}" >> $GITHUB_ENV` sets FLAGS alone, rather than counting as
+  a line that may set any variable, so the job's other variables are read exactly.
 
 ## [0.22.0] - 2026-11-30
 

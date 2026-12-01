@@ -1,0 +1,110 @@
+{
+  "agentFiles": [
+    {
+      "change": "hushrun's skill for coding agents",
+      "path": ".claude/skills/hushrun/SKILL.md"
+    },
+    {
+      "change": "hushrun's skill for coding agents",
+      "path": ".agents/skills/hushrun/SKILL.md"
+    },
+    {
+      "change": "a new file: what agents do before they push",
+      "path": "AGENTS.md"
+    }
+  ],
+  "edits": [
+    {
+      "diff": "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -4,11 +4,15 @@\n jobs:\n   test:\n     runs-on: ubuntu-latest\n+    permissions:\n+      contents: read\n+      id-token: write\n     env:\n       CARGO: cargo\n     steps:\n       - uses: actions/checkout@v5\n-      - run: ${{ env.CARGO }} test --workspace\n+      - uses: hushrun/hushrun/action/setup@v<version>\n+      - run: hushrun run test -- ${{ env.CARGO }} test --workspace\n   cross:\n     runs-on: ubuntu-latest\n     env:\n@@ -26,6 +30,10 @@\n       - run: ${{ env.CARGO }} test --workspace ${{ env.TARGET_FLAGS }}\n   benches:\n     runs-on: ubuntu-latest\n+    permissions:\n+      contents: read\n+      id-token: write\n     steps:\n       - uses: actions/checkout@v5\n-      - run: cargo +nightly test -p shop --benches\n+      - uses: hushrun/hushrun/action/setup@v<version>\n+      - run: hushrun run benches-test -- cargo +nightly test -p shop --benches\n",
+      "path": ".github/workflows/ci.yml"
+    },
+    {
+      "diff": "--- /dev/null\n+++ b/hushrun.yaml\n@@ -0,0 +1,4 @@\n+# hushrun.yaml: where this repository's events go.\n+version: 1\n+repository: github.com/acme/shop\n+backend: <your org's URL, once you sign in>\n",
+      "path": "hushrun.yaml"
+    }
+  ],
+  "jobs": [
+    {
+      "calledBy": [],
+      "commands": [
+        {
+          "after": "hushrun run test -- ${{ env.CARGO }} test --workspace",
+          "before": "${{ env.CARGO }} test --workspace",
+          "check": "test",
+          "ci": "skips",
+          "ciText": null,
+          "ciWhy": null,
+          "dir": "",
+          "line": 11,
+          "status": "wrapped",
+          "why": null
+        }
+      ],
+      "file": ".github/workflows/ci.yml",
+      "job": "test",
+      "provider": "github",
+      "readers": [],
+      "scripts": [],
+      "setup": "added",
+      "variantIdentity": "none",
+      "variants": "one"
+    },
+    {
+      "calledBy": [],
+      "commands": [
+        {
+          "after": "hushrun run benches-test -- cargo +nightly test -p shop --benches",
+          "before": "cargo +nightly test -p shop --benches",
+          "check": "benches-test",
+          "ci": "skips",
+          "ciText": null,
+          "ciWhy": null,
+          "dir": "",
+          "line": 31,
+          "status": "wrapped",
+          "why": null
+        }
+      ],
+      "file": ".github/workflows/ci.yml",
+      "job": "benches",
+      "provider": "github",
+      "readers": [],
+      "scripts": [],
+      "setup": "added",
+      "variantIdentity": "none",
+      "variants": "one"
+    }
+  ],
+  "notes": [
+    "your org: connects github.com/acme/shop, so that its CI records results with its own ID token",
+    "your org: adds github.com/acme/shop to your org's dashboard, unless it is there already",
+    "hushrun.yaml: a new file: repository github.com/acme/shop, its URL on hushrun, and the key that verifies hushrun's log"
+  ],
+  "repository": "github.com/acme/shop",
+  "schema": "hushrun.init-plan/v1",
+  "scopes": [
+    {
+      "name": "default",
+      "why": null
+    }
+  ],
+  "scripts": {
+    "already": [],
+    "left": [],
+    "wrapped": []
+  },
+  "suggestions": [
+    {
+      "after": "hushrun run cross-test -- ${{ env.CARGO }} test --workspace ${{ env.TARGET_FLAGS }}",
+      "before": "${{ env.CARGO }} test --workspace ${{ env.TARGET_FLAGS }}",
+      "check": "cross-test",
+      "dir": "",
+      "file": ".github/workflows/ci.yml",
+      "job": "cross",
+      "line": 26,
+      "setup": "none",
+      "why": "an earlier step may set CARGO to cross, so it may not run cargo; an earlier step sets TARGET_FLAGS, and hushrun can't tell it holds no secret: wrap it if each program it may run only runs checks, once you have read what those steps set"
+    }
+  ],
+  "tool": "hushrun <version>"
+}

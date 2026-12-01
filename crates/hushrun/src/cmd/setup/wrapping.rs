@@ -11,7 +11,7 @@ use crate::cmd::wrap::made_name;
 
 use super::caches::Caches;
 use super::checks::{self, Verdict};
-use super::expansions;
+use super::expansions::{self, Program};
 use super::policy::RuleLevel;
 use super::projects::{self, Layout};
 use super::scripts;
@@ -53,6 +53,10 @@ struct Wrap {
     /// \[ADR 0055\] What CI sets of the variables its check reads to decide what it builds, as
     /// the shell words `NAME=value` that carry them into the line, through `env`.
     carried: Vec<String>,
+    /// \[ADR 0170\] Init doesn't wrap it, and a person could, for this reason: its program is a
+    /// variable an earlier step may change. It takes its name among the others all the same, so
+    /// that a lesser line doesn't take it, and then goes to the suggestions.
+    suggest: Option<String>,
 }
 
 /// \[ADR 0045\] A check in CI's files, wrapped or left: a command left today can go through hushrun
@@ -258,7 +262,12 @@ impl Proposal {
             }
         }
         settle_actions(&mut wraps, &mut left, idle_wraps, &idle_left, &users, files);
-        let mut dirs: BTreeSet<String> = wraps.iter().map(|wrap| wrap.dir.clone()).collect();
+        // \[ADR 0170\] What init leaves to a person places no scope.
+        let mut dirs: BTreeSet<String> = wraps
+            .iter()
+            .filter(|wrap| wrap.suggest.is_none())
+            .map(|wrap| wrap.dir.clone())
+            .collect();
         dirs.extend(placing.dirs.iter().cloned());
         let layout = projects::layout_with(root, &dirs, existing, placing.workspace.as_ref());
         let calls = files
@@ -281,9 +290,30 @@ impl Proposal {
             macos: Vec::new(),
         };
         proposal.settle_names(files);
+        // \[ADR 0170\] A line whose program may change goes to a person, under the name it took
+        // among the lines init wraps.
+        let (claims, wraps): (Vec<Wrap>, Vec<Wrap>) = std::mem::take(&mut proposal.wraps)
+            .into_iter()
+            .partition(|wrap| wrap.suggest.is_some());
+        proposal.wraps = wraps;
+        let claimed = claims
+            .into_iter()
+            .map(|wrap| Suggestion {
+                file: wrap.file,
+                job: wrap.job,
+                line: wrap.line,
+                dir: wrap.dir,
+                before: wrap.command,
+                check: wrap.name,
+                after: String::new(),
+                installed: wrap.installed,
+                why: wrap.suggest.unwrap_or_default(),
+            })
+            .collect();
         // \[ADR 0050\] A script a person may wrap tomorrow is a check a rule would hold to a Mac.
         let (called, js) = (&proposal.called, javascript);
-        proposal.suggestions = suggestions::read(files, called, &proposal, existing, js, scripts);
+        proposal.suggestions =
+            suggestions::read(files, called, &proposal, existing, js, scripts, claimed);
         seen.extend(proposal.suggestions.iter().map(|s| Seen {
             dir: Some(s.dir.clone()),
             fits: false,
@@ -401,7 +431,7 @@ impl Proposal {
         }
         let (wraps, unscoped): (Vec<Wrap>, Vec<Wrap>) = std::mem::take(&mut self.wraps)
             .into_iter()
-            .partition(|wrap| self.layout.scope_of(&wrap.dir).is_ok());
+            .partition(|wrap| wrap.suggest.is_some() || self.layout.scope_of(&wrap.dir).is_ok());
         self.wraps = wraps;
         for wrap in unscoped {
             let why = self.layout.scope_of(&wrap.dir).err().unwrap_or_default();
@@ -966,6 +996,36 @@ fn read_step(
     // CI and the shell fill into a line: read once, when a line needs them.
     type Read = Option<(serde_json::Value, Vec<(serde_json::Value, usize)>)>;
     let yaml: std::cell::OnceCell<Read> = std::cell::OnceCell::new();
+    type Parsed<'y> = (
+        Option<&'y serde_json::Value>,
+        Vec<(&'y serde_json::Value, usize)>,
+    );
+    let parsed = || -> Parsed<'_> {
+        let read = yaml.get_or_init(|| {
+            if job_file.host != Host::GitHub {
+                return None;
+            }
+            let workflow = variants::parse(&job_file.path, job_file.source().as_bytes())?;
+            let inside = through.map_or(&[][..], |through| through.inside);
+            let actions = inside
+                .iter()
+                .map(|(action, at)| {
+                    variants::parse(&action.path, action.source().as_bytes())
+                        .map(|yaml| (yaml, *at))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((workflow, actions))
+        });
+        match read {
+            Some((workflow, actions)) => (
+                Some(workflow),
+                actions.iter().map(|(yaml, at)| (yaml, *at)).collect(),
+            ),
+            None => (None, Vec::new()),
+        }
+    };
+    // The step that runs the line, or uses the outermost action it runs inside.
+    let at = through.map_or(step.index, |through| through.uses.index);
     for source in &step.sources {
         for found in scripts::init_commands(&source.shell(), &mut here) {
             let words: Vec<&str> = found.words.iter().map(String::as_str).collect();
@@ -975,7 +1035,34 @@ fn read_step(
                 .copied()
                 .skip_while(|word| scripts::assignment(word))
                 .collect();
-            let words = tool;
+            // \[ADR 0170\] A program CI fills in, `${{ env.NAME }}`, is what the file sets NAME
+            // to: the line is that program's check. Where an earlier step may change it, the
+            // line is a person's to wrap, as a script is, but for one in a composite action, or
+            // that sets variables first, which says nothing, as before.
+            let program = match tool.first() {
+                Some(first) if first.starts_with("${{") => match parsed() {
+                    (Some(file), actions) => expansions::program(
+                        first,
+                        &expansions::Scope {
+                            file,
+                            job: &job.id,
+                            step: Some(at),
+                            actions: &actions,
+                        },
+                    ),
+                    (None, _) => None,
+                },
+                _ => None,
+            };
+            let words: Vec<&str> = match &program {
+                Some(Program::Changes { .. }) if through.is_some() || found.prefixed => continue,
+                Some(Program::Set(value) | Program::Changes { value, .. }) => {
+                    std::iter::once(value.as_str())
+                        .chain(tool[1..].iter().copied())
+                        .collect()
+                }
+                _ => tool,
+            };
             let starts = source.place(found.at).0;
             let leave = |left: &mut Vec<Left>, check: Option<&str>, why: &str| {
                 left.push(Left {
@@ -1068,36 +1155,34 @@ fn read_step(
                 .filter(|name| !sets_itself(name))
                 .collect();
             let mut carry = Vec::new();
+            // \[ADR 0170\] What a person, not init, would settle of a line whose program may
+            // change: what hushrun can't vouch for among its other words, and of what its check
+            // reads from CI's env.
+            let mut doubts: Option<Vec<String>> = None;
             // \[ADR 0050\] Words CI or the shell fills in wrap when each is safe to record, and
             // variables set first, through `env`, in a bash step. \[ADR 0055\] So do the values
             // CI sets of what the check reads, carried into the line.
             if found.prefixed || found.fills_in || !reads.is_empty() {
-                let read = yaml.get_or_init(|| {
-                    if job_file.host != Host::GitHub {
-                        return None;
+                let (workflow, actions) = parsed();
+                let judged = match (&program, workflow) {
+                    // \[ADR 0170\] Its program is its variable's to say, and the rest is for a
+                    // person to read where hushrun can't vouch for it; a secret still leaves it.
+                    (Some(Program::Changes { .. }), Some(file)) => {
+                        let scope = expansions::Scope {
+                            file,
+                            job: &job.id,
+                            step: Some(at),
+                            actions: &actions,
+                        };
+                        expansions::doubts(&found.words[1..], &scope)
+                            .map(|found| doubts = Some(found))
                     }
-                    let workflow = variants::parse(&job_file.path, job_file.source().as_bytes())?;
-                    let inside = through.map_or(&[][..], |through| through.inside);
-                    let actions = inside
-                        .iter()
-                        .map(|(action, at)| {
-                            variants::parse(&action.path, action.source().as_bytes())
-                                .map(|yaml| (yaml, *at))
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((workflow, actions))
-                });
-                let (workflow, actions) = match read {
-                    Some((workflow, actions)) => (
-                        Some(workflow),
-                        actions.iter().map(|(yaml, at)| (yaml, *at)).collect(),
-                    ),
-                    None => (None, Vec::new()),
+                    _ if found.prefixed || found.fills_in => {
+                        expansions::judged(&found, workflow, &job.id, at, &actions)
+                    }
+                    _ => Ok(()),
                 };
-                let at = through.map_or(step.index, |through| through.uses.index);
-                if (found.prefixed || found.fills_in)
-                    && let Err(why) = expansions::judged(&found, workflow, &job.id, at, &actions)
-                {
+                if let Err(why) = judged {
                     leave(left, Some(&name), &why);
                     continue;
                 }
@@ -1108,14 +1193,19 @@ fn read_step(
                     step: at,
                     actions: &actions,
                 };
-                match carried(&reads, &here, source.scalar) {
-                    Ok(words) => carry = words,
-                    Err(why) => {
+                match (carried(&reads, &here, source.scalar), &mut doubts) {
+                    (Ok(words), _) => carry = words,
+                    (Err(why), Some(doubts)) if expansions::a_doubt(&why) => doubts.push(why),
+                    (Err(why), _) => {
                         leave(left, Some(&name), &why);
                         continue;
                     }
                 }
             }
+            let suggest = program
+                .as_ref()
+                .zip(doubts)
+                .and_then(|(program, doubts)| program.why(&doubts));
             // \[ADR 0047\] A line that writes a report is wrapped: CI runs it every time when a later
             // step reads the report (C-26), and a laptop or an agent skips it on a pass.
             // \[ADR 0049\] So is one of a job with variants: each says which it is (C-14). A file
@@ -1158,6 +1248,7 @@ fn read_step(
                 earns_a_rule: checks::earns_a_rule(&words),
                 env: found.prefixed,
                 carried: carry,
+                suggest,
             });
         }
     }
@@ -1466,6 +1557,117 @@ mod tests {
             proposal.left[0].text().contains("it sets GOARCH=386 first"),
             "{:?}",
             proposal.left
+        );
+    }
+
+    /// \[ADR 0170\] A program CI fills in, `${{ env.NAME }}`, is the program the step's, the
+    /// job's or the workflow's `env` sets NAME to, when no earlier step can change it: its line is
+    /// that program's check, wrapped as it is written.
+    // covers: C-15
+    #[test]
+    fn a_program_set_in_env_is_that_programs_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "on: push\nenv:\n  RUFF: ruff\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CARGO: cargo\n    steps:\n{CHECKOUT}      - run: ${{{{ env.CARGO }}}} test --verbose --workspace\n      - run: ${{{{ env.RUFF }}}} check .\n"
+        );
+        let (out, proposal) = edited(dir.path(), &text, false);
+        assert!(
+            out.contains(
+                "      - run: hushrun run test -- ${{ env.CARGO }} test --verbose --workspace\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("      - run: hushrun run ruff -- ${{ env.RUFF }} check .\n"),
+            "{out}"
+        );
+        assert!(proposal.left.is_empty(), "{:?}", proposal.left);
+        assert!(
+            proposal.suggestions.is_empty(),
+            "{:?}",
+            proposal.suggestions
+        );
+        // A value that isn't one program's name, or that CI fills in, says nothing, as before.
+        for value in ["cargo +nightly", "${{ matrix.cargo }}", "\"\""] {
+            let text = text.replace("CARGO: cargo", &format!("CARGO: {value}"));
+            let (out, proposal) = edited(dir.path(), &text, false);
+            assert!(!out.contains("hushrun run test"), "{value}: {out}");
+            assert!(proposal.suggestions.is_empty(), "{value}");
+        }
+    }
+
+    /// \[ADR 0170\] When an earlier step may set the program's variable to something else, as a
+    /// cross build writes `CARGO=cross` to `$GITHUB_ENV`, init can't tell the line runs a check:
+    /// it lists it under what a person could also wrap, saying why, and its name is still its
+    /// own, so that a lesser line of another job doesn't take it.
+    // covers: C-15
+    #[test]
+    fn a_program_an_earlier_step_may_change_is_a_persons_to_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CARGO: cargo\n      TARGET_FLAGS:\n    strategy:\n      matrix:\n        target: ['', i686-unknown-linux-gnu]\n    steps:\n{CHECKOUT}      - name: Use Cross\n        if: matrix.target != ''\n        run: |\n          echo \"CARGO=cross\" >> $GITHUB_ENV\n          echo \"TARGET_FLAGS=--target ${{{{ matrix.target }}}}\" >> $GITHUB_ENV\n      - run: ${{{{ env.CARGO }}}} test --verbose --workspace ${{{{ env.TARGET_FLAGS }}}}\n      - run: ${{{{ env.CARGO }}}} test --bin rg\n  benches:\n    runs-on: ubuntu-latest\n    steps:\n{CHECKOUT}      - run: cargo +nightly test -p ignore --benches\n"
+        );
+        let (out, proposal) = edited(dir.path(), &text, false);
+        assert!(!out.contains("hushrun run test --"), "{out}");
+        assert!(
+            out.contains(
+                "      - run: hushrun run benches-test -- cargo +nightly test -p ignore --benches\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(proposal.names(), ["benches-test"]);
+        let found: Vec<(&str, &str, &str)> = proposal
+            .suggestions
+            .iter()
+            .map(|s| (s.job.as_str(), s.check.as_str(), s.after.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "test",
+                    "test",
+                    "hushrun run test -- ${{ env.CARGO }} test --verbose --workspace ${{ env.TARGET_FLAGS }}"
+                ),
+                (
+                    "test",
+                    "test-test",
+                    "hushrun run test-test -- ${{ env.CARGO }} test --bin rg"
+                ),
+            ]
+        );
+        assert_eq!(
+            proposal.suggestions[0].why,
+            "an earlier step may set CARGO to cross, so it may not run cargo; an earlier step sets TARGET_FLAGS, and hushrun can't tell it holds no secret: wrap it if each program it may run only runs checks, once you have read what those steps set"
+        );
+        assert_eq!(
+            proposal.suggestions[1].why,
+            "an earlier step may set CARGO to cross, so it may not run cargo: wrap it if each program it may run only runs checks"
+        );
+        assert!(proposal.left.is_empty(), "{:?}", proposal.left);
+        // A secret among its words is left as it would be, with why.
+        let secret = text.replace("--bin rg", "--bin rg ${{ secrets.KEY }}");
+        let (_, proposal) = edited(dir.path(), &secret, false);
+        assert_eq!(proposal.suggestions.len(), 1, "{:?}", proposal.suggestions);
+        assert!(
+            proposal.left[0]
+                .text()
+                .contains("it passes a secret on its command line"),
+            "{:?}",
+            proposal.left
+        );
+        // A write init can't read may set it to anything.
+        let unread = text.replace(
+            "echo \"CARGO=cross\" >> $GITHUB_ENV",
+            "cat vars >> $GITHUB_ENV",
+        );
+        let (_, proposal) = edited(dir.path(), &unread, false);
+        assert!(
+            proposal.suggestions[1].why.starts_with(
+                "an earlier step may set CARGO to what only run time knows, so it may not run cargo"
+            ),
+            "{:?}",
+            proposal.suggestions
         );
     }
 

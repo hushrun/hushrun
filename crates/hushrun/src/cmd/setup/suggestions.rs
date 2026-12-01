@@ -42,8 +42,17 @@ pub struct Suggestion {
     pub after: String,
     /// Its job installs hushrun itself.
     pub installed: bool,
-    /// Why init leaves it to a person: [`WHY`], or \[ADR 0055\] [`XTASK_WHY`].
-    pub why: &'static str,
+    /// Why init leaves it to a person: [`WHY`], \[ADR 0055\] [`XTASK_WHY`], or \[ADR 0170\]
+    /// what an earlier step may set its program to.
+    pub why: String,
+}
+
+impl Suggestion {
+    /// \[ADR 0170\] Whether the plan's text says why, under its line: what its heading says of
+    /// scripts doesn't say it.
+    pub fn says_why(&self) -> bool {
+        self.why != WHY && self.why != XTASK_WHY
+    }
 }
 
 /// What a job's id or name holds when it runs tests or checks.
@@ -104,7 +113,9 @@ fn runs_code(program: &str, option: &str) -> bool {
 /// The test scripts CI's jobs run that a person could wrap, in the order the files have them,
 /// each named beside what `proposal` wraps. `called` are the files a running workflow calls,
 /// which run though no push starts them; `existing`, `javascript` and `scripts` are what
-/// [`Proposal::read_with`] took, so that what it wraps or leaves is no suggestion.
+/// [`Proposal::read_with`] took, so that what it wraps or leaves is no suggestion. \[ADR 0170\]
+/// `claimed` are the lines whose program an earlier step may change, named already among what
+/// `proposal` wraps.
 pub fn read(
     files: &[Workflow],
     called: &BTreeSet<String>,
@@ -112,6 +123,7 @@ pub fn read(
     existing: Option<&Policy>,
     javascript: bool,
     scripts: &ScriptChecks,
+    claimed: Vec<Suggestion>,
 ) -> Vec<Suggestion> {
     let mut found = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -130,7 +142,7 @@ pub fn read(
             found.extend(in_job(index, job, javascript, scripts, named));
         }
     }
-    settle(found, proposal, existing)
+    settle(found, claimed, proposal, existing)
 }
 
 /// The test scripts `job` of file `index` runs, when it is `named` for its checks, each named
@@ -199,7 +211,7 @@ fn in_job(
                     check,
                     after: String::new(),
                     installed: job.installs_hushrun,
-                    why,
+                    why: why.to_string(),
                 });
             }
         }
@@ -280,9 +292,11 @@ fn words_of(name: &str) -> Vec<String> {
 /// run on two systems, which a key doesn't tell apart: then its job's name goes in front, then a
 /// number. Its scope is the one a check init wraps there gets, or, where hushrun.yaml declares
 /// scopes, the one of them that holds its directory; one no scope fits is left out, since init
-/// couldn't place it either.
+/// couldn't place it either. \[ADR 0170\] `claimed` took their names among what init wraps, and
+/// keep them: the others are named beside them, and all come in the order the files have them.
 fn settle(
     found: Vec<Suggestion>,
+    claimed: Vec<Suggestion>,
     proposal: &Proposal,
     existing: Option<&Policy>,
 ) -> Vec<Suggestion> {
@@ -297,16 +311,31 @@ fn settle(
         .into_iter()
         .map(|wrap| ((wrap.dir, wrap.check), wrap.before))
         .collect();
+    // Where hushrun.yaml declares them, init's layout holds only what it wraps.
+    let scope_of = |dir: &str| match (&proposal.layout, existing) {
+        (Layout::Declared(_), Some(policy)) => {
+            projects::the_scope_of(policy, dir).map(Some).ok_or(())
+        }
+        (layout, _) => layout.scope_of(dir).map_err(|_| ()),
+    };
+    let line = |scope: Option<String>, name: &str, before: &str| {
+        let scope = scope.map_or_else(String::new, |scope| format!("--scope {scope} "));
+        format!("hushrun run {scope}{name} -- {before}")
+    };
     let mut settled = Vec::new();
-    for mut suggestion in found {
-        // Where hushrun.yaml declares them, init's layout holds only what it wraps.
-        let scope = match (&proposal.layout, existing) {
-            (Layout::Declared(_), Some(policy)) => projects::the_scope_of(policy, &suggestion.dir)
-                .map(Some)
-                .ok_or(()),
-            (layout, _) => layout.scope_of(&suggestion.dir).map_err(|_| ()),
+    for mut suggestion in claimed {
+        let Ok(scope) = scope_of(&suggestion.dir) else {
+            continue;
         };
-        let Ok(scope) = scope else {
+        taken.insert(
+            (suggestion.dir.clone(), suggestion.check.clone()),
+            suggestion.before.clone(),
+        );
+        suggestion.after = line(scope, &suggestion.check, &suggestion.before);
+        settled.push(suggestion);
+    }
+    for mut suggestion in found {
+        let Ok(scope) = scope_of(&suggestion.dir) else {
             continue;
         };
         let with_job = |name: &str| {
@@ -337,11 +366,11 @@ fn settle(
             (suggestion.dir.clone(), name.clone()),
             suggestion.before.clone(),
         );
-        let scope = scope.map_or_else(String::new, |scope| format!("--scope {scope} "));
-        suggestion.after = format!("hushrun run {scope}{name} -- {}", suggestion.before);
+        suggestion.after = line(scope, &name, &suggestion.before);
         suggestion.check = name;
         settled.push(suggestion);
     }
+    settled.sort_by_key(|suggestion| (suggestion.file, suggestion.line));
     settled
 }
 

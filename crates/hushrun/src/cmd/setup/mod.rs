@@ -2432,6 +2432,10 @@ fn suggestion_lines(look: &Look) -> Vec<String> {
             suggestion.before,
             suggestion.after
         ));
+        // \[ADR 0170\] A line whose program may change says why, which the heading doesn't.
+        if suggestion.says_why() {
+            lines.push(format!("  {}", suggestion.why));
+        }
         if suggestion_setup(look, suggestion) == "none" {
             lines.push(
                 "  install hushrun in its job first, as init does in the jobs it wraps".into(),

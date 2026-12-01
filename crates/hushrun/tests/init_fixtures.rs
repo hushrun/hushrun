@@ -442,10 +442,11 @@ fn github_matrix(repo: &Path, file: &str, job: &str) -> Value {
 }
 
 /// \[ADR 0050\] `line` as the shell gets it, since GitHub fills in each `${{ … }}` first: a matrix
-/// value is the first its job lists, and anything else a word that stands for what CI fills in,
-/// the same for both runs of a case.
+/// value is the first its job lists, \[ADR 0170\] a variable of `env` what the job's env, as
+/// [`github_env`] reads it, sets it to, and anything else a word that stands for what CI fills
+/// in, the same for both runs of a case.
 #[cfg(unix)]
-fn filled(line: &str, matrix: &Value) -> String {
+fn filled(line: &str, matrix: &Value, env: &[(String, String)]) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(start) = rest.find("${{") {
@@ -460,6 +461,12 @@ fn filled(line: &str, matrix: &Value) -> String {
             .map(|value| match value {
                 Value::String(text) => text,
                 other => other.to_string(),
+            })
+            .or_else(|| {
+                let name = inner.strip_prefix("env.")?;
+                env.iter()
+                    .find(|(had, _)| had == name)
+                    .map(|(_, value)| value.clone())
             });
         out.push_str(value.as_deref().unwrap_or("first"));
         rest = &rest[end..];
@@ -529,7 +536,7 @@ impl Job<'_> {
                 "HUSHRUN_TOKEN",
                 hushrun_testkit::fake_results::FakeResults::TOKEN,
             )
-            .args(["-c", &filled(line, &self.matrix)]);
+            .args(["-c", &filled(line, &self.matrix, &self.github)]);
         if let Some(script) = script {
             cmd.env("npm_lifecycle_event", script);
         }
@@ -717,6 +724,8 @@ fn what_init_predicts_is_what_the_run_decides() {
         "F27-more-runners: test",
         "F27-more-runners: build",
         "F27-more-runners: rails-test",
+        // \[ADR 0170\] A program the job's env names, filled in as GitHub fills it in.
+        "F45-a-program-in-a-variable: test",
     ] {
         assert!(
             agreed.iter().any(|a| a == expected),

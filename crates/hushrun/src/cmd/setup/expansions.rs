@@ -41,6 +41,154 @@ pub fn unknown(name: &str) -> String {
     format!("an earlier step sets {name}, and hushrun can't tell it holds no secret")
 }
 
+/// Whether `why` is what [`unknown`] says: a doubt a person can settle by reading the step.
+fn is_unknown(why: &str) -> bool {
+    why.starts_with("an earlier step sets ")
+        && why.ends_with(", and hushrun can't tell it holds no secret")
+}
+
+/// \[ADR 0055\] Why a value CI sets of what a check reads can't be carried into its line.
+fn at_run_time(name: &str) -> String {
+    format!("an earlier step may set {name}, to what only run time knows")
+}
+
+/// \[ADR 0170\] Whether `why` is a doubt a person can settle by reading the steps before a line:
+/// what [`unknown`] says, or that an earlier step may set what its check reads.
+pub fn a_doubt(why: &str) -> bool {
+    is_unknown(why)
+        || (why.starts_with("an earlier step may set ")
+            && why.ends_with(", to what only run time knows"))
+}
+
+/// \[ADR 0170\] What a command's program is when CI fills it in, `${{ env.NAME }}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    /// The `env` nearest the line sets NAME to `value`, one program's name, and no earlier step
+    /// writes NAME to `$GITHUB_ENV`: the line runs `value`.
+    Set(String),
+    /// An `env` sets NAME to `value`, but an earlier step writes NAME to `$GITHUB_ENV`, or may:
+    /// `to` is the literal it writes last, `None` for what only run time knows. The line may run
+    /// `value`, or something else.
+    Changes {
+        name: String,
+        value: String,
+        to: Option<String>,
+    },
+    /// Nothing in the file sets NAME to one program's name.
+    Unknown,
+}
+
+impl Program {
+    /// \[ADR 0170\] Why init leaves a line whose program may change to a person: what it may
+    /// become, then `doubts`, the variables among its other words that hushrun can't vouch for.
+    pub fn why(&self, doubts: &[String]) -> Option<String> {
+        let Program::Changes { name, value, to } = self else {
+            return None;
+        };
+        let to = to.as_deref().unwrap_or("what only run time knows");
+        let mut parts = vec![format!(
+            "an earlier step may set {name} to {to}, so it may not run {value}"
+        )];
+        parts.extend(doubts.iter().cloned());
+        let read = match doubts.is_empty() {
+            true => "",
+            false => ", once you have read what those steps set",
+        };
+        Some(format!(
+            "{}: wrap it if each program it may run only runs checks{read}",
+            parts.join("; ")
+        ))
+    }
+}
+
+/// \[ADR 0170\] The program `word`, a command's first, is where `scope`'s line runs, when it is
+/// all one `${{ env.NAME }}`: found as [`variable`] finds NAME, nearest first, in the step's
+/// `env`, what earlier steps write to `$GITHUB_ENV`, the job's `env` and the workflow's, and in
+/// each composite action the line runs inside on the way out. `None` for a word that is anything
+/// else. A write to `$GITHUB_ENV` may sit in a step that runs only sometimes, so any write before
+/// the `env` that sets NAME makes it [`Program::Changes`].
+pub fn program(word: &str, scope: &Scope) -> Option<Program> {
+    let inner = word.strip_prefix("${{")?.strip_suffix("}}")?.trim();
+    let name = inner.strip_prefix("env.")?;
+    if !is_name(name) {
+        return None;
+    }
+    let job = &scope.file["jobs"][scope.job];
+    let step_env = scope
+        .step
+        .map_or(&NOTHING, |index| &job["steps"][index]["env"]);
+    let mut levels: Vec<(&Value, &Value, Option<usize>)> = scope
+        .actions
+        .iter()
+        .map(|(action, index)| {
+            let steps = &action["runs"]["steps"];
+            (&steps[*index]["env"], steps, Some(*index))
+        })
+        .collect();
+    levels.push((step_env, &job["steps"], scope.step));
+    let settle = |value: &Value, written: Option<Option<String>>| {
+        let Some(value) = value.as_str().filter(|value| a_program(value)) else {
+            return Program::Unknown;
+        };
+        match written {
+            None => Program::Set(value.to_string()),
+            Some(to) => Program::Changes {
+                name: name.to_string(),
+                value: value.to_string(),
+                to,
+            },
+        }
+    };
+    let mut written: Option<Option<String>> = None;
+    for (env, steps, index) in levels {
+        if let Some(value) = entry(env, name) {
+            return Some(settle(value, written));
+        }
+        if written.is_none() {
+            match last_written(steps, index, name) {
+                Ok(None) => {}
+                Ok(Some(to)) => written = Some(Some(to)),
+                Err(()) => written = Some(None),
+            }
+        }
+    }
+    for env in [&job["env"], &scope.file["env"]] {
+        if let Some(value) = entry(env, name) {
+            return Some(settle(value, written));
+        }
+    }
+    Some(Program::Unknown)
+}
+
+/// Whether `value` is one program's name, as the shell would take it: a word of letters,
+/// digits, `.`, `_`, `+`, `-` and `/`, which doesn't start with `-`.
+fn a_program(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '/'))
+}
+
+/// \[ADR 0170\] What among `words` CI or the shell fills in that hushrun can't vouch for, as
+/// [`unknown`] says each: `Ok` with those, which a person can settle by reading the step, or the
+/// first reason no person can, such as a secret.
+pub fn doubts(words: &[String], scope: &Scope) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for word in words {
+        match in_word(word, scope) {
+            Ok(()) => {}
+            Err(why) if is_unknown(&why) => {
+                if !found.contains(&why) {
+                    found.push(why);
+                }
+            }
+            Err(why) => return Err(why),
+        }
+    }
+    Ok(found)
+}
+
 /// Whether `found`, a command of step `step` of job `job` in `file`, the workflow read as YAML,
 /// can be wrapped for what CI and the shell fill into its words, and for the variables it sets
 /// first: every value safe to record, and the step a bash one, which `env` takes them through.
@@ -348,7 +496,7 @@ pub fn read_from_env(words: &[&str]) -> &'static [&'static str] {
 /// as the file writes it, `${{ … }}` and all. A value an earlier step writes to `$GITHUB_ENV`
 /// counts when it is a literal; any other write may set it to anything.
 pub fn set_by_ci(name: &str, scope: &Scope) -> Result<Option<String>, String> {
-    let at_run_time = || format!("an earlier step may set {name}, to what only run time knows");
+    let at_run_time = || at_run_time(name);
     // What GitHub fills into a value is judged where the value is, as a line's words are.
     let safe = |value: &Value, level: usize| -> Result<Option<String>, String> {
         in_value(value, scope, level, &mut BTreeSet::new(), name)?;
@@ -411,8 +559,21 @@ fn env_write(line: &str) -> Option<(String, Option<String>)> {
     }
     while words.next_if(|word| word.starts_with('-')).is_some() {}
     let rest: Vec<&str> = words.collect();
-    let [argument] = rest.as_slice() else {
-        return None;
+    let argument = match rest.as_slice() {
+        [argument] => *argument,
+        // \[ADR 0170\] One quoted argument with spaces in it, as `"FLAGS=--target x"`: the rest
+        // of the line from its first quote, when nothing in it closes or escapes that quote.
+        [first, ..] if first.starts_with(['"', '\'']) => {
+            let start = left.find(['"', '\''])?;
+            let quoted = left[start..].trim_end();
+            let quote = quoted.chars().next()?;
+            let inner = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+            if !quoted.starts_with(first) || inner.contains([quote, '\\']) {
+                return None;
+            }
+            quoted
+        }
+        _ => return None,
     };
     let quoted = (argument.starts_with('"') && argument.ends_with('"') && argument.len() >= 2)
         || (argument.starts_with('\'') && argument.ends_with('\'') && argument.len() >= 2);
@@ -769,12 +930,24 @@ mod tests {
             env_write("echo \"A=$B\" >> $GITHUB_ENV"),
             Some(("A".into(), None))
         );
+        // \[ADR 0170\] One quoted argument holds its spaces, and only its own variable.
+        assert_eq!(
+            env_write("echo 'A=--target  x' >> $GITHUB_ENV"),
+            Some(("A".into(), Some("--target  x".into())))
+        );
+        assert_eq!(
+            env_write("echo \"TARGET_FLAGS=--target ${{ matrix.target }}\" >> $GITHUB_ENV"),
+            Some(("TARGET_FLAGS".into(), None))
+        );
         // Anything else may write anything.
         for line in [
             "cat >> $GITHUB_ENV <<EOF",
             "{ echo A=1; echo B=2; } >> $GITHUB_ENV",
             "echo A=1 | tee -a $GITHUB_ENV",
             "env >> $GITHUB_ENV",
+            "echo \"A=1\" \"B=2\" >> $GITHUB_ENV",
+            "echo \"A=1 \\\" B=2\" >> $GITHUB_ENV",
+            "echo A=1 \"B=2 3\" >> $GITHUB_ENV",
         ] {
             assert_eq!(env_write(line), None, "{line}");
         }
