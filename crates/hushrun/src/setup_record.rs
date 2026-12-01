@@ -4,7 +4,7 @@
 //! reads it to say whether the platform ran hushrun's setup here, and session-start reads its own
 //! run to skip the steps a start just ran on the same commit.
 //!
-//! A run is written by [`write`] and read by [`read`], and nothing else touches the file: it is
+//! A run is written by [`write()`] and read by [`read()`], and nothing else touches the file: it is
 //! written whole, through a temporary file and a rename, holding `setup.lock`, so two setups at
 //! once never lose each other's run. Each step's outcome is one of a closed list
 //! ([`Outcome`]), never inferred from which files exist. Whether a run is current, stale or never
