@@ -279,7 +279,6 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
             within &= ok;
         }
     }
-    drop(blackhole);
     let _ = fs::remove_dir_all(&base);
     Ok(within || !p.check)
 }
