@@ -91,7 +91,7 @@ impl By {
                     }
                 };
                 format!(
-                    "the session-start hook never ran here: check that {file} is committed on the branch this session started from, and that hushrun is installed before the session starts"
+                    "the session-start hook never ran here: check that {file} is committed on the branch this session started from, and that hushrun is installed before the session starts; a hushrun from 0.22 or older, such as one package.json pins, leaves no record"
                 )
             }
             By::CursorBuild => "Cursor's Build never ran .cursor/hushrun-install.sh here: check that the environment's environment.json location points at the committed .cursor/environment.json, whose install runs the script; that both are on the default branch, the only one Builds read; and that the Build runs as root or with passwordless sudo, which installing hushrun needs. A script from hushrun 0.22 or older, or a hushrun that old on a disk an earlier Build prepared, leaves no record: `hushrun init --agent-clouds cursor` updates the script".to_string(),

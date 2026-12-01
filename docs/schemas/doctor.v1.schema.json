@@ -16,7 +16,7 @@
         "required": ["check", "status", "detail"],
         "additionalProperties": false,
         "properties": {
-          "check": {"type": "string", "minLength": 1},
+          "check": {"type": "string", "minLength": 1, "description": "The check's name, such as `git`, `ci`, `agent`, `skill`, [ADR 0168] `agent clouds`, `results`, in a sandbox or with --hosts `sandbox`, `credential`, `hosts`, `allowlist`, `shared` and [ADR 0167] `toolchain` and `setup`, then `hushrun.yaml` and the server's. A name can repeat, one line each. Only `toolchain` and `setup` add an object of their own."},
           "status": {"enum": ["ok", "warning", "error", "skipped"]},
           "detail": {"type": "string"},
           "toolchain": {

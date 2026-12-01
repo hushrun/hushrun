@@ -566,7 +566,7 @@ fn agent_clouds(report: &mut Report, app: &App<'_>) {
         Verdict::Meets => (
             Level::Ok,
             format!(
-                "the hooks there need hushrun {} or later, and {} has it",
+                "the agent clouds' hooks need hushrun {} or later, and {} has it",
                 need.since,
                 pin.said()
             ),
