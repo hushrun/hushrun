@@ -59,7 +59,10 @@ buys.
    sandbox when `HUSHRUN_DETACH` is unset: the pass is already on the server, and waiting to
    record how long the skip saved is the time an agent spends between checks. `hushrun flush`,
    `hushrun ready` and the stop hook send it. `hushrun run` still sends a pass or a fail that
-   waited, and leaves the skip. `HUSHRUN_DETACH=off` records the skip before the run returns.
+   waited, and leaves the skip. A skip is not kept in place of a pass or a fail already in the
+   outbox, pending, sent or refused: that entry stays, so a lookup still finds it while the
+   server is out of reach, and where it is already sent or refused the run records the skip.
+   `HUSHRUN_DETACH=off` records the skip before the run returns.
 
 ### Why 10 minutes
 

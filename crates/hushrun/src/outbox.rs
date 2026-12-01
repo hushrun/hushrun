@@ -200,8 +200,9 @@ pub fn write(dir: &Path, entry: &Entry) -> io::Result<()> {
 
 /// Keeps `result` of `key` for `base`, pending, with the lock held: a newer result replaces an
 /// older one still pending, and the same result (same body) is kept once. A skip never replaces
-/// a pass or a fail that is still pending: the server has not taken that one yet, and a skip is
-/// only how long a pass saved (C-171).
+/// a pass or a fail. One still pending is the result the server has not taken yet (C-171). One
+/// already sent or refused stays the entry a lookup reads while the server is out of reach
+/// (C-143), and keeping the skip fails so the run records it itself.
 pub fn keep(
     dir: &Path,
     key: &Digest,
@@ -219,12 +220,19 @@ pub fn keep(
         {
             return Ok(());
         }
-        if existing.state == State::Pending
-            && existing.credential == credential
+        if existing.credential == credential
             && existing.result.result != crate::results::Verdict::Skip
             && result.result == crate::results::Verdict::Skip
         {
-            return Ok(());
+            if existing.state == State::Pending {
+                return Ok(());
+            }
+            if matches!(existing.state, State::Sent | State::Refused) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a pass or a fail of this key is already kept",
+                ));
+            }
         }
     }
     write(
@@ -449,7 +457,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((tries, flushed.sent), (1, 1));
-        keep(dir.path(), &key, "https://a/o/acme", "token", &skip).unwrap();
+        // The sent pass stays the entry a lookup reads. The skip is not kept in its place.
+        let err = keep(dir.path(), &key, "https://a/o/acme", "token", &skip).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        let entry = read(dir.path(), &key.hex(), "https://a/o/acme").unwrap();
+        assert_eq!(entry.state, State::Sent);
+        assert_eq!(entry.result.result, crate::results::Verdict::Pass);
         tries = 0;
         let flushed = flush_matching(dir.path(), "https://a/o/acme", "token", false, &mut |_| {
             tries += 1;
@@ -457,7 +470,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!((tries, flushed.sent, flushed.pending), (0, 0, 1));
+        assert_eq!((tries, flushed.sent, flushed.pending), (0, 0, 0));
     }
 
     // covers: C-143
