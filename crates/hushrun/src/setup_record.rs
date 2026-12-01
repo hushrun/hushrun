@@ -261,6 +261,29 @@ pub fn read(cache: &Path) -> Result<BTreeMap<By, Run>, String> {
 /// Puts `run` in the file as `by`'s, in place of the one there, and keeps every other run, a setup
 /// it doesn't know included: holding the lock, through a temporary file and a rename.
 pub fn write(cache: &Path, by: By, run: &Run) -> io::Result<()> {
+    write_if(cache, by, run, |_| true).map(|_| ())
+}
+
+/// Puts `run` in place of `by`'s run only while that is still the same run, ended at the same
+/// moment for the same commit: a run's second write, such as session-start adding what `ready`
+/// said, never puts it back over a newer run another setup wrote since. Whether it wrote.
+pub fn update(cache: &Path, by: By, run: &Run) -> io::Result<bool> {
+    write_if(cache, by, run, |found| {
+        found.is_some_and(|found| {
+            found.get("at").and_then(serde_json::Value::as_i64) == Some(run.at)
+                && found.get("head") == Some(&serde_json::json!(run.head))
+        })
+    })
+}
+
+/// The one writer: under the lock, `by`'s run becomes `run` when `wanted` says so of the run the
+/// file holds for it now, and every other run stays.
+fn write_if(
+    cache: &Path,
+    by: By,
+    run: &Run,
+    wanted: impl FnOnce(Option<&serde_json::Value>) -> bool,
+) -> io::Result<bool> {
     std::fs::create_dir_all(cache)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -275,6 +298,9 @@ pub fn write(cache: &Path, by: By, run: &Run) -> io::Result<()> {
         .filter(|record| record["schema"] == SCHEMA)
         .and_then(|record| record["runs"].as_object().cloned())
         .unwrap_or_default();
+    if !wanted(runs.get(by.word())) {
+        return Ok(false);
+    }
     runs.insert(by.word().to_string(), serde_json::to_value(run)?);
     let record = serde_json::json!({"schema": SCHEMA, "runs": runs});
     let temp = crate::outbox::temp_in(cache, "setup");
@@ -288,7 +314,7 @@ pub fn write(cache: &Path, by: By, run: &Run) -> io::Result<()> {
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    written
+    written.map(|()| true)
 }
 
 /// HEAD and its tree, in `root`.
@@ -481,6 +507,33 @@ mod tests {
         // A write over a file that doesn't read starts it again.
         write(dir.path(), By::CursorBuild, &first).expect("write");
         assert_eq!(read(dir.path()).expect("read").len(), 1);
+    }
+
+    // covers: C-168, C-170
+    #[test]
+    fn a_runs_second_write_never_puts_it_back_over_a_newer_one() {
+        // A session-start records its run, lets its lock go, and adds what `ready` said once that
+        // answers. A start on another commit may record its own run in between.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut first = run(1);
+        write(dir.path(), By::SessionStart, &first).expect("write");
+        let mut newer = run(2);
+        newer.head = Some("h2".into());
+        write(dir.path(), By::SessionStart, &newer).expect("write");
+        first.summary = Some(Summary::default());
+        assert!(!update(dir.path(), By::SessionStart, &first).expect("update"));
+        assert_eq!(read(dir.path()).expect("read")[&By::SessionStart], newer);
+        // While the record still holds the same run, it is updated.
+        newer.summary = Some(Summary::default());
+        assert!(update(dir.path(), By::SessionStart, &newer).expect("update"));
+        assert_eq!(read(dir.path()).expect("read")[&By::SessionStart], newer);
+        // With no run there, nothing is written either.
+        assert!(!update(dir.path(), By::CursorBuild, &first).expect("update"));
+        assert!(
+            !read(dir.path())
+                .expect("read")
+                .contains_key(&By::CursorBuild)
+        );
     }
 
     // covers: C-170

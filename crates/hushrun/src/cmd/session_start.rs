@@ -665,15 +665,11 @@ fn session_start(
         .then_some(())
         .zip(commit)
         .map(|((), commit)| Run::now(Some(root.clone()), Some(commit), steps.clone()));
-    let record = |stamp: &Run| {
-        if let Some(dir) = &cache
-            && let Err(err) = setup_record::write(dir, By::SessionStart, stamp)
-        {
-            tracing::debug!("session-start: can't record its run: {err}");
-        }
-    };
-    if let Some(stamp) = &stamp {
-        record(stamp);
+    if let Some(stamp) = &stamp
+        && let Some(dir) = &cache
+        && let Err(err) = setup_record::write(dir, By::SessionStart, stamp)
+    {
+        tracing::debug!("session-start: can't record its run: {err}");
     }
     drop(lock);
     // What it says when `ready` doesn't answer in time: printed by the watchdog, which ends
@@ -704,11 +700,16 @@ fn session_start(
             }
         }
     };
+    // What `ready` said joins this start's run only while the record still holds that run: a
+    // start since, which wrote its own, keeps it.
     if let Some(stamp) = &mut stamp
         && summary.is_some()
+        && let Some(dir) = &cache
     {
         stamp.summary = summary.clone();
-        record(stamp);
+        if let Err(err) = setup_record::update(dir, By::SessionStart, stamp) {
+            tracing::debug!("session-start: can't record what ready said: {err}");
+        }
     }
     say(&render(
         format,
