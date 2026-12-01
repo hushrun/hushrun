@@ -10,7 +10,7 @@ use hushrun_ci::platforms::{Evidence, Kind, Platform};
 use super::{Level, Report};
 use crate::hosted;
 use crate::reach::{Reach, probe};
-use crate::results::{Credential, Local, Place};
+use crate::results::{Credential, Local, Place, Shared};
 
 /// How long each host may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -88,6 +88,7 @@ pub(super) fn check(
     report: &mut Report,
     env: &hushrun_ci::Env,
     place: Option<&Place>,
+    shared: Option<&Shared>,
     asked: bool,
 ) -> Option<Option<&'static Platform>> {
     let detected = hushrun_ci::detection(env);
@@ -100,7 +101,8 @@ pub(super) fn check(
         None if asked => report.add("sandbox", Level::Ok, "no coding agent's sandbox detected"),
         None => return None,
     }
-    report.add("credential", Level::Ok, credential_line(env, place));
+    let (level, line) = credential_check(env, place, shared);
+    report.add("credential", level, line);
     let backend = match place {
         Some(Place::Server { base, .. }) => Some(base.as_str()),
         Some(Place::Directory {
@@ -152,8 +154,52 @@ pub(super) fn check(
         },
         allowlist,
     );
-    report.add("shared", Level::Ok, shared_line(place));
+    let (level, line) = shared_check(place, shared);
+    report.add("shared", level, line);
     Some(platform)
+}
+
+/// \[ADR 0141\] The `credential` line, and a warning with the platform's fix where a backend is
+/// named and this sandbox has no credential for it (C-141): what was tried, such as Cursor's ID
+/// token, and what the server answered.
+fn credential_check(
+    env: &hushrun_ci::Env,
+    place: Option<&Place>,
+    shared: Option<&Shared>,
+) -> (Level, String) {
+    let hosted = crate::results::hosted_sandbox(env).is_some();
+    match (place, shared) {
+        (
+            Some(Place::Server {
+                credential: Credential::Nothing,
+                ..
+            }),
+            Some(Shared::No(why)),
+        ) if hosted => (Level::Warning, format!("none: {why}")),
+        (
+            Some(Place::Server {
+                credential: Credential::Nothing,
+                ..
+            }),
+            _,
+        ) => (Level::Warning, credential_line(env, place)),
+        (
+            Some(Place::Directory {
+                local: Local::SignedOut { no_credential, .. },
+                ..
+            }),
+            _,
+        ) if hosted && !env.agent_set() => (
+            Level::Warning,
+            format!(
+                "none: {}",
+                no_credential.clone().unwrap_or_else(|| {
+                    crate::results::sandbox_no_credential(env, None).unwrap_or_default()
+                })
+            ),
+        ),
+        _ => (Level::Ok, credential_line(env, place)),
+    }
 }
 
 /// What the `allowlist` line says: the hosts, and where the platform allows them.
@@ -237,7 +283,21 @@ pub fn credential_line(env: &hushrun_ci::Env, place: Option<&Place>) -> String {
     }
 }
 
-/// What will be shared.
+/// What will be shared, as [`crate::results::Backend::shared`] says: a warning when a named
+/// server gets nothing from here.
+fn shared_check(place: Option<&Place>, shared: Option<&Shared>) -> (Level, String) {
+    match (place, shared) {
+        (Some(Place::Server { base, .. }), Some(Shared::No(_))) => (
+            Level::Warning,
+            format!(
+                "nothing: {base} records no result from here, and no pass there skips a check here: the credential and results lines say why"
+            ),
+        ),
+        _ => (Level::Ok, shared_line(place)),
+    }
+}
+
+/// What will be shared, where a server takes what this sandbox sends.
 pub fn shared_line(place: Option<&Place>) -> String {
     match place {
         Some(Place::Server { base, .. }) => {

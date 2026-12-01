@@ -107,8 +107,8 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
         Level::Ok,
         match app.run.provider {
             Provider::Local if hushrun_ci::sandbox(&app.env).is_some() => format!(
-                "local run (not CI): {}'s sandbox",
-                hushrun_ci::sandbox(&app.env).map_or("an agent", |p| p.name)
+                "local run (not CI): {} sandbox",
+                hushrun_ci::sandbox(&app.env).map_or("an agent's".into(), |p| p.possessive())
             ),
             Provider::Local if app.env.agent_set() => {
                 "local run (not CI), as HUSHRUN_AGENT says".to_string()
@@ -144,7 +144,13 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
     );
     // \[ADR 0140\] In a coding agent's sandbox, or with --hosts: the platform, the credential's
     // source, the hosts, the allowlist's entry and what is shared (C-140).
-    let sandbox = sandbox::check(&mut report, &app.env, identity.place.as_ref(), args.hosts);
+    let sandbox = sandbox::check(
+        &mut report,
+        &app.env,
+        identity.place.as_ref(),
+        identity.shared.as_ref(),
+        args.hosts,
+    );
     // \[ADR 0167\] There too: whether this machine's toolchains are the ones the repository asks
     // for, and what the platform's setup did here (C-140, C-170). Neither changes anything, or
     // fails doctor.

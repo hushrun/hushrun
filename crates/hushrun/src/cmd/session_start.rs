@@ -40,7 +40,7 @@ use crate::cmd::hook_input;
 use crate::cmd::ready::{self, State, Target};
 use crate::exit::Exit;
 use crate::output::Format;
-use crate::results::{Backend, Credential, Selection};
+use crate::results::{Backend, Selection, Shared};
 use crate::setup_record::{self, By, Run};
 
 /// The default budget, in seconds: well under the 60 seconds Claude Code gives a command hook,
@@ -248,10 +248,10 @@ pub(crate) enum Sharing {
 /// \[C-11, C-13\] Where results go from here: what `hushrun run` would pick.
 fn sharing(root: Option<&Path>) -> Sharing {
     match Backend::select(root) {
-        Ok(Selection::On(backend)) if backend.local().is_some() => Sharing::NoCredential,
-        Ok(Selection::On(backend)) => match backend.credential() {
-            None | Some(Credential::Nothing) => Sharing::NoCredential,
-            Some(_) => Sharing::Shared,
+        // What doctor and whoami say of sharing here (C-17).
+        Ok(Selection::On(backend)) => match backend.shared() {
+            Shared::Yes => Sharing::Shared,
+            Shared::No(_) | Shared::Local => Sharing::NoCredential,
         },
         Ok(Selection::Off(_)) => Sharing::Off,
         Err(_) => Sharing::NoCredential,

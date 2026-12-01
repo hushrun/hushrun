@@ -112,6 +112,21 @@ codes, environment variables, event formats, the ledger layout) are listed first
 - **init reads a quoted value with spaces written to `$GITHUB_ENV`** (ADR 0169, C-15): `echo
   "FLAGS=--target ${{ matrix.target }}" >> $GITHUB_ENV` sets FLAGS alone, rather than counting as
   a line that may set any variable, so the job's other variables are read exactly.
+- **A hosted sandbox with no credential is told its platform's, not to sign in** (C-140, C-141,
+  C-142): in a Cursor cloud agent's sandbox, the session hushrun asks for with Cursor's ID token
+  is no longer dropped when it fails: `whoami`, `doctor` and `hushrun run` say what was tried and
+  what came of it, such as the server's `Cursor team … isn't linked to acme: an owner or admin
+  links it on the dashboard's Agents page`, or the socket's error. In any hosted platform's
+  sandbox, those lines name that platform's credential (`HUSHRUN_AGENT` for Claude Code on the
+  web, the linked Cursor team, Copilot's setup steps, Codex's `HUSHRUN_BEARER`) and never
+  `hushrun login` or `HUSHRUN_TOKEN`. doctor's `credential` line is a warning when a named
+  backend gets nothing, and `shared` is no longer `ok` when the server refused this sandbox:
+  doctor, `whoami`, `ready` and `hook session-start` read one answer to whether results are
+  shared. doctor says `Cursor cloud agents' sandbox`.
+- **The agent cloud probe asks a host under `*.r2.cloudflarestorage.com`**
+  (`scripts/agent-cloud-probe.sh`), which the allowlist's wildcard covers, instead of the apex,
+  which it doesn't, and says that an HTTP status or a TLS handshake failure from it means the
+  storage service was reached.
 
 ## [0.22.0] - 2026-11-30
 

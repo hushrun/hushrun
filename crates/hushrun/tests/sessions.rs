@@ -619,3 +619,133 @@ fn what_fetch_kept_skips_a_check_once_the_backend_is_out_of_reach() {
     let build = r.hushrun(&["build", "fetch", "--help"], &vars);
     assert!(build.status.success());
 }
+
+/// What doctor's `--format json` says of `check`: each `(status, detail)`.
+fn checks(doctor: &Output, check: &str) -> Vec<(String, String)> {
+    let json: Value = serde_json::from_slice(&doctor.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&doctor.stdout)));
+    json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["check"] == check)
+        .map(|c| {
+            (
+                c["status"].as_str().unwrap().to_string(),
+                c["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Whether `text` tells an agent in a hosted sandbox to sign in, or to set `HUSHRUN_TOKEN`.
+fn says_sign_in(text: &str) -> bool {
+    text.contains("hushrun login") || text.contains("HUSHRUN_TOKEN")
+}
+
+// covers: C-140, C-142
+#[cfg(unix)]
+#[test]
+fn a_cursor_agent_with_no_linked_team_is_told_what_cursor_and_the_server_said() {
+    const ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQwNzA5MDg4MDB9.signature";
+    const UNLINKED: &str = "Cursor team team_1 isn't linked to acme: an owner or admin links it on the dashboard's Agents page";
+    let fake = FakeResults::start();
+    fake.answer(
+        "POST",
+        "v0/sessions",
+        403,
+        serde_json::json!({"error": {"code": "forbidden", "message": UNLINKED}}),
+        100,
+    );
+    let r = Repo::new(&fake);
+    let (socket, asked) = cursor_socket(&r.root, ID_TOKEN);
+    let socket = socket.to_str().unwrap().to_string();
+    // As in Cursor's sandbox: its markers, no CI, and the org named by the environment.
+    let vars = [
+        ("CURSOR_AGENT", "1"),
+        ("CURSOR_AGENT_SOCKET", socket.as_str()),
+        ("HUSHRUN_BACKEND", r.backend.as_str()),
+    ];
+
+    // whoami: what was asked, what the server answered, and what links the team.
+    let whoami = r.hushrun(&["whoami"], &vars);
+    let said = String::from_utf8_lossy(&whoami.stdout).into_owned();
+    assert!(
+        asked.try_recv().is_ok(),
+        "Cursor's socket was asked: {said}"
+    );
+    assert!(said.contains(UNLINKED), "{said}");
+    assert!(said.contains("CURSOR_AGENT_SOCKET"), "{said}");
+    assert!(!says_sign_in(&said), "{said}");
+
+    // doctor: no credential is a warning with the platform's fix, and nothing is shared.
+    let doctor = r.hushrun(&["doctor", "--format", "json"], &vars);
+    let all = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    assert!(!says_sign_in(&all), "{all}");
+    let ci = checks(&doctor, "ci");
+    assert_eq!(
+        ci[0].1, "local run (not CI): Cursor cloud agents' sandbox",
+        "{all}"
+    );
+    let credential = &checks(&doctor, "credential")[0];
+    assert_eq!(credential.0, "warning", "{all}");
+    assert!(credential.1.contains(UNLINKED), "{all}");
+    assert!(credential.1.contains("Agents page"), "{all}");
+    let results = &checks(&doctor, "results")[0];
+    assert_eq!(results.0, "warning", "{all}");
+    let shared = &checks(&doctor, "shared")[0];
+    assert_eq!(shared.0, "warning", "{all}");
+    assert!(shared.1.starts_with("nothing"), "{all}");
+
+    // run: the check runs, records nothing, and says why in the same words.
+    let run = r.run(&vars);
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert!(stderr(&run).contains(UNLINKED), "{}", stderr(&run));
+    assert!(!says_sign_in(&stderr(&run)), "{}", stderr(&run));
+    assert!(fake.recorded().is_empty());
+    // login --session shows the server's refusal, once.
+    let login = r.hushrun(&["login", "--session", &r.backend], &vars);
+    assert!(!login.status.success());
+    assert_eq!(
+        stderr(&login).matches(UNLINKED).count(),
+        1,
+        "{}",
+        stderr(&login)
+    );
+
+    // A socket that doesn't answer is kept and shown too.
+    let gone = r.root.join("gone.sock");
+    let cache = r.root.join("other-cache");
+    let vars = [
+        ("CURSOR_AGENT", "1"),
+        ("CURSOR_AGENT_SOCKET", gone.to_str().unwrap()),
+        ("HUSHRUN_BACKEND", r.backend.as_str()),
+        ("HUSHRUN_CACHE_DIR", cache.to_str().unwrap()),
+    ];
+    let whoami = r.hushrun(&["whoami"], &vars);
+    let said = String::from_utf8_lossy(&whoami.stdout).into_owned();
+    assert!(said.contains("Cursor's socket"), "{said}");
+    assert!(!says_sign_in(&said), "{said}");
+}
+
+// covers: C-141
+#[test]
+fn a_hosted_sandbox_with_no_credential_is_told_its_platforms_credential() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let vars = [
+        ("CLAUDE_CODE_REMOTE", "true"),
+        ("CLAUDECODE", "1"),
+        ("HUSHRUN_BACKEND", r.backend.as_str()),
+    ];
+    let whoami = r.hushrun(&["whoami"], &vars);
+    let said = String::from_utf8_lossy(&whoami.stdout).into_owned();
+    assert!(said.contains("HUSHRUN_AGENT"), "{said}");
+    assert!(!says_sign_in(&said), "{said}");
+    let run = r.run(&vars);
+    assert!(stderr(&run).contains("HUSHRUN_AGENT"), "{}", stderr(&run));
+    assert!(!says_sign_in(&stderr(&run)), "{}", stderr(&run));
+    // On a person's machine, signing in is still what it says.
+    let whoami = r.hushrun(&["whoami"], &[("HUSHRUN_BACKEND", r.backend.as_str())]);
+    assert!(says_sign_in(&String::from_utf8_lossy(&whoami.stdout)));
+}

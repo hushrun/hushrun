@@ -81,6 +81,15 @@ impl Platform {
             Marker::Is(name, value) => env.get(name).map(str::trim) == Some(value),
         })
     }
+
+    /// Its name as a possessive: `Claude Code on the web's`, and `Cursor cloud agents'` for a
+    /// name that ends in "s".
+    pub fn possessive(&self) -> String {
+        match self.name.ends_with('s') {
+            true => format!("{}'", self.name),
+            false => format!("{}'s", self.name),
+        }
+    }
 }
 
 /// Every row, platforms first. Each is a coding agent: C-23 takes whoever runs under one for an
@@ -246,6 +255,31 @@ pub fn by_id(id: &str) -> Option<&'static Platform> {
     PLATFORMS.iter().find(|platform| platform.id == id)
 }
 
+/// \[ADR 0141\] Where a hosted platform's sandbox gets its credential for hushrun, as a person sets
+/// it up there: what a line that finds none says in its place (C-141), since an agent in a sandbox
+/// can't sign in. `None` for an agent row. One phrase per platform, by id, kept beside the table
+/// so that init's steps for each cloud can read the same words.
+pub fn credential(platform: &Platform) -> Option<&'static str> {
+    match platform.id {
+        "antigravity-remote" => Some(
+            "in Antigravity Remote Agents, a person sets HUSHRUN_AGENT in the project's secret store, to the string `hushrun token create` prints",
+        ),
+        "claude-code-web" => Some(
+            "in Claude Code on the web, a person sets the environment variable HUSHRUN_AGENT in the environment's settings, to the string `hushrun token create` prints",
+        ),
+        "cursor-cloud" => Some(
+            "a Cursor cloud agent needs no secret: hushrun swaps Cursor's ID token (CURSOR_AGENT_SOCKET) for a session once an owner or admin links the Cursor team on the dashboard's Agents page, for a repository the organization connected",
+        ),
+        "copilot-cloud" => Some(
+            "a Copilot cloud agent needs no secret: the job in .github/workflows/copilot-setup-steps.yml swaps its ID token for a session, for a repository the organization connected",
+        ),
+        "codex-cloud" => Some(
+            "in Codex cloud, a person stores a bearer token from `hushrun token create --bearer` as the environment's secret HUSHRUN_BEARER, which its setup script swaps for a session",
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +341,45 @@ mod tests {
         let env = Env::from_pairs([("CURSOR_TRACE_ID", "abc")]);
         assert_eq!(of(&env), None, "everyone's terminal in Cursor has it");
         assert_eq!(by_id("codex-cloud").map(|p| p.agent), Some("Codex"));
+    }
+
+    // covers: C-141
+    #[test]
+    fn each_platform_names_its_own_credential_and_never_a_sign_in() {
+        for platform in PLATFORMS {
+            match (platform.kind, credential(platform)) {
+                (Kind::Platform, Some(how)) => assert!(
+                    !how.contains("hushrun login") && !how.contains("HUSHRUN_TOKEN"),
+                    "{}: {how}",
+                    platform.id
+                ),
+                (Kind::Platform, None) => panic!("{}: no credential", platform.id),
+                (Kind::Agent, how) => assert_eq!(how, None, "{}", platform.id),
+            }
+        }
+        let cursor = by_id("cursor-cloud").unwrap();
+        assert!(credential(cursor).unwrap().contains("Agents page"));
+        assert!(
+            credential(by_id("claude-code-web").unwrap())
+                .unwrap()
+                .contains("HUSHRUN_AGENT")
+        );
+    }
+
+    // covers: C-140
+    #[test]
+    fn a_name_that_ends_in_s_takes_an_apostrophe_alone() {
+        assert_eq!(
+            by_id("cursor-cloud").unwrap().possessive(),
+            "Cursor cloud agents'"
+        );
+        assert_eq!(
+            by_id("antigravity-remote").unwrap().possessive(),
+            "Antigravity Remote Agents'"
+        );
+        assert_eq!(
+            by_id("claude-code-web").unwrap().possessive(),
+            "Claude Code on the web's"
+        );
     }
 }

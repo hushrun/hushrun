@@ -223,12 +223,14 @@ pub fn obtain(
         .json_request("POST", "v0/sessions", Some(&bytes))
         .map_err(crate::results::plain)?;
     if status != 201 {
-        return Err(crate::results::refusal(
-            &base.to_string(),
-            status,
-            &answer,
-            "a session",
-        ));
+        let said = crate::results::refusal(&base.to_string(), status, &answer, "a session");
+        return Err(match crate::results::error_message(&answer) {
+            Some(message) => anyhow::Error::new(Refused {
+                said: said.to_string(),
+                answer: format!("{status}: {message}"),
+            }),
+            None => said,
+        });
     }
     let answer: Value = serde_json::from_slice(&answer).context("reading the session")?;
     let text = |name: &str| {
@@ -255,27 +257,64 @@ pub fn obtain(
     })
 }
 
+/// The server's refusal of a session: how `login --session` says it, and its answer in its own
+/// words, `403: <message>`.
+#[derive(Debug)]
+struct Refused {
+    said: String,
+    answer: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// \[ADR 0141\] Why a Cursor cloud agent got no session (C-142).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoSession {
+    /// What was tried, and what came of it.
+    pub why: String,
+    /// The server refused it in words of its own, which say what to do.
+    pub answered: bool,
+}
+
 /// \[ADR 0141\] In a Cursor cloud agent's sandbox, with no session for `base` yet, gets one and
-/// saves it: Cursor's ID token buys it with no secret in the sandbox. `None` when it can't, which
-/// only debug logs say: the run goes on as it would have.
-pub fn for_cursor(env: &hushrun_ci::Env, base: &LedgerUrl, now_ms: i64) -> Option<Session> {
+/// saves it: Cursor's ID token buys it with no secret in the sandbox. `Ok(None)` outside one. When
+/// it asked and got none, why: the socket's failure or the server's refusal, which the lines that
+/// find no credential show (C-142), while the run goes on as it would have.
+pub fn for_cursor(
+    env: &hushrun_ci::Env,
+    base: &LedgerUrl,
+    now_ms: i64,
+) -> Result<Option<Session>, NoSession> {
     if hushrun_ci::sandbox(env).map(|p| p.id) != Some("cursor-cloud") {
-        return None;
+        return Ok(None);
     }
     let origin = credentials::origin(base);
     if let Some(session) = load_for(&origin, now_ms) {
-        return Some(session);
+        return Ok(Some(session));
     }
     match obtain(env, base, None, None) {
         Ok(session) => {
             if let Err(err) = save(&session) {
                 tracing::debug!("keeping the session: {err:#}");
             }
-            Some(session)
+            Ok(Some(session))
         }
         Err(err) => {
             tracing::debug!("a session for Cursor's cloud agent: {err:#}");
-            None
+            let refused = err.downcast_ref::<Refused>();
+            Err(NoSession {
+                why: format!(
+                    "Cursor's ID token ({CURSOR_SOCKET}) got no session: {}",
+                    refused.map_or_else(|| format!("{err:#}"), |r| r.answer.clone())
+                ),
+                answered: refused.is_some(),
+            })
         }
     }
 }
