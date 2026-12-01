@@ -1,4 +1,4 @@
-# 0166. Doctor says what a sandbox's toolchains lack and what its setup did
+# 0167. Doctor says what a sandbox's toolchains lack and what its setup did
 
 - **Status:** proposed; built
 - **Date:** 2026-11-30

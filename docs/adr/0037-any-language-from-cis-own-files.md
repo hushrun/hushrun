@@ -5,7 +5,7 @@
   targets read by their recipe, more runners, and tools with a remote cache; and by
   [0051](0051-a-workspace-package-is-a-scope.md) on 2026-11-05: item 4, for a JavaScript workspace,
   whose packages are scopes
-- **Amended by:** [0062](0062-no-stages.md), [0171](0171-documentation-a-person-leaves-out-of-one-scope.md)
+- **Amended by:** [0062](0062-no-stages.md), [0170](0170-documentation-a-person-leaves-out-of-one-scope.md)
   (item 4: the documentation a person could leave out of one scope)
 - **Date:** 2026-11-01
 - **Rules:** C-3, C-4, C-8, C-9, C-10, C-11, C-12, C-13, C-14, C-15, C-22, C-23, C-24

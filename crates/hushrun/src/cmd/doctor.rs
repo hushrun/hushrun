@@ -49,7 +49,7 @@ impl Level {
     }
 }
 
-/// One check's line, and what JSON adds to it under a key of its own: \[ADR 0166\] `toolchain` and
+/// One check's line, and what JSON adds to it under a key of its own: \[ADR 0167\] `toolchain` and
 /// `setup`.
 struct Check {
     name: &'static str,
@@ -145,7 +145,7 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
     // \[ADR 0140\] In a coding agent's sandbox, or with --hosts: the platform, the credential's
     // source, the hosts, the allowlist's entry and what is shared (C-140).
     let sandbox = sandbox::check(&mut report, &app.env, identity.place.as_ref(), args.hosts);
-    // \[ADR 0166\] There too: whether this machine's toolchains are the ones the repository asks
+    // \[ADR 0167\] There too: whether this machine's toolchains are the ones the repository asks
     // for, and what the platform's setup did here (C-140, C-170). Neither changes anything, or
     // fails doctor.
     if let Some(platform) = sandbox {
@@ -529,7 +529,7 @@ fn skills(report: &mut Report, app: &App<'_>) {
     }
 }
 
-/// \[ADR 0166\] Whether the hushrun package.json pins has what the agent clouds' hooks in the
+/// \[ADR 0168\] Whether the hushrun package.json pins has what the agent clouds' hooks in the
 /// repository start through npx (C-145), as init's plan reads it: one table, `setup::agents::NEEDS`,
 /// and one verdict, `setup::pin::Pin::verdict`. Nothing to say without such a hook, or a pin.
 fn agent_clouds(report: &mut Report, app: &App<'_>) {

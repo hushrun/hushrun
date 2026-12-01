@@ -1,4 +1,4 @@
-//! \[ADR 0166\] `hushrun doctor`'s `setup` lines, in a sandbox or with `--hosts` (C-140, C-170):
+//! \[ADR 0167\] `hushrun doctor`'s `setup` lines, in a sandbox or with `--hosts` (C-140, C-170):
 //! for each setup the platform runs that leaves a run in the setup record, and any other run the
 //! record holds, when it ran, for which commit, and what each step did; or that it never ran here,
 //! with the one thing to check. How a run stands is `setup_record::seen`'s, decided now.

@@ -1,4 +1,4 @@
-//! \[ADR 0171\] The documentation a repository of one scope could leave out of it, for a person to
+//! \[ADR 0170\] The documentation a repository of one scope could leave out of it, for a person to
 //! decide (C-15). init keeps a repository in one scope when it can't split it, and then a change
 //! to the README runs every check. Leaving the root's prose out, as a project's scope does, would
 //! skip a check that should run wherever one reads it: rustdoc and doctests through
@@ -356,7 +356,7 @@ fn plain(path: &str) -> bool {
     !path.contains(['*', '?', '[', ']', '{', '}', '"', '\\'])
 }
 
-/// \[ADR 0171\] The lines that would leave `patterns` out of the one scope: a scope of its own,
+/// \[ADR 0170\] The lines that would leave `patterns` out of the one scope: a scope of its own,
 /// which every `hushrun run` without `--scope` takes, in a `hushrun.yaml` there is, or in a new one
 /// that names `repository`.
 pub fn lines(patterns: &[String], repository: Option<&str>) -> Vec<String> {
@@ -373,7 +373,7 @@ pub fn lines(patterns: &[String], repository: Option<&str>) -> Vec<String> {
     lines
 }
 
-/// \[ADR 0171\] What the plan says of `patterns`, then the lines to use, each indented.
+/// \[ADR 0170\] What the plan says of `patterns`, then the lines to use, each indented.
 pub fn text(patterns: &[String], repository: Option<&str>) -> String {
     let shown: Vec<String> = patterns
         .iter()

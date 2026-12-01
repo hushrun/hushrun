@@ -104,7 +104,7 @@ pub fn version_matches(prefix: &str, version: &str) -> bool {
     released && prefix.split('.').all(|want| segments.next() == Some(want))
 }
 
-/// \[ADR 0166\] Whether `version`, measured, is `least` or newer, as a repository's own files ask
+/// \[ADR 0167\] Whether `version`, measured, is `least` or newer, as a repository's own files ask
 /// (`rust-version`, `go` in go.mod, `engines.node`'s `>=`), compared by dotted number: `1.95` is
 /// met by 1.95, 1.95.0 and 1.96.2, not by 1.94.9. A segment one side doesn't write counts as 0,
 /// and what follows the numbers, such as `-nightly` or `rc2`, is left out, as cargo compares

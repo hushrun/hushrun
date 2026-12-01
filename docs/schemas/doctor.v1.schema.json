@@ -20,7 +20,7 @@
           "status": {"enum": ["ok", "warning", "error", "skipped"]},
           "detail": {"type": "string"},
           "toolchain": {
-            "description": "[ADR 0166] On a `toolchain` check (C-140): what one of the repository's files asks of a tool, and how this machine's stands against it.",
+            "description": "[ADR 0167] On a `toolchain` check (C-140): what one of the repository's files asks of a tool, and how this machine's stands against it.",
             "type": "object",
             "required": ["tool", "from", "needs", "state"],
             "additionalProperties": false,
@@ -33,7 +33,7 @@
             }
           },
           "setup": {
-            "description": "[ADR 0166] On a `setup` check (C-170): how one setup's run in the setup record stands, decided when doctor reads it.",
+            "description": "[ADR 0167] On a `setup` check (C-170): how one setup's run in the setup record stands, decided when doctor reads it.",
             "type": "object",
             "required": ["by", "state"],
             "additionalProperties": false,

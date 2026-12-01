@@ -1,4 +1,4 @@
-# 0166. What the agent clouds' files need of a pinned hushrun, and what init says in a hosted sandbox
+# 0168. What the agent clouds' files need of a pinned hushrun, and what init says in a hosted sandbox
 
 - **Status:** proposed; built
 - **Date:** 2026-11-30

@@ -1,4 +1,4 @@
-# 0171. Documentation a person leaves out of one scope
+# 0170. Documentation a person leaves out of one scope
 
 - **Status:** accepted; built
 - **Date:** 2026-11-30

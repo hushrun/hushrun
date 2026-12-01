@@ -1,4 +1,4 @@
-//! \[ADR 0166\] What each of a sandbox's setups did (C-170): `<cache dir>/setup.json`,
+//! \[ADR 0167\] What each of a sandbox's setups did (C-170): `<cache dir>/setup.json`,
 //! `hushrun.setup/v1`, with one run for each setup that leaves one: `hushrun hook session-start`,
 //! the script Cursor's Build runs, and Antigravity's Environment setup script. `hushrun doctor`
 //! reads it to say whether the platform ran hushrun's setup here, and session-start reads its own

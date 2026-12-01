@@ -9,11 +9,11 @@ codes, environment variables, event formats, the ledger layout) are listed first
 ### Added
 
 - **The init plan's JSON gives the documentation a person could leave out of one scope**
-  ([ADR 0171](docs/adr/0171-documentation-a-person-leaves-out-of-one-scope.md), C-15): the one
+  ([ADR 0170](docs/adr/0170-documentation-a-person-leaves-out-of-one-scope.md), C-15): the one
   scope's entry of `hushrun.init-plan/v1` gains `leaveOut`, the root's Markdown files and
   `docs/**` that nothing init can read names or runs, as `exclude` patterns. New contract: the
   `leaveOut` field.
-- **init proposes leaving documentation out of one scope, and writes none of it** (ADR 0171,
+- **init proposes leaving documentation out of one scope, and writes none of it** (ADR 0170,
   C-15): where init keeps a repository in one scope, its plan lists those files with the
   `hushrun.yaml` lines of a scope that leaves them out, so that a change to only the README can
   skip every check. A file any tracked file names (`include_str!("../README.md")`, a build script's
@@ -29,7 +29,7 @@ codes, environment variables, event formats, the ledger layout) are listed first
   `why`. `blocks`, `bytes` and `hints` stay the totals. The fetch's `saved.json` in the store is
   `hushrun.build-prefetched/v2`; a `v1` fetch is still read.
 - **`hushrun doctor --format json`'s `toolchain` and `setup` checks hold an object of their own**
-  ([ADR 0166](docs/adr/0166-doctor-says-what-a-sandbox-lacks-and-what-its-setup-did.md), C-140,
+  ([ADR 0167](docs/adr/0167-doctor-says-what-a-sandbox-lacks-and-what-its-setup-did.md), C-140,
   C-170): `toolchain: {tool, from, needs, state, found?}` and `setup: {by, state, stale?, at?,
   commit?, steps?}`, in `hushrun.doctor/v1`'s schema. Additive: every other check is as it was.
 - **Session-start's stamp is its run in the setup record** (C-168, C-170):
@@ -40,7 +40,7 @@ codes, environment variables, event formats, the ledger layout) are listed first
   --agent-clouds cursor` replaces 0.22's script, which recorded nothing, when nobody edited it.
   So does `recipes/agent-clouds/antigravity-env-setup.sh`, as `antigravity-setup`.
 - **init reads a program CI fills in from its env**
-  ([ADR 0170](docs/adr/0170-a-program-ci-fills-in-from-env.md), C-15): a step written
+  ([ADR 0169](docs/adr/0169-a-program-ci-fills-in-from-env.md), C-15): a step written
   `${{ env.CARGO }} test --workspace`, where the job's or the workflow's `env` sets `CARGO: cargo`,
   is `cargo test`'s check, wrapped as written. When an earlier step may set the variable to another
   program through `$GITHUB_ENV`, as ripgrep's cross builds set `CARGO=cross`, init lists the line
@@ -73,7 +73,7 @@ codes, environment variables, event formats, the ledger layout) are listed first
   here, with what to check (for Cursor: the environment.json location, the default branch, root).
   The new, hidden `hushrun hook record BY STEP=CODE...` is how a setup script records its run.
 - Contract: **`hushrun init` in a hosted agent's sandbox says which, and what adds its files**
-  ([ADR 0166](docs/adr/0166-agent-cloud-files-a-pin-and-a-sandbox-can-tell.md), C-145, C-15). Run
+  ([ADR 0168](docs/adr/0168-agent-cloud-files-a-pin-and-a-sandbox-can-tell.md), C-145, C-15). Run
   in a platform's sandbox of C-140's table (Claude Code on the web, Cursor's cloud agents,
   Copilot's, Codex cloud, Antigravity's Remote Agents), terminal or not, init's plan names it,
   prints the command that adds that cloud's files unless `--agent-clouds` names it already, and
@@ -86,7 +86,7 @@ codes, environment variables, event formats, the ledger layout) are listed first
   platform's settings are the person's. `hushrun guide`'s setup section names each of the flag's
   words and the plan's `agentCloud`. `hushrun skill update` rewrites a copy of revision 4 or older.
 - **`hushrun init --agent-clouds` raises a pinned hushrun too old for the files it writes**
-  (ADR 0166, C-145). The hooks start hushrun through `npx --no-install`, so in a sandbox they run
+  (ADR 0168, C-145). The hooks start hushrun through `npx --no-install`, so in a sandbox they run
   the repository's own: a repository pinning `^0.15.0` got hooks for `hook session-start` (0.20.0),
   the package store (0.22.0) or Antigravity's format (0.22.0) that did nothing. init compares
   package.json's range, and the version its lockfile resolved (npm, pnpm, Yarn, Bun), with the
@@ -112,7 +112,7 @@ codes, environment variables, event formats, the ledger layout) are listed first
   reads HEAD only for a split index. The check after the command no longer asks git for the
   `origin` remote, which only the record needs. That is five fewer git processes for a check
   that runs and two fewer for a skip, about 10 ms each on macOS.
-- **init reads a quoted value with spaces written to `$GITHUB_ENV`** (ADR 0170, C-15): `echo
+- **init reads a quoted value with spaces written to `$GITHUB_ENV`** (ADR 0169, C-15): `echo
   "FLAGS=--target ${{ matrix.target }}" >> $GITHUB_ENV` sets FLAGS alone, rather than counting as
   a line that may set any variable, so the job's other variables are read exactly.
 

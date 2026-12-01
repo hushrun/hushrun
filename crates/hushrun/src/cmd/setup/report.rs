@@ -54,7 +54,7 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
         "agentFiles": writes.agents.iter().map(|(path, change)| json!({"path": path, "change": change})).collect::<Vec<_>>(),
         "notes": writes.notes,
     });
-    // \[ADR 0166\] Only a plan made in a hosted platform's sandbox says which: every other plan
+    // \[ADR 0168\] Only a plan made in a hosted platform's sandbox says which: every other plan
     // stays as it was.
     if let Some(sandbox) = &look.sandbox {
         plan["agentCloud"] = sandbox.json();
@@ -62,7 +62,7 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
     plan
 }
 
-/// \[ADR 0171\] `leave_out` is the documentation a person could leave out of the one scope.
+/// \[ADR 0170\] `leave_out` is the documentation a person could leave out of the one scope.
 fn scopes(layout: &Layout, leave_out: &[String]) -> Value {
     match layout {
         Layout::One(why) if !leave_out.is_empty() => {

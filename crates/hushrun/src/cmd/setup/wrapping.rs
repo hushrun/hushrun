@@ -53,7 +53,7 @@ struct Wrap {
     /// \[ADR 0055\] What CI sets of the variables its check reads to decide what it builds, as
     /// the shell words `NAME=value` that carry them into the line, through `env`.
     carried: Vec<String>,
-    /// \[ADR 0170\] Init doesn't wrap it, and a person could, for this reason: its program is a
+    /// \[ADR 0169\] Init doesn't wrap it, and a person could, for this reason: its program is a
     /// variable an earlier step may change. It takes its name among the others all the same, so
     /// that a lesser line doesn't take it, and then goes to the suggestions.
     suggest: Option<String>,
@@ -262,7 +262,7 @@ impl Proposal {
             }
         }
         settle_actions(&mut wraps, &mut left, idle_wraps, &idle_left, &users, files);
-        // \[ADR 0170\] What init leaves to a person places no scope.
+        // \[ADR 0169\] What init leaves to a person places no scope.
         let mut dirs: BTreeSet<String> = wraps
             .iter()
             .filter(|wrap| wrap.suggest.is_none())
@@ -290,7 +290,7 @@ impl Proposal {
             macos: Vec::new(),
         };
         proposal.settle_names(files);
-        // \[ADR 0170\] A line whose program may change goes to a person, under the name it took
+        // \[ADR 0169\] A line whose program may change goes to a person, under the name it took
         // among the lines init wraps.
         let (claims, wraps): (Vec<Wrap>, Vec<Wrap>) = std::mem::take(&mut proposal.wraps)
             .into_iter()
@@ -1035,7 +1035,7 @@ fn read_step(
                 .copied()
                 .skip_while(|word| scripts::assignment(word))
                 .collect();
-            // \[ADR 0170\] A program CI fills in, `${{ env.NAME }}`, is what the file sets NAME
+            // \[ADR 0169\] A program CI fills in, `${{ env.NAME }}`, is what the file sets NAME
             // to: the line is that program's check. Where an earlier step may change it, the
             // line is a person's to wrap, as a script is, but for one in a composite action, or
             // that sets variables first, which says nothing, as before.
@@ -1155,7 +1155,7 @@ fn read_step(
                 .filter(|name| !sets_itself(name))
                 .collect();
             let mut carry = Vec::new();
-            // \[ADR 0170\] What a person, not init, would settle of a line whose program may
+            // \[ADR 0169\] What a person, not init, would settle of a line whose program may
             // change: what hushrun can't vouch for among its other words, and of what its check
             // reads from CI's env.
             let mut doubts: Option<Vec<String>> = None;
@@ -1165,7 +1165,7 @@ fn read_step(
             if found.prefixed || found.fills_in || !reads.is_empty() {
                 let (workflow, actions) = parsed();
                 let judged = match (&program, workflow) {
-                    // \[ADR 0170\] Its program is its variable's to say, and the rest is for a
+                    // \[ADR 0169\] Its program is its variable's to say, and the rest is for a
                     // person to read where hushrun can't vouch for it; a secret still leaves it.
                     (Some(Program::Changes { .. }), Some(file)) => {
                         let scope = expansions::Scope {
@@ -1560,7 +1560,7 @@ mod tests {
         );
     }
 
-    /// \[ADR 0170\] A program CI fills in, `${{ env.NAME }}`, is the program the step's, the
+    /// \[ADR 0169\] A program CI fills in, `${{ env.NAME }}`, is the program the step's, the
     /// job's or the workflow's `env` sets NAME to, when no earlier step can change it: its line is
     /// that program's check, wrapped as it is written.
     // covers: C-15
@@ -1596,7 +1596,7 @@ mod tests {
         }
     }
 
-    /// \[ADR 0170\] When an earlier step may set the program's variable to something else, as a
+    /// \[ADR 0169\] When an earlier step may set the program's variable to something else, as a
     /// cross build writes `CARGO=cross` to `$GITHUB_ENV`, init can't tell the line runs a check:
     /// it lists it under what a person could also wrap, saying why, and its name is still its
     /// own, so that a lesser line of another job doesn't take it.

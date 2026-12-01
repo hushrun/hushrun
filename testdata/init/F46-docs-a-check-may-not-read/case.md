@@ -7,7 +7,7 @@
 **Mirrors.** starship and ripgrep, where a change to only the README or the changelog ran every
 check (bench S4, 2026-11-30); and the many crates whose README is their docs.
 
-**Expected after ADR 0171.** One scope, as before. The plan lists `CHANGELOG.md` and `docs/`,
+**Expected after ADR 0170.** One scope, as before. The plan lists `CHANGELOG.md` and `docs/`,
 which nothing init can read names or runs, with the lines of `hushrun.yaml` that would leave them
 out, and writes none of it: init can't see a check that reads files it doesn't name. `README.md`
 stays in: `src/lib.rs` names it.

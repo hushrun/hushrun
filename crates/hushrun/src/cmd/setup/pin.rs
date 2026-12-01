@@ -1,4 +1,4 @@
-//! \[ADR 0166\] Which hushrun a repository's package.json pins, and the version its lockfile holds,
+//! \[ADR 0168\] Which hushrun a repository's package.json pins, and the version its lockfile holds,
 //! next to the release the agent clouds' files need (C-145). The hooks init writes start hushrun
 //! through `npx --no-install`, so in a sandbox they run the repository's own hushrun, whatever
 //! started init. [`Pin::verdict`] is the one place that decides whether it is new enough: init and
@@ -115,7 +115,7 @@ impl Pin {
     }
 }
 
-/// \[ADR 0166\] What a hook needs that the pin doesn't give it, for the plan to say (C-145).
+/// \[ADR 0168\] What a hook needs that the pin doesn't give it, for the plan to say (C-145).
 #[derive(Debug, Clone)]
 pub struct Short {
     pub pin: Pin,

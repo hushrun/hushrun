@@ -42,13 +42,13 @@ pub struct Suggestion {
     pub after: String,
     /// Its job installs hushrun itself.
     pub installed: bool,
-    /// Why init leaves it to a person: [`WHY`], \[ADR 0055\] [`XTASK_WHY`], or \[ADR 0170\]
+    /// Why init leaves it to a person: [`WHY`], \[ADR 0055\] [`XTASK_WHY`], or \[ADR 0169\]
     /// what an earlier step may set its program to.
     pub why: String,
 }
 
 impl Suggestion {
-    /// \[ADR 0170\] Whether the plan's text says why, under its line: what its heading says of
+    /// \[ADR 0169\] Whether the plan's text says why, under its line: what its heading says of
     /// scripts doesn't say it.
     pub fn says_why(&self) -> bool {
         self.why != WHY && self.why != XTASK_WHY
@@ -113,7 +113,7 @@ fn runs_code(program: &str, option: &str) -> bool {
 /// The test scripts CI's jobs run that a person could wrap, in the order the files have them,
 /// each named beside what `proposal` wraps. `called` are the files a running workflow calls,
 /// which run though no push starts them; `existing`, `javascript` and `scripts` are what
-/// [`Proposal::read_with`] took, so that what it wraps or leaves is no suggestion. \[ADR 0170\]
+/// [`Proposal::read_with`] took, so that what it wraps or leaves is no suggestion. \[ADR 0169\]
 /// `claimed` are the lines whose program an earlier step may change, named already among what
 /// `proposal` wraps.
 pub fn read(
@@ -292,7 +292,7 @@ fn words_of(name: &str) -> Vec<String> {
 /// run on two systems, which a key doesn't tell apart: then its job's name goes in front, then a
 /// number. Its scope is the one a check init wraps there gets, or, where hushrun.yaml declares
 /// scopes, the one of them that holds its directory; one no scope fits is left out, since init
-/// couldn't place it either. \[ADR 0170\] `claimed` took their names among what init wraps, and
+/// couldn't place it either. \[ADR 0169\] `claimed` took their names among what init wraps, and
 /// keep them: the others are named beside them, and all come in the order the files have them.
 fn settle(
     found: Vec<Suggestion>,

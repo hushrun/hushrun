@@ -1,7 +1,7 @@
 # 0055. init reads CI as hushrun's own repository writes it
 
 - **Status:** accepted
-- **Amended by:** [0170](0170-a-program-ci-fills-in-from-env.md) (a quoted value written to
+- **Amended by:** [0169](0169-a-program-ci-fills-in-from-env.md) (a quoted value written to
   `$GITHUB_ENV`)
 - **Date:** 2026-11-06
 - **Rules:** C-15, C-22, C-23

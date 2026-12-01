@@ -52,7 +52,7 @@ fn at_run_time(name: &str) -> String {
     format!("an earlier step may set {name}, to what only run time knows")
 }
 
-/// \[ADR 0170\] Whether `why` is a doubt a person can settle by reading the steps before a line:
+/// \[ADR 0169\] Whether `why` is a doubt a person can settle by reading the steps before a line:
 /// what [`unknown`] says, or that an earlier step may set what its check reads.
 pub fn a_doubt(why: &str) -> bool {
     is_unknown(why)
@@ -60,7 +60,7 @@ pub fn a_doubt(why: &str) -> bool {
             && why.ends_with(", to what only run time knows"))
 }
 
-/// \[ADR 0170\] What a command's program is when CI fills it in, `${{ env.NAME }}`.
+/// \[ADR 0169\] What a command's program is when CI fills it in, `${{ env.NAME }}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Program {
     /// The `env` nearest the line sets NAME to `value`, one program's name, and no earlier step
@@ -79,7 +79,7 @@ pub enum Program {
 }
 
 impl Program {
-    /// \[ADR 0170\] Why init leaves a line whose program may change to a person: what it may
+    /// \[ADR 0169\] Why init leaves a line whose program may change to a person: what it may
     /// become, then `doubts`, the variables among its other words that hushrun can't vouch for.
     pub fn why(&self, doubts: &[String]) -> Option<String> {
         let Program::Changes { name, value, to } = self else {
@@ -101,7 +101,7 @@ impl Program {
     }
 }
 
-/// \[ADR 0170\] The program `word`, a command's first, is where `scope`'s line runs, when it is
+/// \[ADR 0169\] The program `word`, a command's first, is where `scope`'s line runs, when it is
 /// all one `${{ env.NAME }}`: found as [`variable`] finds NAME, nearest first, in the step's
 /// `env`, what earlier steps write to `$GITHUB_ENV`, the job's `env` and the workflow's, and in
 /// each composite action the line runs inside on the way out. `None` for a word that is anything
@@ -170,7 +170,7 @@ fn a_program(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '/'))
 }
 
-/// \[ADR 0170\] What among `words` CI or the shell fills in that hushrun can't vouch for, as
+/// \[ADR 0169\] What among `words` CI or the shell fills in that hushrun can't vouch for, as
 /// [`unknown`] says each: `Ok` with those, which a person can settle by reading the step, or the
 /// first reason no person can, such as a secret.
 pub fn doubts(words: &[String], scope: &Scope) -> Result<Vec<String>, String> {
@@ -561,7 +561,7 @@ fn env_write(line: &str) -> Option<(String, Option<String>)> {
     let rest: Vec<&str> = words.collect();
     let argument = match rest.as_slice() {
         [argument] => *argument,
-        // \[ADR 0170\] One quoted argument with spaces in it, as `"FLAGS=--target x"`: the rest
+        // \[ADR 0169\] One quoted argument with spaces in it, as `"FLAGS=--target x"`: the rest
         // of the line from its first quote, when nothing in it closes or escapes that quote.
         [first, ..] if first.starts_with(['"', '\'']) => {
             let start = left.find(['"', '\''])?;
@@ -930,7 +930,7 @@ mod tests {
             env_write("echo \"A=$B\" >> $GITHUB_ENV"),
             Some(("A".into(), None))
         );
-        // \[ADR 0170\] One quoted argument holds its spaces, and only its own variable.
+        // \[ADR 0169\] One quoted argument holds its spaces, and only its own variable.
         assert_eq!(
             env_write("echo 'A=--target  x' >> $GITHUB_ENV"),
             Some(("A".into(), Some("--target  x".into())))

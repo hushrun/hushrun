@@ -442,7 +442,7 @@ fn github_matrix(repo: &Path, file: &str, job: &str) -> Value {
 }
 
 /// \[ADR 0050\] `line` as the shell gets it, since GitHub fills in each `${{ … }}` first: a matrix
-/// value is the first its job lists, \[ADR 0170\] a variable of `env` what the job's env, as
+/// value is the first its job lists, \[ADR 0169\] a variable of `env` what the job's env, as
 /// [`github_env`] reads it, sets it to, and anything else a word that stands for what CI fills
 /// in, the same for both runs of a case.
 #[cfg(unix)]
@@ -724,7 +724,7 @@ fn what_init_predicts_is_what_the_run_decides() {
         "F27-more-runners: test",
         "F27-more-runners: build",
         "F27-more-runners: rails-test",
-        // \[ADR 0170\] A program the job's env names, filled in as GitHub fills it in.
+        // \[ADR 0169\] A program the job's env names, filled in as GitHub fills it in.
         "F45-a-program-in-a-variable: test",
     ] {
         assert!(

@@ -71,7 +71,7 @@ impl Cloud {
         Cloud::ALL.into_iter().find(|cloud| cloud.word() == word)
     }
 
-    /// \[ADR 0166\] The files init writes for it, from the repository's root: where its hooks
+    /// \[ADR 0168\] The files init writes for it, from the repository's root: where its hooks
     /// are.
     pub fn paths(self) -> &'static [&'static str] {
         match self {
@@ -91,7 +91,7 @@ impl Cloud {
         }
     }
 
-    /// \[ADR 0166\] The cloud of a hosted platform of C-140's table, by its id.
+    /// \[ADR 0168\] The cloud of a hosted platform of C-140's table, by its id.
     pub fn of_platform(id: &str) -> Option<Cloud> {
         Some(match id {
             "claude-code-web" => Cloud::ClaudeCode,
@@ -104,7 +104,7 @@ impl Cloud {
     }
 }
 
-/// \[ADR 0166\] A command an agent cloud's files start through npx, so with the repository's own
+/// \[ADR 0168\] A command an agent cloud's files start through npx, so with the repository's own
 /// hushrun, and the first release that does what they start it for (C-145). This one table says
 /// it: init reads it to check the repository's pin, and so does `hushrun doctor`. A row's command
 /// is what follows `npx --no-install hushrun ` in the file; a command can have more than one row,
@@ -132,7 +132,7 @@ impl Need {
     }
 }
 
-/// \[ADR 0166\] Each row of it: the release where the command, or what it does there, came.
+/// \[ADR 0168\] Each row of it: the release where the command, or what it does there, came.
 pub const NEEDS: &[Need] = &[
     Need {
         starts: "flush",
@@ -171,14 +171,14 @@ pub const NEEDS: &[Need] = &[
     },
 ];
 
-/// \[ADR 0166\] The rows of [`NEEDS`] that `text` starts through npx.
+/// \[ADR 0168\] The rows of [`NEEDS`] that `text` starts through npx.
 fn needs_of(text: &str) -> impl Iterator<Item = &'static Need> + '_ {
     NEEDS
         .iter()
         .filter(move |need| text.contains(&format!("{} {}", runner(true), need.starts)))
 }
 
-/// \[ADR 0166\] Each file of `clouds` that starts hushrun through npx, as `planned` leaves it in
+/// \[ADR 0168\] Each file of `clouds` that starts hushrun through npx, as `planned` leaves it in
 /// `root` (the plan's text, else the file's), with the newest row of [`NEEDS`] it starts.
 pub fn needs(root: &Path, clouds: &[Cloud], planned: &[File]) -> Vec<(String, &'static Need)> {
     let mut found = Vec::new();
@@ -214,13 +214,13 @@ fn newer(b: &Need, a: &Need) -> bool {
     (b.version(), b.starts.len()) > (a.version(), a.starts.len())
 }
 
-/// \[ADR 0166\] The hosted platform of C-140's table this runs in, and its cloud.
+/// \[ADR 0168\] The hosted platform of C-140's table this runs in, and its cloud.
 pub fn hosted_cloud(env: &hushrun_ci::Env) -> Option<(&'static Platform, Cloud)> {
     let platform = hushrun_ci::sandbox(env).filter(|p| p.kind == Kind::Platform)?;
     Some((platform, Cloud::of_platform(platform.id)?))
 }
 
-/// \[ADR 0166\] What init says when it runs in a hosted platform's sandbox (C-145): which, the
+/// \[ADR 0168\] What init says when it runs in a hosted platform's sandbox (C-145): which, the
 /// command that adds that cloud's files unless `--agent-clouds` names it already, and what only a
 /// person can do in that platform's settings, for an agent to tell them.
 #[derive(Debug, Clone)]
@@ -313,7 +313,7 @@ impl Sandbox {
     }
 }
 
-/// \[ADR 0166\] Where a cloud's credential comes from, and what its setup script does: each in
+/// \[ADR 0168\] Where a cloud's credential comes from, and what its setup script does: each in
 /// that platform's settings, which only a person can change. The hosts are C-140's table's.
 fn person_steps(cloud: Cloud) -> (&'static str, String) {
     match cloud {
@@ -401,7 +401,7 @@ pub fn parse_clouds(words: &[String]) -> Result<Vec<Cloud>, String> {
 /// \[ADR 0142\] The clouds init writes files for: `--agent-clouds`, and none without it (a
 /// repository's own `.claude/settings.json` is no sign the team wants hooks there). A person at a terminal (no `--yes`, `--dry-run` or JSON) who named none is told how,
 /// in one line: init asks nothing more of the terminal, whose answers its other questions read.
-/// \[ADR 0166\] In a hosted platform's sandbox, [`Sandbox`] says it instead, in the plan.
+/// \[ADR 0168\] In a hosted platform's sandbox, [`Sandbox`] says it instead, in the plan.
 pub fn chosen(
     args: &crate::cli::InitArgs,
     root: &Path,
@@ -643,7 +643,7 @@ const ANTIGRAVITY_STOP_TIMEOUT_SECONDS: u64 = 30;
 /// \[ADR 0165\] What init says when `antigravity` is named: the Environment setup recipe lives in
 /// the remote project's settings, so init can't write it.
 const ANTIGRAVITY_SETUP_LINE: &str = "hushrun: Antigravity's Environment setup is in the remote project's settings, so init can't write it: paste recipes/agent-clouds/antigravity-env-setup.sh there, which installs hushrun and pulls the baked and package stores: https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/antigravity-env-setup.sh";
-/// \[ADR 0166\] The Environment setup recipe, on GitHub's `main`.
+/// \[ADR 0168\] The Environment setup recipe, on GitHub's `main`.
 const ANTIGRAVITY_SETUP_URL: &str =
     "https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/antigravity-env-setup.sh";
 
@@ -677,7 +677,7 @@ fn cursor_install_script() -> &'static str {
 }
 
 /// \[ADR 0164\] The install scripts an earlier hushrun wrote, which init replaces. A change to the
-/// script adds the text it replaces here: \[ADR 0166\] 0.22's, which recorded nothing.
+/// script adds the text it replaces here: \[ADR 0167\] 0.22's, which recorded nothing.
 const OLD_CURSOR_SCRIPTS: [&str; 1] = [include_str!("old/cursor-hushrun-install-0.22.sh")];
 
 /// What the install script in a repository is, next to this hushrun's.
@@ -1009,7 +1009,7 @@ mod tests {
         &rest[..rest.find("\n## ").unwrap_or(rest.len())]
     }
 
-    // covers: C-24 (ADR 0166: an agent asked to set hushrun up learns that init writes an agent
+    // covers: C-24 (ADR 0168: an agent asked to set hushrun up learns that init writes an agent
     // cloud's files only when --agent-clouds names it, and that the platform's settings are the
     // person's)
     #[test]
@@ -1556,7 +1556,7 @@ mod tests {
         cloud_files(dir.path(), &Cloud::ALL, true)
     }
 
-    // covers: C-145 (ADR 0166: one table says which release each command the clouds' files start
+    // covers: C-145 (ADR 0168: one table says which release each command the clouds' files start
     // through npx needs, and it can't drift from the files)
     #[test]
     fn each_command_the_clouds_files_start_through_npx_has_a_release_in_the_table() {
@@ -1602,7 +1602,7 @@ mod tests {
         }
     }
 
-    // covers: C-145 (ADR 0166)
+    // covers: C-145 (ADR 0168)
     #[test]
     fn each_clouds_files_need_the_release_of_the_newest_command_they_start() {
         let dir = tempfile::tempdir().unwrap();
@@ -1663,7 +1663,7 @@ mod tests {
         assert_eq!(need(&[Cloud::Cursor], &[]), None);
     }
 
-    // covers: C-145 (ADR 0166: an older hushrun that runs a hook it lacks the command of, or none
+    // covers: C-145 (ADR 0168: an older hushrun that runs a hook it lacks the command of, or none
     // installed, ends it cleanly: exit 0, and nothing on stdout, which the agent would read, or
     // `{}` for Antigravity's)
     #[cfg(unix)]

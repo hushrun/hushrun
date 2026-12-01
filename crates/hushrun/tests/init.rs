@@ -6315,7 +6315,7 @@ fn a_test_script_is_suggested_with_its_line_and_never_applied() {
     assert_eq!(workflow.matches("hushrun run").count(), 1, "{workflow}");
 }
 
-/// \[ADR 0170\] The text says why under a line whose program an earlier step may change, and
+/// \[ADR 0169\] The text says why under a line whose program an earlier step may change, and
 /// init leaves the line as it is.
 // covers: C-15
 #[cfg(unix)]
@@ -6351,7 +6351,7 @@ fn the_text_says_why_a_program_may_change() {
     );
 }
 
-/// \[ADR 0171\] The text proposes the documentation nothing names, with the lines of a new
+/// \[ADR 0170\] The text proposes the documentation nothing names, with the lines of a new
 /// hushrun.yaml where init writes none, and writes none of it.
 // covers: C-15
 #[cfg(unix)]
@@ -7018,7 +7018,7 @@ fn init_writes_antigravitys_hooks_beside_the_teams_and_points_at_its_setup_recip
     assert_eq!(r.read(".agents/hooks.json"), "{not json");
 }
 
-/// \[ADR 0166\] A repository set up already whose package.json pins `range` of hushrun, with npm's
+/// \[ADR 0168\] A repository set up already whose package.json pins `range` of hushrun, with npm's
 /// lockfile holding `locked`, when given.
 #[cfg(unix)]
 fn set_up_shop_pinning(fake: &Fake, range: &str, locked: Option<&str>) -> (Repo, String) {
@@ -7040,7 +7040,7 @@ fn set_up_shop_pinning(fake: &Fake, range: &str, locked: Option<&str>) -> (Repo,
     (r, package)
 }
 
-// covers: C-145 (ADR 0166: a repository whose package.json pins a hushrun older than the files
+// covers: C-145 (ADR 0168: a repository whose package.json pins a hushrun older than the files
 // --agent-clouds writes need is told so in the plan, which raises the pin as init adds hushrun:
 // shown with --dry-run, applied with --yes)
 #[cfg(unix)]
@@ -7159,7 +7159,7 @@ fn init_raises_a_pinned_hushrun_too_old_for_the_agent_clouds_files() {
     );
 }
 
-// covers: C-145 (ADR 0166: the range alone decides without a lockfile's version; the pin is
+// covers: C-145 (ADR 0168: the range alone decides without a lockfile's version; the pin is
 // checked only for the clouds --agent-clouds names, against what their files start)
 #[cfg(unix)]
 #[test]
@@ -7216,7 +7216,7 @@ fn init_checks_a_pinned_range_against_the_clouds_named() {
     );
 }
 
-// covers: C-145 (ADR 0166: hushrun doctor reads the same table, for the hooks in the repository)
+// covers: C-145 (ADR 0168: hushrun doctor reads the same table, for the hooks in the repository)
 #[cfg(unix)]
 #[test]
 fn doctor_says_when_the_pinned_hushrun_is_too_old_for_the_hooks_there() {
@@ -7258,7 +7258,7 @@ fn doctor_says_when_the_pinned_hushrun_is_too_old_for_the_hooks_there() {
     assert!(!line.contains("older"), "{line}");
 }
 
-// covers: C-145 (ADR 0166: init in a hosted sandbox says which cloud it runs in, the command that
+// covers: C-145 (ADR 0168: init in a hosted sandbox says which cloud it runs in, the command that
 // adds its files, and what only a person can do in that platform's settings, in text and JSON)
 #[cfg(unix)]
 #[test]

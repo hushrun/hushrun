@@ -1,4 +1,4 @@
-//! \[ADR 0166\] `hushrun doctor`'s `toolchain` lines, in a sandbox or with `--hosts` (C-140): what
+//! \[ADR 0167\] `hushrun doctor`'s `toolchain` lines, in a sandbox or with `--hosts` (C-140): what
 //! the repository's files ask of Rust, Node and Go, against what this machine has, a line each,
 //! with what fixes a mismatch. A hosted sandbox ships one of each, often older than a repository
 //! needs, and a person otherwise sees only the build's error.
@@ -108,7 +108,7 @@ pub(super) fn check(report: &mut Report, root: Option<&Path>) {
 /// The `toolchain` line for `declared`, against the tool here.
 fn compare(report: &mut Report, root: &Path, declared: &Declared, rustup: bool) {
     let measured = match declared.tool {
-        // \[ADR 0166\] Never a download: go.mod's `go` makes go fetch a newer toolchain otherwise.
+        // \[ADR 0167\] Never a download: go.mod's `go` makes go fetch a newer toolchain otherwise.
         // In the module go then refuses to start, so it is asked outside it too.
         "go" => {
             let local = [("GOTOOLCHAIN", "local")];

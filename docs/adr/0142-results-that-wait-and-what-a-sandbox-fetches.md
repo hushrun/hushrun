@@ -4,7 +4,9 @@
 - **Date:** 2026-11-23
 - **Rules:** C-143, C-144 and C-145 new; C-11, C-24 and B-36 read
 - **Amended by:** [0166](0166-a-sandboxs-fetch-of-go-packages-and-c-objects.md): `hushrun build
-  fetch` fetches Go packages and C and C++ objects too
+  fetch` fetches Go packages and C and C++ objects too;
+  [0168](0168-agent-cloud-files-a-pin-and-a-sandbox-can-tell.md): init raises a pin too old for
+  the clouds' files, and says what a hosted sandbox needs
 
 ## Context
 

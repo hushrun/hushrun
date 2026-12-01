@@ -44,7 +44,7 @@ const REVISIONS: &[(u32, &str)] = &[
         4,
         "2cb4799ef4bddd24255b8f1ea1dc6bbf1b70dfb5e37c8aab054e392f8e815dde",
     ),
-    // [ADR 0166] It holds that init writes a hosted platform's hooks only for --agent-clouds, and
+    // [ADR 0168] It holds that init writes a hosted platform's hooks only for --agent-clouds, and
     // that the platform's settings are the person's.
     (
         5,

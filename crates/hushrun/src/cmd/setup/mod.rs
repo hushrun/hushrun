@@ -90,7 +90,7 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
     // \[ADR 0142\] Which agent clouds the team uses: what the flag says, else what a person at a
     // terminal answers, else what the repository already has (C-145).
     look.clouds = agents::chosen(args, &root, json)?;
-    // \[ADR 0166\] In a hosted platform's sandbox, which, and what adds its files (C-145).
+    // \[ADR 0168\] In a hosted platform's sandbox, which, and what adds its files (C-145).
     look.sandbox = agents::Sandbox::here(
         &hushrun_ci::Env::from_process(),
         args,
@@ -208,7 +208,7 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
             if agreed {
                 ci.write(&look.root)?;
                 let wrote = tools.write(global, &look.root)?;
-                // \[ADR 0166\] A raised pin, installed so that the lockfile follows.
+                // \[ADR 0168\] A raised pin, installed so that the lockfile follows.
                 if let Some(spec) = &tools.dependency
                     && !install(&look, spec)
                 {
@@ -419,7 +419,7 @@ struct Look {
     bake_branches: Vec<String>,
     /// \[ADR 0142\] The agent clouds the team uses, whose files init writes (C-145).
     clouds: Vec<agents::Cloud>,
-    /// \[ADR 0166\] The hosted platform's sandbox init runs in, when it runs in one (C-145).
+    /// \[ADR 0168\] The hosted platform's sandbox init runs in, when it runs in one (C-145).
     sandbox: Option<agents::Sandbox>,
     /// The backend package.json or hushrun.yaml names.
     backend: Option<String>,
@@ -445,7 +445,7 @@ struct Look {
     jest_line: Option<String>,
     /// \[C-38\] Some check of hushrun.yaml has `tests` on (`observe` or `reuse`).
     tests_on: bool,
-    /// \[ADR 0171\] What a person could leave out of the one scope: the documentation nothing
+    /// \[ADR 0170\] What a person could leave out of the one scope: the documentation nothing
     /// init can read names or runs, as `exclude` patterns. Empty where hushrun.yaml has scopes, a
     /// deploy or artifacts, which init doesn't change, or where init splits the repository.
     leave_out: Vec<String>,
@@ -635,7 +635,7 @@ impl Look {
             turbo: turbo::Edit::None,
             leave_out: Vec::new(),
         };
-        // \[ADR 0171\] A repository of one scope, whose hushrun.yaml has none of its own.
+        // \[ADR 0170\] A repository of one scope, whose hushrun.yaml has none of its own.
         let theirs = policy.as_ref().is_some_and(|policy| {
             policy.text.lines().any(|line| line.starts_with("scopes:"))
                 || policy.deploys()
@@ -860,7 +860,7 @@ impl Look {
         self.package.as_ref().map(|p| &p.manager)
     }
 
-    /// \[ADR 0166\] What the files of the clouds named, as `planned` leaves them, need of the
+    /// \[ADR 0168\] What the files of the clouds named, as `planned` leaves them, need of the
     /// hushrun package.json pins, when it pins one that hasn't it (C-145).
     fn pin_short(&self, planned: &[agents::File]) -> Option<pin::Short> {
         if self.clouds.is_empty() {
@@ -1204,7 +1204,7 @@ struct Plan {
     suggestions: Vec<String>,
     /// Why the repository keeps one scope, when that isn't the obvious.
     one_scope: Option<String>,
-    /// \[ADR 0171\] The documentation a person could leave out of the one scope, as `exclude`
+    /// \[ADR 0170\] The documentation a person could leave out of the one scope, as `exclude`
     /// patterns, which the plan lists with the lines to use and init never writes.
     leave_out: Vec<String>,
     /// The repository init connects and gets a ledger for, in the org of `org`.
@@ -1234,10 +1234,10 @@ struct AgentTools {
     hook: Option<String>,
     /// package.json's new text, and each change.
     prepare: Option<(String, Vec<String>)>,
-    /// \[ADR 0166\] The npm package to install once package.json is written: its pin was too old
+    /// \[ADR 0168\] The npm package to install once package.json is written: its pin was too old
     /// for the agent clouds' files.
     dependency: Option<String>,
-    /// \[ADR 0166\] What to change by hand: a pin init can't raise.
+    /// \[ADR 0168\] What to change by hand: a pin init can't raise.
     manual: Vec<String>,
     /// \[ADR 0043\] The directory hushrun goes in, for the hook to find it.
     binary: Option<PathBuf>,
@@ -1252,7 +1252,7 @@ impl AgentTools {
             &look.clouds,
             look.package.as_ref().is_some_and(Package::holds_hushrun),
         );
-        // \[ADR 0166\] A pin too old for the clouds' files is raised with the rest of package.json.
+        // \[ADR 0168\] A pin too old for the clouds' files is raised with the rest of package.json.
         let short = look.pin_short(&files);
         let mut dependency = None;
         let mut manual = Vec::new();
@@ -1323,7 +1323,7 @@ impl AgentTools {
         }
     }
 
-    /// \[ADR 0166\] What to change by hand, after the rest.
+    /// \[ADR 0168\] What to change by hand, after the rest.
     fn print_manual(&self) {
         if !self.manual.is_empty() {
             println!("\nChange by hand:");
@@ -1490,7 +1490,7 @@ fn fan_out_lines(look: &Look) -> Vec<String> {
 /// Adds the script that puts the hook in each clone (C-24), `script` being the one the package
 /// manager runs after an install: the change, when it does. So a fresh sandbox gets the hook with
 /// its dependencies. An install must not fail for it where hushrun isn't installed: `--omit=dev`.
-/// \[ADR 0166\] Raises the pin `short` names to the range init adds hushrun at: the line the plan
+/// \[ADR 0168\] Raises the pin `short` names to the range init adds hushrun at: the line the plan
 /// says under package.json, and the package to install. `None` when init can't raise it.
 fn raise_pin<'d>(
     doc: &'d Doc,
@@ -1928,7 +1928,7 @@ impl Plan {
                 self.tools.files = agents::plan(&look.root, &look.clouds, true);
             }
         } else if let Some(short) = look.pin_short(&self.tools.files) {
-            // \[ADR 0166\] A pin too old for the files the clouds named get is raised, as init
+            // \[ADR 0168\] A pin too old for the files the clouds named get is raised, as init
             // adds hushrun.
             match raise_pin(doc, &short, &mut editor, &mut expected) {
                 Some((line, spec)) => {
@@ -2124,7 +2124,7 @@ impl Plan {
         }
     }
 
-    /// \[ADR 0171\] What the plan says of the documentation a person could leave out of the one
+    /// \[ADR 0170\] What the plan says of the documentation a person could leave out of the one
     /// scope, with the lines to use: in hushrun.yaml as it is or as init writes it, else in a new
     /// one that names the repository.
     fn leave_out_text(&self) -> Option<String> {
@@ -2476,7 +2476,7 @@ fn suggestion_lines(look: &Look) -> Vec<String> {
             suggestion.before,
             suggestion.after
         ));
-        // \[ADR 0170\] A line whose program may change says why, which the heading doesn't.
+        // \[ADR 0169\] A line whose program may change says why, which the heading doesn't.
         if suggestion.says_why() {
             lines.push(format!("  {}", suggestion.why));
         }
@@ -3254,7 +3254,7 @@ const GITLAB_INSTALL: (&str, &str, &str) = (
     "installs hushrun in the pipeline's jobs",
 );
 
-/// \[ADR 0166\] The name of the npm package init adds, as package.json holds it: `hushrun`.
+/// \[ADR 0168\] The name of the npm package init adds, as package.json holds it: `hushrun`.
 pub(crate) fn npm_package_name() -> String {
     name_and_range(&npm_package()).0
 }

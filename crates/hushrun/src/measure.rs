@@ -283,7 +283,7 @@ pub fn judge(rule: &Rule, command: &[String], dir: &Path, root: &Path) -> Judged
     }
 }
 
-/// \[ADR 0166\] What a requirement asks of a tool's version: one of a rule's prefixes (C-25), or
+/// \[ADR 0167\] What a requirement asks of a tool's version: one of a rule's prefixes (C-25), or
 /// at least a version, as `rust-version`, go.mod's `go` and `engines.node`'s `>=` ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wants {
@@ -347,7 +347,7 @@ fn verdict(row: &Row, wants: &Wants, needs: &str, answer: Answer) -> Measured {
     }
 }
 
-/// \[ADR 0166\] How `tool` (a row's name: `go`, `rust`, `node`, `xcode`) here, asked in `dir` with
+/// \[ADR 0167\] How `tool` (a row's name: `go`, `rust`, `node`, `xcode`) here, asked in `dir` with
 /// this process's PATH and `env` besides, stands against `wants`, which `from` asks; `None` for a
 /// tool with no row. `hushrun doctor` asks it so, with what keeps the tool from installing
 /// anything in `env`.

@@ -19,7 +19,7 @@
 //! what that one said, and a lock keeps two starts, or a start and a step an earlier one left
 //! running, from pulling at once.
 //!
-//! \[ADR 0166\] What the steps did is its run in the setup record (`crate::setup_record`,
+//! \[ADR 0167\] What the steps did is its run in the setup record (`crate::setup_record`,
 //! C-170), which `hushrun doctor` reads too.
 
 use std::fmt::Write as _;
@@ -95,7 +95,7 @@ impl Step {
         }
     }
 
-    /// \[ADR 0166\] Its word in the setup record and in `hushrun hook record`.
+    /// \[ADR 0167\] Its word in the setup record and in `hushrun hook record`.
     pub(crate) fn word(self) -> &'static str {
         match self {
             Step::BuildPull => "build-pull",
@@ -583,7 +583,7 @@ fn session_start(
     let sharing = sharing(Some(&root));
     let credential = sharing == Sharing::Shared;
     let cache = crate::context::cache_dir().filter(|dir| std::fs::create_dir_all(dir).is_ok());
-    // \[ADR 0166\] This command's run in the setup record: its stamp.
+    // \[ADR 0167\] This command's run in the setup record: its stamp.
     let stamp = cache
         .as_deref()
         .and_then(|dir| setup_record::read(dir).ok())
