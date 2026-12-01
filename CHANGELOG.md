@@ -6,21 +6,6 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
-### Added
-
-- **The init plan's JSON gives the documentation a person could leave out of one scope**
-  ([ADR 0170](docs/adr/0170-documentation-a-person-leaves-out-of-one-scope.md), C-15): the one
-  scope's entry of `hushrun.init-plan/v1` gains `leaveOut`, the root's Markdown files and
-  `docs/**` that nothing init can read names or runs, as `exclude` patterns. New contract: the
-  `leaveOut` field.
-- **init proposes leaving documentation out of one scope, and writes none of it** (ADR 0170,
-  C-15): where init keeps a repository in one scope, its plan lists those files with the
-  `hushrun.yaml` lines of a scope that leaves them out, so that a change to only the README can
-  skip every check. A file any tracked file names (`include_str!("../README.md")`, a build script's
-  `read_dir("docs/…")`) stays in, and nothing is proposed in a repository that runs a tool that
-  reads Markdown without naming it, such as dprint, Prettier, markdownlint, typos, lychee, mdBook
-  or pre-commit. init can't see a test that reads every file, so a person decides.
-
 ### Changed
 
 - **`hushrun build fetch --format json` says what it kept of each kind** (B-36): `kinds` lists
@@ -50,6 +35,24 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Added
 
+- Contract: **`hushrun init` in a hosted agent's sandbox says which, and what adds its files**
+  ([ADR 0168](docs/adr/0168-agent-cloud-files-a-pin-and-a-sandbox-can-tell.md), C-145, C-15). Run
+  in a platform's sandbox of C-140's table (Claude Code on the web, Cursor's cloud agents,
+  Copilot's, Codex cloud, Antigravity's Remote Agents), terminal or not, init's plan names it,
+  prints the command that adds that cloud's files unless `--agent-clouds` names it already, and
+  lists what only a person can do in the platform's settings: the allowed hosts, the credential and
+  the setup script, so an agent can tell them. init still writes a cloud's files only for the
+  clouds `--agent-clouds` names. New contract, additive: the JSON plan's `agentCloud`
+  (`platform`, `name`, `cloud`, `named`, `command`, `steps`), present only in such a sandbox.
+- Contract: **the skill is revision 5, and its "Setting hushrun up" names `--agent-clouds`** (C-24,
+  C-28): init writes a hosted platform's hooks only for the platforms the flag names, and the
+  platform's settings are the person's. `hushrun guide`'s setup section names each of the flag's
+  words and the plan's `agentCloud`. `hushrun skill update` rewrites a copy of revision 4 or older.
+- Contract: **the init plan's JSON gives the documentation a person could leave out of one scope**
+  ([ADR 0170](docs/adr/0170-documentation-a-person-leaves-out-of-one-scope.md), C-15): the one
+  scope's entry of `hushrun.init-plan/v1` gains `leaveOut`, the root's Markdown files and
+  `docs/**` that nothing init can read names or runs, as `exclude` patterns. New contract: the
+  `leaveOut` field.
 - **A sandbox's fetch keeps Go packages and C and C++ objects**
   ([ADR 0166](docs/adr/0166-a-sandboxs-fetch-of-go-packages-and-c-objects.md), B-36): `hushrun
   fetch` and `hushrun build fetch` ask the backend for the newest `go/1` manifest (in a Go
@@ -72,29 +75,23 @@ codes, environment variables, event formats, the ledger layout) are listed first
   commit than HEAD or 24 hours or more ago, decided when doctor reads it; or that it never ran
   here, with what to check (for Cursor: the environment.json location, the default branch, root).
   The new, hidden `hushrun hook record BY STEP=CODE...` is how a setup script records its run.
-- Contract: **`hushrun init` in a hosted agent's sandbox says which, and what adds its files**
-  ([ADR 0168](docs/adr/0168-agent-cloud-files-a-pin-and-a-sandbox-can-tell.md), C-145, C-15). Run
-  in a platform's sandbox of C-140's table (Claude Code on the web, Cursor's cloud agents,
-  Copilot's, Codex cloud, Antigravity's Remote Agents), terminal or not, init's plan names it,
-  prints the command that adds that cloud's files unless `--agent-clouds` names it already, and
-  lists what only a person can do in the platform's settings: the allowed hosts, the credential and
-  the setup script, so an agent can tell them. init still writes a cloud's files only for the
-  clouds `--agent-clouds` names. New contract, additive: the JSON plan's `agentCloud`
-  (`platform`, `name`, `cloud`, `named`, `command`, `steps`), present only in such a sandbox.
-- Contract: **the skill is revision 5, and its "Setting hushrun up" names `--agent-clouds`** (C-24,
-  C-28): init writes a hosted platform's hooks only for the platforms the flag names, and the
-  platform's settings are the person's. `hushrun guide`'s setup section names each of the flag's
-  words and the plan's `agentCloud`. `hushrun skill update` rewrites a copy of revision 4 or older.
 - **`hushrun init --agent-clouds` raises a pinned hushrun too old for the files it writes**
   (ADR 0168, C-145). The hooks start hushrun through `npx --no-install`, so in a sandbox they run
   the repository's own: a repository pinning `^0.15.0` got hooks for `hook session-start` (0.20.0),
   the package store (0.22.0) or Antigravity's format (0.22.0) that did nothing. init compares
   package.json's range, and the version its lockfile resolved (npm, pnpm, Yarn, Bun), with the
-  release each file needs, says so under package.json, and raises the range to `^<this version>`
-  and installs it, as it adds hushrun: shown with `--dry-run`, applied with `--yes`. One table says
-  which release each command needs, and `hushrun doctor`'s new `agent clouds` check reads it too, for
-  the hooks a repository already has. A hook an older hushrun runs still ends cleanly: exit 0, and
-  nothing on stdout but Antigravity's `{}`.
+  release each file needs, says so under package.json, and raises the range to this release's,
+  `^0.23.0`, and installs it, as it adds hushrun: shown with `--dry-run`, applied with `--yes`.
+  One table says which release each command needs, and `hushrun doctor`'s new `agent clouds`
+  check reads it too, for the hooks a repository already has. A hook an older hushrun runs still
+  ends cleanly: exit 0, and nothing on stdout but Antigravity's `{}`.
+- **init proposes leaving documentation out of one scope, and writes none of it** (ADR 0170,
+  C-15): where init keeps a repository in one scope, its plan lists those files with the
+  `hushrun.yaml` lines of a scope that leaves them out, so that a change to only the README can
+  skip every check. A file any tracked file names (`include_str!("../README.md")`, a build script's
+  `read_dir("docs/…")`) stays in, and nothing is proposed in a repository that runs a tool that
+  reads Markdown without naming it, such as dprint, Prettier, markdownlint, typos, lychee, mdBook
+  or pre-commit. init can't see a test that reads every file, so a person decides.
 
 ### Fixed
 
