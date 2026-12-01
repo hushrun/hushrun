@@ -321,7 +321,11 @@ else
   probe api.hushrun.com https://api.hushrun.com/healthz
   probe registry.hushrun.com https://registry.hushrun.com/v2/
   # Your organization's store is a subdomain of it, which only a run that uses the store learns.
-  probe r2.cloudflarestorage.com https://r2.cloudflarestorage.com/
+  # The allowlist's entry, *.r2.cloudflarestorage.com, doesn't cover the apex, so ask a host under
+  # it: any account-shaped label goes through a proxy that allows the wildcard. The storage service
+  # ends TLS for an account it doesn't know (alert 40, "handshake failure"), after the connection.
+  probe '*.r2.cloudflarestorage.com' https://00000000000000000000000000000000.r2.cloudflarestorage.com/
+  echo "  (*.r2: an HTTP status, 400 or 403 included, or a TLS handshake failure is the storage service answering, so its hosts are reachable; a CONNECT refused (403, 407) or no connection isn't)"
   probe ghcr.io https://ghcr.io/v2/
   probe pkg-containers.githubusercontent.com https://pkg-containers.githubusercontent.com/
   probe registry-1.docker.io https://registry-1.docker.io/v2/
