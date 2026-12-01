@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-01
+
 ### Changed
 
 - **`hushrun build fetch --format json` says what it kept of each kind** (B-36): `kinds` lists
