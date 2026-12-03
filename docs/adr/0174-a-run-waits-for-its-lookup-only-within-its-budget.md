@@ -3,6 +3,8 @@
 - **Status:** proposed; built
 - **Date:** 2026-12-03
 - **Rules:** C-174 new; C-12 and C-14 changed (how long a lookup is waited for)
+- **Amended:** 2026-12-03, decision 10 (a pass of this machine's past its window); by
+  [0175](0175-what-this-machine-remembers-of-a-check.md), decision 9
 
 ## Context
 
@@ -53,7 +55,15 @@ pulled: the skip the server exists for. Where a pass can come from decides what 
    saves the most: CI waits as before.
 8. **`HUSHRUN_LOOKUP_WAIT_MS`** sets the wait; 0 is the old behavior.
 9. **The time a check took** is kept by this machine in one small file per check, written whole
-   after COMMAND exits.
+   after COMMAND exits. [Amended by ADR 0175: it is the newest run's in the check's record,
+   `checks/<id>.json`; `durations/<id>` is read for one release when the record has nothing.]
+10. **Code this machine passed, past its window** (amended, 2026-12-03). Code this machine itself
+    passed more than 10 minutes ago and hasn't pushed has its pass on the server, but its own
+    pass's window (ADR 0171) has ended, so the lookup had the budget of code only this machine has,
+    and the check ran again. When this machine holds a `trusted` pass of its own of the key, for
+    this server and credential, whatever its window, the one function counts it as code another
+    machine may have passed: it waits up to a second, or the check's budget when that is more, and
+    says `as long as a check waits on code this machine passed`. The window's length is unchanged.
 
 ## What is given up
 

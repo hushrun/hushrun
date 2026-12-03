@@ -54,8 +54,26 @@ codes, environment variables, event formats, the ledger layout) are listed first
   code, which CI or another machine may have passed, and for a check never run here, 1 s, or that
   budget when it is longer; less what the run already spent. Then COMMAND runs, after `<NAME>
   running: <org> didn't answer within <the wait>, <why it waited that long>`.
-  `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as before. `<cache dir>/durations/` holds each check's last time, and
-  `<cache dir>/pushed` the last commit found on a remote.
+  `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as before. Each check's record (below) holds
+  its last time, and `<cache dir>/pushed` the last commit found on a remote. Code this machine
+  passed itself, whose pass the server took, waits as pushed code does once its own pass's window
+  has ended: `<NAME> running: <org> didn't answer within <the wait>, as long as a check waits on
+  code this machine passed`.
+- Contract: **what this machine remembers of a check**
+  ([ADR 0175](docs/adr/0175-what-this-machine-remembers-of-a-check.md), C-175): outside CI,
+  `<cache dir>/checks/<id>.json` (`hushrun.check-here/v1`) keeps a check's last 20 runs here of
+  the last 30 days, `{key, tree, verdict, at, durationMs}`, written whole under
+  `checks/checks.lock`. A fail that finds a check never passed here (3 fails over 2 versions of the
+  code, no pass) ends the run's last line, once per version, with `; <NAME> has failed here <n>
+  times on <k> versions of the code and never passed here`; `hushrun doctor` warns `checks
+  <NAME>: never passed on this machine (<n> runs since <date>)`; `hushrun ready` says `<NAME>
+  passes in CI and failed here on the same files (…): this machine differs from CI; hushrun doctor
+  says what it knows`. CI and other machines skip as before. `<cache dir>/durations/` is read for
+  this release only, and no longer written.
+- Contract: **a result that waits on this machine is said as delayed** (ADR 0175, C-143): `<NAME>
+  passed in <time>; its record is delayed: the result waits on this machine, and the next run,
+  hushrun ready or hushrun flush sends it (<base>: <why>)`, where it said `…, but it couldn't be
+  recorded (…)`.
 - Contract: **the outbox** ([ADR 0172](docs/adr/0172-what-a-run-leaves-for-after-it.md), C-143,
   C-172): entries have two more states, `ran` and `dropped`, and `files` and `untold`; a flush
   holds `outbox/flush.lock`; a pass or a skip the server took is removed at once, and a lookup
@@ -109,6 +127,12 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Added
 
+- **`hushrun why NAME`** ([ADR 0176](docs/adr/0176-hushrun-why-for-a-whole-check.md), C-176): with
+  no test file, why the whole check ran or would run, from its record here and one `git
+  diff-tree`: `test ran: only README.md changed since it last passed here. Nothing hushrun can read
+  says test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves
+  documentation out`. `hushrun ready` notes the same of a check it would run when only
+  documentation changed since its last pass here.
 - `cargo xtask bench-run` times `hushrun run NAME -- COMMAND` against COMMAND run plainly, for
   `true`, `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
   after a delay and on one that never answers, and fails when a median is over the plain one by
