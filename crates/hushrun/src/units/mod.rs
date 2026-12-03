@@ -1103,6 +1103,7 @@ impl Observer {
             test_lists,
             listed,
             notes: adapter_notes,
+            spent: _,
         } = planning;
         let keyer = Keyer::new(input.tree, &sets, &input.base, self.profile.keys);
         let total = known.len();
@@ -2921,6 +2922,7 @@ fn decide(
         test_lists,
         notes: adapter_notes,
         trusted,
+        spent: _,
     } = read;
     let mut seen = seen;
     // \[C-39, C-10\] A test file reused whole whose adapter told none of its tests (it left the

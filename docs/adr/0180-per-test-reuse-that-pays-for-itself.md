@@ -1,0 +1,45 @@
+# 0180. Per-test reuse that pays for itself
+
+- **Status:** proposed; built
+- **Date:** 2026-12-03
+- **Rules:** C-180 new; relies on C-31, C-32, C-34, ADR 0068, 0069, 0095, 0096, 0145
+
+## Context
+
+With `tests: reuse`, Cargo's adapter knows what a test binary read from rustc's dep-info for it
+and for every workspace library it may link (ADR 0068, 0095, 0096). Before COMMAND, the plan makes
+COMMAND's build itself (`cargo test --no-run --message-format=json`), asks `cargo metadata`,
+`rustc -vV` and `rustc --print sysroot`, reads every dep-info, keys each binary and looks the keys
+up. After COMMAND, the run asked all of it again to record what ran.
+
+Measured on a laptop with a scratch clone of a mid-sized Rust workspace (mdBook), a one-line edit
+to the core library that reaches most test binaries took 1.0 to 1.8 s longer with reuse on than
+off, every pair of six; slowed to two jobs, 2.4 to 3.75 s longer. A run made nine more toolchain
+starts than it needed (three `rustc -vV`, two `rustc --print sysroot`, two `cargo metadata`, one
+more `cargo test --no-run`) and read every dep-info twice, while the two binaries it could reuse
+took no time. A leaf edit saved 2.5 s. Recompiling, flags, the runner's own cost, parallelism and
+hashing binaries were ruled out by measurement; what hushrun's own phases took was not known,
+since nothing said.
+
+## Decision
+
+1. **The build is read once a run** (C-180). The plan keeps its reading of the build, with the
+   stamp (size, modification time, device and inode) of every file it went by, taken before it
+   read it: each artifact's dep-info, executable and linkable file, each build script's saved
+   output, each file the build made or a build script watches that it read, and the workspace's
+   manifests and lockfile. After COMMAND the run takes it only when it was made for the same root,
+   directory, scope's files and COMMAND's environment, every stamp is unchanged, and every binary
+   the target runner started is one the plan bound. Anything else, a rebuild by COMMAND above all,
+   reads the build again in full, as before: any doubt costs time, never a wrong record.
+
+## What is given up
+
+A stamp is not a hash: a build that rewrote a file to the same size, at the same modification
+time and inode, would go unseen. rustc and Cargo write a new file for each artifact they make, so
+that is a file rewritten in place within the clock's resolution, which no build does.
+
+## Alternatives considered
+
+- **Hashing every file the reading read:** as slow as reading it again, the cost this removes.
+- **Trusting the plan's reading without stamps:** a COMMAND whose build differs from the plan's,
+  because something touched a source between them, would record what the plan saw, not what ran.

@@ -740,6 +740,158 @@ fn a_test_binary_built_with_another_value_of_a_variable_it_read_runs_again() {
     );
 }
 
+/// \[ADR 0180\] `cargo` and `rustc` on a `PATH` of their own, each of which writes down, in
+/// `<root>/starts.log`, every start that hushrun itself made of it (its parent is hushrun: not
+/// Cargo's own starts of `rustc`), then hands over to the real one. A start of `cargo` that is
+/// COMMAND's (`test` without `--no-run`) touches `$HUSHRUN_FIXTURE_TOUCH` first when it is set,
+/// as a COMMAND that touches a source before it builds. The `PATH` to give hushrun.
+#[cfg(unix)]
+fn counting_shims(r: &Repo) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let shims = r.root.join("counting");
+    std::fs::create_dir_all(&shims).unwrap();
+    let log = r.root.join("starts.log");
+    for tool in ["cargo", "rustc"] {
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join(tool))
+            .find(|found| found.is_file())
+            .unwrap_or_else(|| panic!("{tool} on PATH"));
+        let touch = if tool == "cargo" {
+            "case \" $* \" in *\" --no-run \"*) ;; \" test \"*) [ -n \"$HUSHRUN_FIXTURE_TOUCH\" ] && touch \"$HUSHRUN_FIXTURE_TOUCH\" ;; esac\n"
+        } else {
+            ""
+        };
+        let shim = shims.join(tool);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$(ps -o comm= -p $PPID)\" in *hushrun) printf '%s %s\\n' {tool} \"$*\" >> '{}' ;; esac\n{touch}exec '{}' \"$@\"\n",
+                log.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut dirs = vec![shims];
+    dirs.extend(std::env::split_paths(&path));
+    std::env::join_paths(dirs)
+        .unwrap()
+        .into_string()
+        .expect("a PATH in UTF-8")
+}
+
+/// The starts of `cargo` and `rustc` hushrun made since the last call, each `<tool> <args>`, in
+/// order ([`counting_shims`]).
+#[cfg(unix)]
+fn hushrun_starts(r: &Repo) -> Vec<String> {
+    let log = r.root.join("starts.log");
+    let starts = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let _ = std::fs::remove_file(&log);
+    starts
+}
+
+/// How many of `starts` begin with `prefix`.
+#[cfg(unix)]
+fn count(starts: &[String], prefix: &str) -> usize {
+    starts.iter().filter(|s| s.starts_with(prefix)).count()
+}
+
+// covers: C-180
+// \[ADR 0180\] A run with reuse reads the build once: the plan's build and `cargo metadata` are
+// asked once, before COMMAND, and nothing of the toolchain after it, while no file the plan's
+// reading went by changed. A COMMAND whose build rewrote one (it touched a source first) gets the
+// build read again, in full, after it.
+#[cfg(unix)]
+#[test]
+fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
+    let r = env_repo();
+    let path = counting_shims(&r);
+    let cargo_test = [
+        "run",
+        "test",
+        "--",
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+    ];
+    let env = [("PATH", path.as_str())];
+    for n in 1..=2 {
+        edit_other(&r, n);
+        let ran = r.run(&cargo_test, &env);
+        assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+        let starts = hushrun_starts(&r);
+        assert_eq!(count(&starts, "cargo metadata"), 1, "{n}: {starts:#?}");
+        assert_eq!(count(&starts, "cargo test --no-run"), 1, "{n}: {starts:#?}");
+        // COMMAND is the last: nothing of the toolchain is asked after it.
+        assert_eq!(
+            starts.last().map(String::as_str),
+            Some("cargo test --workspace --locked"),
+            "{n}: {starts:#?}"
+        );
+        assert_eq!(
+            count(&starts, "cargo test --workspace"),
+            1,
+            "{n}: {starts:#?}"
+        );
+    }
+    // The second run planned on the first one's results, and the reading it kept recorded them.
+    assert_eq!(
+        r.newest_result()["units"]["total"],
+        json!(4),
+        "{}",
+        r.newest_result()
+    );
+
+    // COMMAND touches a source before it builds: its build is another than the plan's, and the
+    // build is read again after it, as it always was.
+    edit_other(&r, 3);
+    let touched = r.repo.join("crates/steady/src/lib.rs");
+    let touch = touched.to_str().unwrap();
+    let ran = r.run(
+        &[
+            "-v",
+            "run",
+            "test",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+            "--locked",
+        ],
+        &[("PATH", path.as_str()), ("HUSHRUN_FIXTURE_TOUCH", touch)],
+    );
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let starts = hushrun_starts(&r);
+    let command = starts
+        .iter()
+        .position(|s| s == "cargo test --workspace --locked")
+        .unwrap_or_else(|| panic!("{starts:#?}"));
+    let after = &starts[command + 1..];
+    assert_eq!(count(after, "cargo metadata"), 1, "{starts:#?}");
+    assert_eq!(count(after, "cargo test --no-run"), 1, "{starts:#?}");
+    assert!(
+        ran.stderr.contains("phase: read after COMMAND: ")
+            && ran.stderr.contains("(read again: ")
+            && ran.stderr.contains("changed since the plan read it)"),
+        "{}",
+        ran.stderr
+    );
+    // What it read again is recorded as before.
+    assert_eq!(
+        r.newest_result()["units"]["total"],
+        json!(4),
+        "{}",
+        r.newest_result()
+    );
+}
+
 // covers: C-31, C-32, C-34
 // \[ADR 0178\] `env -u NAME cargo …` is Cargo's, and a variable the launcher unsets is unset for
 // the plan's build, the reading after COMMAND and every key: a run with it set in hushrun's

@@ -256,6 +256,32 @@ pub struct Planning {
     /// \[C-152\] What the run says once, before COMMAND, of what the adapter couldn't do: words
     /// people read, without the check's name.
     pub notes: Vec<String>,
+    /// \[ADR 0180\] What the plan's own steps took: the build it made for COMMAND, and its
+    /// reading of that build.
+    pub spent: Spent,
+}
+
+/// \[ADR 0180\] What an adapter's own steps of a plan, or of a reading after COMMAND, took, in
+/// milliseconds: what the plan's cost is measured from (C-180). Zero for an adapter that makes
+/// no build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+    /// The build a plan made for COMMAND, which COMMAND would otherwise have made itself.
+    pub build_ms: u64,
+    /// Its reading of that build (`cargo metadata`, the toolchain, the dep-info); after COMMAND,
+    /// the reading made again because the plan's couldn't be kept, 0 when it was.
+    pub reading_ms: u64,
+}
+
+/// \[ADR 0180\] Says, under `-v`, how long one phase of a run's reuse took since `since`, and
+/// returns it in milliseconds: `phase: <name>: <N> ms`, with `detail` after it when there is one.
+pub fn phase(name: &str, since: std::time::Instant, detail: Option<&str>) -> u64 {
+    let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match detail {
+        Some(detail) => tracing::info!("phase: {name}: {ms} ms ({detail})"),
+        None => tracing::info!("phase: {name}: {ms} ms"),
+    }
+    ms
 }
 
 /// What reading an adapter's files has to go by, after COMMAND.
@@ -325,6 +351,8 @@ pub struct Read {
     /// \[C-151\] Each test, by its unit and id, that the map took to start programs through a
     /// marked function, with the functions: what its row keeps for `hushrun why`.
     pub trusted: BTreeMap<String, BTreeMap<String, String>>,
+    /// \[ADR 0180\] What the adapter's own reading took.
+    pub spent: Spent,
 }
 
 /// What `hushrun why` has to go by: this machine's store and the files now, and no tool.
