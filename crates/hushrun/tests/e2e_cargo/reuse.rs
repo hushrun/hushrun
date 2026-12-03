@@ -825,6 +825,12 @@ fn count(starts: &[String], prefix: &str) -> usize {
 #[test]
 fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
     let r = env_repo();
+    // A doctest, which `cargo test` has rustdoc start through the target runner too: a binary of
+    // rustdoc's, outside Cargo's build, that the plan's reading has nothing to say of.
+    r.write(
+        "crates/steady/src/lib.rs",
+        "/// ```\n/// assert_eq!(steady::one(), 1);\n/// ```\npub fn one() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() { assert_eq!(super::one(), 1); }\n}\n",
+    );
     let path = counting_shims(&r);
     let cargo_test = [
         "run",

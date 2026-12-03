@@ -29,7 +29,9 @@ since nothing said.
    output, each file the build made or a build script watches that it read, and the workspace's
    manifests and lockfile. After COMMAND the run takes it only when it was made for the same root,
    directory, scope's files and COMMAND's environment, every stamp is unchanged, and every binary
-   the target runner started is one the plan bound. Anything else, a rebuild by COMMAND above all,
+   the target runner started from Cargo's target or build folder is one the plan bound (rustdoc's
+   doctests, which `cargo test` starts through the runner from a folder of their own, are none of
+   the build's). Anything else, a rebuild by COMMAND above all,
    reads the build again in full, as before: any doubt costs time, never a wrong record.
 2. **The toolchain is asked once a process.** The host triple and the sysroot don't change while
    hushrun runs: each is asked once, by what decides it (`RUSTC`, the `+toolchain`, the directory,

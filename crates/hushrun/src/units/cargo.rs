@@ -654,6 +654,10 @@ struct Kept {
     stamps: BTreeMap<PathBuf, Option<Stamp>>,
     /// The real path of every test binary's executable the plan bound to its unit.
     bound: BTreeSet<PathBuf>,
+    /// The folders Cargo builds in, real: a binary started from outside them (a doctest rustdoc
+    /// built in a folder of its own, which `cargo test` starts through the runner too) is none of
+    /// the build's, and the reading says nothing of it.
+    made_in: Vec<PathBuf>,
 }
 
 /// \[ADR 0180\] Where an adapter keeps the plan's reading for the reading after COMMAND: one run's,
@@ -697,6 +701,7 @@ impl Reading {
         if let Some(other) = started
             .iter()
             .map(|start| real(&start.binary))
+            .filter(|binary| kept.made_in.iter().any(|dir| binary.starts_with(dir)))
             .find(|binary| !kept.bound.contains(binary))
         {
             return Err(format!(
@@ -752,6 +757,11 @@ pub fn plan_build(
         tree: tree.clone(),
         assigned: assigned.to_vec(),
         bound: built.units.values().map(|b| real(&b.executable)).collect(),
+        made_in: [&metadata.target_directory, &metadata.build_directory]
+            .into_iter()
+            .flatten()
+            .map(|dir| real(dir))
+            .collect(),
         built: built.clone(),
         stamps: stamps.into_inner(),
     });
@@ -4072,6 +4082,7 @@ mod tests {
             built: Built::default(),
             stamps: stamps.into_inner(),
             bound: BTreeSet::from([exe.clone()]),
+            made_in: vec![std::fs::canonicalize(dir.path()).unwrap()],
         });
         let mut started = start("", None, 0);
         started.binary = exe.clone();
@@ -4082,9 +4093,13 @@ mod tests {
         // Another COMMAND's environment, other files, or a binary the plan didn't bind.
         assert!(holding(&tree, &[], &[&started]).is_err());
         assert!(holding(&manifest("src/main.rs"), &assigned, &[&started]).is_err());
-        let other = start("", None, 0);
+        let mut other = start("", None, 0);
+        other.binary = std::fs::canonicalize(dir.path()).unwrap().join("deps/b-2");
         let why = holding(&tree, &assigned, &[&started, &other]).unwrap_err();
         assert!(why.contains("which the plan didn't bind"), "{why}");
+        // One from outside Cargo's folders, as rustdoc's doctests are, is none of the build's.
+        let doctest = start("", None, 0);
+        assert!(holding(&tree, &assigned, &[&started, &doctest]).is_ok());
         // A file it read, rewritten since, or gone.
         std::fs::write(&depinfo, "a: src/lib.rs src/b.rs\n").unwrap();
         let why = holding(&tree, &assigned, &[&started]).unwrap_err();
