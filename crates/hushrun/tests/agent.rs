@@ -77,9 +77,11 @@ impl Sandbox {
     fn hushrun_in(&self, name: &str, vars: &[(&str, &str)]) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
         // These tests read what a run recorded as soon as it returns: the run does its own work
-        // (C-172), as `.cargo/config.toml` says for every test that keeps its environment.
+        // (C-172), and waits for its lookup's answer whatever the machine's speed (C-174), as
+        // `.cargo/config.toml` says for every test that keeps its environment.
         cmd.env_clear()
             .env("HUSHRUN_DETACH", "off")
+            .env("HUSHRUN_LOOKUP_WAIT_MS", "0")
             .current_dir(&self.repo)
             .env("PATH", std::env::var_os("PATH").expect("PATH"))
             .env("HOME", self.root.join(name))

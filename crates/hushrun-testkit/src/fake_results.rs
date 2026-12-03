@@ -19,7 +19,7 @@
 //! ([`FakeResults::forget_hints`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use base64::Engine as _;
 use hushrun_attest::SigningKey;
@@ -101,7 +101,19 @@ struct State {
     delay: Option<std::time::Duration>,
     /// When each request of `seen` arrived, in the same order.
     arrived: Vec<std::time::SystemTime>,
+    /// \[ADR 0174\] While set, a lookup's answer waits until the gate opens.
+    held: Option<Arc<Gate>>,
 }
+
+/// What a held lookup waits on: open once the test says so.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+/// The longest a lookup is held, so that a test that never answers it doesn't hang.
+const MOST_HELD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// \[C-38\] One hint the fake keeps, where it is: what `PUT {base}/v0/units/hints/{sha256}` sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +173,18 @@ impl FakeResults {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
         let server = Server::start(move |request| {
+            let lookup = request.method == "GET" && request.path.contains("/v0/results");
             let reply = handle(&shared, request);
+            let held = lookup
+                .then(|| shared.lock().expect("fake results state").held.clone())
+                .flatten();
+            if let Some(gate) = held {
+                let open = gate.open.lock().expect("gate");
+                let _ = gate
+                    .opened
+                    .wait_timeout_while(open, MOST_HELD, |open| !*open)
+                    .expect("gate");
+            }
             let delay = shared.lock().expect("fake results state").delay;
             match (delay, reply) {
                 (Some(delay), Reply::Send(response)) => Reply::Later(delay, response),
@@ -184,6 +207,21 @@ impl FakeResults {
     /// pays for each request it waits for.
     pub fn delay(&self, delay: std::time::Duration) {
         self.state().delay = Some(delay);
+    }
+
+    /// \[ADR 0174\] From now on each lookup (`GET {base}/v0/results…`) is answered only once
+    /// [`FakeResults::answer_lookups`] is called: a server slower than any wait, with no timer for
+    /// a slow machine to lose a race against. What it answers is decided when the request arrives.
+    pub fn hold_lookups(&self) {
+        self.state().held = Some(Arc::new(Gate::default()));
+    }
+
+    /// Answers the lookups held, and from now on each one as it comes.
+    pub fn answer_lookups(&self) {
+        if let Some(gate) = self.state().held.take() {
+            *gate.open.lock().expect("gate") = true;
+            gate.opened.notify_all();
+        }
     }
 
     /// When each request so far arrived, in the order of [`FakeResults::requests`]: for tests of
