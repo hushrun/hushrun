@@ -64,6 +64,10 @@ pub struct Revision {
     /// `sha1` or `sha256`, for git.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_format: Option<String>,
+    /// In worktree mode, the tree of the commit `revision` names, which `tree` stands in for:
+    /// equal when the worktree is as that commit holds it. Never written out.
+    #[serde(skip)]
+    pub head_tree: Option<String>,
 }
 
 /// The entries of a snapshot: normalized paths (D-2), VCS metadata skipped, sorted by path and

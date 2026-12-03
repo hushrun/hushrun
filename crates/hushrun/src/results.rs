@@ -585,6 +585,11 @@ struct Server {
     /// \[C-38\] It answered 404 or 405 to a request about hints: a server from before them, which
     /// this run asks nothing more of them, and says so once.
     keeps_no_hints: Cell<bool>,
+    /// \[ADR 0174\] The most a lookup waits for its answer now, and why, when a run set it
+    /// (C-174).
+    wait: Cell<Option<(Duration, WaitFor)>>,
+    /// \[ADR 0174\] The last lookup was given up for that wait.
+    gave_up: Cell<bool>,
 }
 
 /// Who signs the results a server records (ADR 0028).
@@ -804,9 +809,25 @@ pub fn lookups_failed() -> bool {
 
 /// \[ADR 0142\] What this machine has for `key` from `base` while the server is out of reach:
 /// a result it passed and keeps in the outbox, else what `hushrun fetch` saved (C-143, C-144).
-fn kept_here(key: &Digest, base: &str, counts: &dyn Fn(&RunResult) -> bool) -> Option<RunResult> {
+fn kept_here(
+    key: &Digest,
+    base: &str,
+    counts: &dyn Fn(&RunResult) -> bool,
+    own: bool,
+) -> Option<RunResult> {
     crate::outbox::directory()
         .and_then(|dir| crate::outbox::local(&dir, key, base, counts))
+        // \[ADR 0171\] A pass the server took from this machine, and has said nothing against:
+        // for a server out of reach, never for one that is only slow (C-174), which would let
+        // a slow server stand in for the window C-171 sets.
+        .or_else(|| {
+            if !own {
+                return None;
+            }
+            let entry = crate::passes::read(&crate::passes::directory()?, &key.hex(), base)?;
+            (entry.state == crate::passes::State::Trusted && counts(&entry.result))
+                .then_some(entry.result)
+        })
         .or_else(|| {
             crate::outbox::fetched_directory()
                 .and_then(|dir| crate::outbox::fetched(&dir, key, base, counts))
@@ -1151,6 +1172,8 @@ impl Backend {
                 oidc,
                 gitlab,
                 keeps_no_hints: Cell::new(false),
+                wait: Cell::new(None),
+                gave_up: Cell::new(false),
             })),
         })
     }
@@ -1464,6 +1487,8 @@ impl Backend {
                 if let (Some(_), Some(token)) = (&server.token, server.gitlab_id_token()) {
                     headers.push((hushrun_core::blocks::ID_TOKEN_HEADER, token.text().into()));
                 }
+                let asked_at = crate::outbox::now_ms();
+                let asked = std::time::Instant::now();
                 let answer = server
                     .ledger
                     .json_get_with(&path, query.as_deref(), &headers);
@@ -1480,7 +1505,13 @@ impl Backend {
                     Ok(answer) => answer,
                     // \[ADR 0142\] Out of reach: what this machine passed and keeps for it (C-143).
                     Err(LedgerError::Unavailable(why)) if offline => {
-                        let kept = kept_here(key, &server.base, counts);
+                        // \[ADR 0174\] Given up for the wait a run set, not out of reach.
+                        let gave_up = server
+                            .wait
+                            .get()
+                            .is_some_and(|(wait, _)| asked.elapsed() >= wait);
+                        server.gave_up.set(gave_up);
+                        let kept = kept_here(key, &server.base, counts, !gave_up);
                         match kept {
                             Some(result) => {
                                 return Ok(Latest {
@@ -1499,7 +1530,7 @@ impl Backend {
                 if retryable(status)
                     && status != 429
                     && offline
-                    && let Some(result) = kept_here(key, &server.base, counts)
+                    && let Some(result) = kept_here(key, &server.base, counts, true)
                 {
                     return Ok(Latest {
                         result: Some(result),
@@ -1532,6 +1563,21 @@ impl Backend {
                     .filter(|result| {
                         result.schema == RESULT_SCHEMA && result.result != Verdict::Skip
                     });
+                // \[ADR 0171\] Whatever asked, the answer is news of this machine's own pass of the
+                // key, if it has one: checked again, or contested (C-171). Never in CI.
+                if !server.in_ci
+                    && let Some(dir) = crate::passes::directory()
+                {
+                    let said = crate::passes::Said {
+                        newest: result.as_ref().map(|result| result.result),
+                        ci_only: newest.ci_only,
+                    };
+                    if let Err(err) =
+                        crate::passes::observed(&dir, key, &server.base, said, asked_at)
+                    {
+                        tracing::debug!("this machine's own pass wasn't updated: {err}");
+                    }
+                }
                 // \[ADR 0142\] `hushrun fetch` keeps the answers, for a sandbox whose network goes
                 // (C-144). Never in CI.
                 if FETCHING.load(std::sync::atomic::Ordering::Relaxed)
@@ -1587,6 +1633,23 @@ impl Backend {
             for_job,
             ..Latest::default()
         })
+    }
+
+    /// Puts `result` in the outbox and returns without sending it (C-171): a skip of a pass the
+    /// server already took, which `hushrun flush`, `hushrun ready` or the stop hook sends. A local
+    /// ledger, CI, and a backend with nothing to send as record it now, as [`Self::record`] does.
+    pub fn enqueue(&self, key: &Digest, result: &RunResult) -> anyhow::Result<()> {
+        let Store::Server(server) = &self.store else {
+            return self.record(key, result);
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return self.record(key, result);
+        }
+        let Some(dir) = crate::outbox::directory() else {
+            return self.record(key, result);
+        };
+        crate::outbox::keep(&dir, key, &server.base, &server.outbox_credential(), result)
+            .map_err(|err| anyhow!("keeping the result to send later: {err}"))
     }
 
     /// Records `result` under `key`.
@@ -1669,10 +1732,15 @@ impl Backend {
                         machine.result_signature(&key.hex(), &body),
                     )
                 });
-                server
+                let sent_at = crate::outbox::now_ms();
+                let answer = server
                     .ledger
                     .json_request_with("POST", path, Some(&body), signature)
-                    .map_err(plain_or_unreachable)
+                    .map_err(plain_or_unreachable)?;
+                if (200..300).contains(&answer.0) {
+                    server.took(key, result, sent_at);
+                }
+                Ok(answer)
             }
         }
     }
@@ -1707,9 +1775,220 @@ impl Backend {
         }
     }
 
+    /// \[ADR 0171\] The pass of `key` this machine recorded on this server with this credential,
+    /// when it skips the key now without a request (C-171): the server took it, has said nothing
+    /// against it since, and was last asked within the window. Never in CI, nor for a backend
+    /// that only reads or carries no credential.
+    pub fn own_pass(&self, key: &Digest) -> Option<RunResult> {
+        let Store::Server(server) = &self.store else {
+            return None;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return None;
+        }
+        let entry = crate::passes::own(
+            &crate::passes::directory()?,
+            key,
+            &server.base,
+            &server.outbox_credential(),
+            crate::outbox::now_ms(),
+            crate::passes::window(),
+        )?;
+        Some(entry.result)
+    }
+
+    /// \[ADR 0171\] Asks the server about `key` when this machine has a pass of its own for it
+    /// that isn't contested, so that the answer checks it again or contests it (C-171): what the
+    /// process a skip leaves behind does.
+    pub fn refresh_own_pass(&self, key: &Digest) {
+        let Store::Server(server) = &self.store else {
+            return;
+        };
+        let trusted = crate::passes::directory()
+            .and_then(|dir| crate::passes::read(&dir, &key.hex(), &server.base))
+            .is_some_and(|entry| {
+                entry.state == crate::passes::State::Trusted
+                    && entry.credential == server.outbox_credential()
+            });
+        if server.in_ci || !trusted {
+            return;
+        }
+        // The lookup itself tells the entry what the server said.
+        if let Err(err) = self.latest(key) {
+            tracing::debug!("this machine's own pass wasn't checked again: {err:#}");
+        }
+    }
+
     /// \[ADR 0142\] Sends what the outbox holds for this server (C-143): a server, outside CI, with
     /// a credential. `None` otherwise, or when another flush is under way.
-    pub fn flush(&self) -> Option<crate::outbox::Flushed> {
+    pub fn flush(&self, check: Check<'_>) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(true, None, check)
+    }
+
+    /// As [`Self::flush`], once a flush under way is done, for [`FLUSH_WAIT`] at most: what
+    /// `hushrun ready` and `hushrun flush` do, since what they say next is about what was sent.
+    pub fn flush_waiting(&self, check: Check<'_>) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(true, Some(FLUSH_WAIT), check)
+    }
+
+    /// As [`Self::flush`], leaving a pending skip where it is (C-171): what `hushrun run` does
+    /// before it decides, so the next check doesn't pay for the last skip's record.
+    pub fn flush_decisions(&self, check: Check<'_>) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(false, None, check)
+    }
+
+    /// \[ADR 0174\] From now on a lookup waits for its answer as long as [`lookup_wait`] says, for
+    /// code another machine may or may not have run the check on (`elsewhere`), a check that
+    /// took `known` ms when it last ran here and a run that has spent `spent`, and is given up
+    /// then, with no retry (C-174). Called when the lookup starts: what decides the wait is read
+    /// then. [`Self::end_lookup_wait`] undoes it.
+    pub fn wait_for_lookup(&self, elsewhere: Elsewhere, known: Option<u64>, spent: Duration) {
+        let Store::Server(server) = &self.store else {
+            return;
+        };
+        let wait = lookup_wait(
+            server.in_ci,
+            elsewhere,
+            known,
+            hushrun_ci::var(LOOKUP_WAIT_VARIABLE).ok().as_deref(),
+            spent,
+        );
+        server.wait.set(wait);
+        server.ledger.wait_at_most(wait.map(|(wait, _)| wait));
+    }
+
+    /// \[ADR 0174\] The lookup is over: requests wait as long as the budget allows again.
+    pub fn end_lookup_wait(&self) {
+        if let Store::Server(server) = &self.store {
+            server.wait.set(None);
+            server.ledger.wait_at_most(None);
+        }
+    }
+
+    /// \[ADR 0174\] How long the last lookup waited before it was given up, and why it waited
+    /// that long, when it was given up.
+    pub fn gave_up_after(&self) -> Option<(Duration, WaitFor)> {
+        match &self.store {
+            Store::Server(server) if server.gave_up.get() => server.wait.get(),
+            _ => None,
+        }
+    }
+
+    /// \[ADR 0173\] Whether a run may end before its result is recorded, leaving it to a flush
+    /// (C-173): a server, outside CI, with a credential, and a result that needs no machine's
+    /// signature or has a key the server already knows, so that nothing a person must be told
+    /// at once (no key, a machine to register) is left to a process that says nothing.
+    pub fn leaves_records(&self) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return false;
+        }
+        match (server.signer(), server.key()) {
+            (Signer::Nobody, _) | (Signer::Agent, Ok(Some(_))) => true,
+            (Signer::Person, Ok(Some(machine))) => server.registered(&machine),
+            _ => false,
+        }
+    }
+
+    /// \[ADR 0173\] Leaves `result` of `key`, with which a run just ended, to a flush (C-173):
+    /// `files` says where its files are when they could have changed under it. Whether it was
+    /// kept; when it wasn't, the run records it itself.
+    pub fn leave(
+        &self,
+        key: &Digest,
+        result: &RunResult,
+        files: Option<crate::outbox::Files>,
+    ) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        let Some(dir) = crate::outbox::directory() else {
+            return false;
+        };
+        match crate::outbox::leave(
+            &dir,
+            key,
+            &server.base,
+            &server.outbox_credential(),
+            result,
+            files,
+        ) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!("the result wasn't left for after the run: {err}");
+                false
+            }
+        }
+    }
+
+    /// \[ADR 0173\] What came of the results earlier runs of `like`'s check left for this server
+    /// (C-173) that nobody was told: each said once, in a line's words.
+    pub fn untold(&self, like: &RunResult) -> Vec<String> {
+        let Store::Server(server) = &self.store else {
+            return Vec::new();
+        };
+        let Some(dir) = crate::outbox::directory() else {
+            return Vec::new();
+        };
+        let mine = |entry: &crate::outbox::Entry| {
+            entry.base == server.base
+                && entry.result.check == like.check
+                && entry.result.command == like.command
+                && entry.result.cwd == like.cwd
+                && entry.result.scope == like.scope
+                && entry.result.repository == like.repository
+        };
+        let org = self.org().unwrap_or_default();
+        crate::outbox::tell(&dir, &mine)
+            .into_iter()
+            .map(|entry| {
+                let ended = match entry.result.result {
+                    Verdict::Pass => "passed",
+                    _ => "failed",
+                };
+                match entry.state {
+                    crate::outbox::State::Dropped => format!(
+                        "its last run here {ended}, but files changed while it ran or right after, so it wasn't recorded. If {} writes files, list them in .gitignore",
+                        like.check
+                    ),
+                    _ => format!(
+                        "its last run here {ended}, and {org} didn't record it: {}",
+                        entry.last_error.unwrap_or_else(|| "it refused the result".into())
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the outbox holds anything a flush for this server would send (C-143): what a run
+    /// looks at before it leaves a flush to a process of its own (C-172).
+    pub fn waits(&self) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return false;
+        }
+        let now = crate::outbox::now_ms();
+        crate::outbox::directory().is_some_and(|dir| {
+            crate::outbox::entries(&dir).iter().any(|entry| {
+                entry.base == server.base
+                    && matches!(
+                        crate::outbox::decide(entry.state, entry.created_at, now, None),
+                        crate::outbox::State::Pending | crate::outbox::State::Ran
+                    )
+            })
+        })
+    }
+
+    fn flush_matching(
+        &self,
+        skips: bool,
+        wait: Option<Duration>,
+        check: Check<'_>,
+    ) -> Option<crate::outbox::Flushed> {
         let Store::Server(server) = &self.store else {
             return None;
         };
@@ -1729,16 +2008,29 @@ impl Backend {
                 );
             };
             let path = format!("v0/results/{}", key.hex());
+            // \[ADR 0060\] What `hushrun ready` reads of a key nothing recorded (C-22) moves
+            // with what comes of the result, as it does when the run records it itself.
+            let pass = entry.result.result == Verdict::Pass;
             match self.post_result(server, &key, &path, &entry.result) {
-                Ok((status, _)) if (200..300).contains(&status) => (Outcome::Accepted, None),
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    if entry.result.result != Verdict::Skip {
+                        let _ = ran_here(&key, Ended::Recorded);
+                    }
+                    (Outcome::Accepted, None)
+                }
                 Ok((status, answer)) if retryable(status) => (
                     Outcome::Unreachable,
                     Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
                 ),
-                Ok((status, answer)) => (
-                    Outcome::Refused,
-                    Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
-                ),
+                Ok((status, answer)) => {
+                    if pass {
+                        let _ = ran_here(&key, Ended::Unrecorded);
+                    }
+                    (
+                        Outcome::Refused,
+                        Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
+                    )
+                }
                 Err(err) if err.downcast_ref::<Unreachable>().is_some() => {
                     (Outcome::Unreachable, Some(format!("{err:#}")))
                 }
@@ -1746,13 +2038,288 @@ impl Backend {
                 Err(err) => (Outcome::Unreachable, Some(format!("{err:#}"))),
             }
         };
-        match crate::outbox::flush(&dir, &server.base, &server.outbox_credential(), &mut send) {
+        // \[ADR 0172\] Several skips go in one request, where the server takes one.
+        let mut send_skips = |entries: &[crate::outbox::Entry]| self.post_skips(server, entries);
+        // \[ADR 0173\] A pass whose files changed is never recorded: `hushrun ready` mustn't ask
+        // for the same run for ever (C-22).
+        let mut check = |entry: &crate::outbox::Entry| {
+            let found = check(entry);
+            if found == crate::outbox::Outcome::Changed
+                && entry.result.result == Verdict::Pass
+                && let Ok(key) = Digest::from_hex(&entry.key)
+            {
+                let _ = ran_here(&key, Ended::Unrecorded);
+            }
+            found
+        };
+        match crate::outbox::flush_with(
+            &dir,
+            &server.base,
+            &server.outbox_credential(),
+            crate::outbox::Sender {
+                skips,
+                wait,
+                check: &mut check,
+                send: &mut send,
+                send_skips: &mut send_skips,
+            },
+        ) {
             Ok(flushed) => flushed,
             Err(err) => {
                 tracing::debug!("flushing the outbox: {err}");
                 None
             }
         }
+    }
+}
+
+/// \[ADR 0174\] The variable that sets how long a run's lookup waits, in milliseconds; 0 waits as
+/// long as the budget allows (L-4).
+pub const LOOKUP_WAIT_VARIABLE: &str = "HUSHRUN_LOOKUP_WAIT_MS";
+
+/// \[ADR 0174\] What a run keeps of its budget for what follows the lookup: starting COMMAND,
+/// keeping the result and leaving.
+pub const AFTER_THE_LOOKUP: Duration = Duration::from_millis(30);
+
+/// \[ADR 0174\] The least a lookup waits, however much of its budget the run has spent.
+pub const LEAST_LOOKUP_WAIT: Duration = Duration::from_millis(10);
+
+/// \[ADR 0174\] The budget of a check this machine never ran, and the least a lookup waits for
+/// code another machine may have run the check on.
+pub const FIRST_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
+
+/// \[ADR 0174\] Whether another machine may hold a pass of the code a run looks up (C-174).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// The scope's files are as a commit holds them, and a remote-tracking ref reaches that
+    /// commit: it was pushed, so CI or another machine may have run the check on it.
+    Possible,
+    /// The scope holds changes no commit has, or a commit no remote has: only this machine has
+    /// the code, and a pass of it is this machine's own or none.
+    Unlikely,
+}
+
+/// \[ADR 0174\] Why a lookup waits as long as it does: what its line says when the answer
+/// doesn't come in time (C-174).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitFor {
+    /// [`LOOKUP_WAIT_VARIABLE`] says how long.
+    Variable,
+    /// This machine never ran the check: nothing says what its 5% is.
+    NeverRanHere,
+    /// The code was pushed: another machine may have passed it.
+    Pushed,
+    /// What is left of the check's budget: 100 ms and a twentieth of its time here.
+    Budget,
+}
+
+impl WaitFor {
+    /// What the line says after the wait, when the answer didn't come within it.
+    pub fn says(self) -> &'static str {
+        match self {
+            WaitFor::Variable => "as HUSHRUN_LOOKUP_WAIT_MS says",
+            WaitFor::NeverRanHere => "as long as a check this machine never ran waits",
+            WaitFor::Pushed => "as long as a check waits on pushed code",
+            WaitFor::Budget => "as long as this check waits on code that isn't pushed",
+        }
+    }
+}
+
+/// \[ADR 0174\] How long a run waits for its lookup's answer before it runs COMMAND (C-174),
+/// and why: the one function that decides it, given what holds when the lookup starts. `None`
+/// is the budget alone (L-4):
+///
+/// - `in_ci`: `None`, whatever else is said;
+/// - `variable`, what [`LOOKUP_WAIT_VARIABLE`] holds, when it is a whole number: that length,
+///   whatever was spent, and 0 is `None`; anything else is no value;
+/// - else what is left, after the `spent` since the run began and [`AFTER_THE_LOOKUP`], of
+///   100 ms and a twentieth of `known`, how long the check took when it last ran here, or of
+///   [`FIRST_LOOKUP_BUDGET`] with no `known`, or of the more of the two when another machine
+///   may have run the check on this code (`elsewhere`); [`LEAST_LOOKUP_WAIT`] at least.
+///
+/// Never more than the run's budget for its requests (L-4).
+pub fn lookup_wait(
+    in_ci: bool,
+    elsewhere: Elsewhere,
+    known: Option<u64>,
+    variable: Option<&str>,
+    spent: Duration,
+) -> Option<(Duration, WaitFor)> {
+    if in_ci {
+        return None;
+    }
+    if let Some(text) = variable.map(str::trim).filter(|v| !v.is_empty()) {
+        match text.parse::<u64>() {
+            Ok(0) => return None,
+            Ok(ms) => {
+                return Some((
+                    Duration::from_millis(ms).min(SERVER_BUDGET),
+                    WaitFor::Variable,
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    let (whole, why) = match (known, elsewhere) {
+        (None, _) => (FIRST_LOOKUP_BUDGET, WaitFor::NeverRanHere),
+        (Some(ms), Elsewhere::Possible) => (
+            (Duration::from_millis(100) + Duration::from_millis(ms / 20)).max(FIRST_LOOKUP_BUDGET),
+            WaitFor::Pushed,
+        ),
+        (Some(ms), Elsewhere::Unlikely) => (
+            Duration::from_millis(100) + Duration::from_millis(ms / 20),
+            WaitFor::Budget,
+        ),
+    };
+    let wait = whole
+        .saturating_sub(spent)
+        .saturating_sub(AFTER_THE_LOOKUP)
+        .max(LEAST_LOOKUP_WAIT)
+        .min(SERVER_BUDGET);
+    Some((wait, why))
+}
+
+/// \[ADR 0174\] Where this machine keeps how long a check took when it last ran here: one small
+/// file a check, `<cache dir>/durations/<id>`, the id over what names the check but its code.
+fn duration_file(like: &RunResult) -> Option<PathBuf> {
+    let name = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        like.check,
+        like.cwd,
+        like.scope,
+        like.repository.as_deref().unwrap_or_default(),
+        like.command.join("\0")
+    );
+    Some(
+        crate::context::cache_dir()?
+            .join("durations")
+            .join(&Digest::of(name.as_bytes()).hex()[..32]),
+    )
+}
+
+/// \[ADR 0174\] How long the check of `like` took when it last ran on this machine, in
+/// milliseconds, when it ran here (C-174).
+pub fn known_duration(like: &RunResult) -> Option<u64> {
+    let text = std::fs::read_to_string(duration_file(like)?).ok()?;
+    text.trim().parse().ok()
+}
+
+/// \[ADR 0174\] Keeps how long `ran`'s check took, whole, for its next run's wait (C-174). It
+/// is a figure to budget by, not a result: the last writer's stands, and one that isn't kept
+/// costs the next run the 1 s of a check never seen.
+pub fn remember_duration(ran: &RunResult) {
+    let Some(path) = duration_file(ran) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let written = std::fs::create_dir_all(dir).and_then(|()| {
+        let temp = crate::outbox::temp_in(dir, "duration");
+        std::fs::write(&temp, format!("{}\n", ran.duration_ms))?;
+        std::fs::rename(&temp, &path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+    });
+    if let Err(err) = written {
+        tracing::debug!("how long the check took wasn't kept: {err}");
+    }
+}
+
+/// \[ADR 0173\] Whether the files of an outbox entry a run left are still the ones the run
+/// started on: what a flush asks before it sends the entry (C-173).
+pub type Check<'a> = &'a mut dyn FnMut(&crate::outbox::Entry) -> crate::outbox::Outcome;
+
+/// How long `hushrun ready` and `hushrun flush` wait for a flush under way: what a process a
+/// run left behind may take (C-172), and a little more.
+pub const FLUSH_WAIT: Duration = Duration::from_secs(35);
+
+/// \[ADR 0172\] The schema of several results sent in one request (C-12).
+pub const BATCH_SCHEMA: &str = "hushrun.results-batch/v0";
+
+/// The most results one such request carries.
+pub const MOST_IN_A_BATCH: usize = 100;
+
+impl Backend {
+    /// \[ADR 0172\] `POST {base}/v0/results:batch` with `entries`' results, each as its own text
+    /// and signed as it would be alone (ADR 0028): what the server made of each, in order.
+    /// `None` when the server has no such request (404, 405), answers anything this can't read,
+    /// or a result can't be signed: each then goes alone, and says why itself.
+    fn post_skips(
+        &self,
+        server: &Server,
+        entries: &[crate::outbox::Entry],
+    ) -> Option<Vec<(crate::outbox::Outcome, Option<String>)>> {
+        use crate::outbox::Outcome;
+        let machine = server.machine().ok()?;
+        let mut found = Vec::with_capacity(entries.len());
+        for chunk in entries.chunks(MOST_IN_A_BATCH) {
+            let mut results = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let body = serde_json::to_vec(&entry.result).ok()?;
+                let mut item = json!({
+                    "key": entry.key,
+                    "body": String::from_utf8(body.clone()).ok()?,
+                });
+                if let Some(machine) = machine {
+                    item["signature"] = json!(machine.result_signature(&entry.key, &body));
+                }
+                results.push(item);
+            }
+            let body =
+                serde_json::to_vec(&json!({"schema": BATCH_SCHEMA, "results": results})).ok()?;
+            let answer =
+                server
+                    .ledger
+                    .json_request_with("POST", "v0/results:batch", Some(&body), None);
+            let (status, answer) = match answer {
+                Ok(answer) => answer,
+                Err(err) => {
+                    // Out of reach: every one that is left waits.
+                    let why = format!("{:#}", plain_or_unreachable(err));
+                    found.resize(entries.len(), (Outcome::Unreachable, Some(why)));
+                    return Some(found);
+                }
+            };
+            if retryable(status) {
+                let why = error_message(&answer).unwrap_or_else(|| format!("{status}"));
+                found.resize(entries.len(), (Outcome::Unreachable, Some(why)));
+                return Some(found);
+            }
+            if status != 200 {
+                // 404 or 405: a server from before it. Anything else is said by each alone.
+                return None;
+            }
+            #[derive(Deserialize)]
+            struct Item {
+                status: u16,
+                #[serde(default)]
+                error: Option<serde_json::Value>,
+            }
+            #[derive(Deserialize)]
+            struct Answer {
+                results: Vec<Item>,
+            }
+            let answer: Answer = serde_json::from_slice(&answer).ok()?;
+            if answer.results.len() != chunk.len() {
+                return None;
+            }
+            for item in answer.results {
+                let why = item
+                    .error
+                    .as_ref()
+                    .and_then(|error| error["message"].as_str())
+                    .map(str::to_string);
+                found.push(match item.status {
+                    200..300 => (Outcome::Accepted, None),
+                    status if retryable(status) => {
+                        (Outcome::Unreachable, why.or(Some(format!("{status}"))))
+                    }
+                    status => (Outcome::Refused, why.or(Some(format!("{status}")))),
+                });
+            }
+        }
+        Some(found)
     }
 }
 
@@ -2257,7 +2824,8 @@ impl Backend {
                 machine.result_signature(&key.hex(), &body),
             )
         });
-        server
+        let sent_at = crate::outbox::now_ms();
+        let answer = server
             .ledger
             .json_request_with(
                 "POST",
@@ -2265,7 +2833,11 @@ impl Backend {
                 Some(&body),
                 signature,
             )
-            .map_err(plain_or_unreachable)
+            .map_err(plain_or_unreachable)?;
+        if (200..300).contains(&answer.0) {
+            server.took(key, result, sent_at);
+        }
+        Ok(answer)
     }
 }
 
@@ -2402,6 +2974,28 @@ impl Server {
         format!("{}: {whose}", self.credential.named())
     }
 
+    /// \[ADR 0171\] The server took `result`, this machine's result of `key`, in answer to a
+    /// request sent at `sent_at`: the one place a pass becomes this machine's own (C-171), and a
+    /// fail contests the one there is. Never in CI.
+    fn took(&self, key: &Digest, result: &RunResult, sent_at: i64) {
+        if self.in_ci {
+            return;
+        }
+        let Some(dir) = crate::passes::directory() else {
+            return;
+        };
+        if let Err(err) = crate::passes::recorded(
+            &dir,
+            key,
+            &self.base,
+            &self.outbox_credential(),
+            result,
+            sent_at,
+        ) {
+            tracing::debug!("this machine's own pass wasn't kept: {err}");
+        }
+    }
+
     fn says_ci(&self) -> bool {
         self.in_ci
             && matches!(
@@ -2470,6 +3064,34 @@ impl Server {
         }
     }
 
+    /// Where an earlier run kept that this machine is registered for `token` in this org, so a
+    /// machine registers once per token and org.
+    fn machine_marker(&self, token: &str) -> Option<PathBuf> {
+        crate::context::cache_dir().map(|dir| {
+            let key = format!("{token}\n{}", self.base);
+            dir.join("machines")
+                .join(&Digest::of(key.as_bytes()).hex()[..32])
+        })
+    }
+
+    /// Whether `machine` signs here with no request first: no token to register it with, the
+    /// sign-in registered it, or an earlier run did, or learned the server has no machines.
+    fn registered(&self, machine: &crate::machine::Machine) -> bool {
+        let Some(token) = self.token.as_deref() else {
+            return true;
+        };
+        let keyid = machine.keyid();
+        if self.signed_in_machine.as_deref() == Some(keyid.as_str()) {
+            return true;
+        }
+        let remembered = self
+            .machine_marker(token)
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        remembered.as_deref().map(str::trim).is_some_and(|line| {
+            line == format!("registered {keyid}") || line == format!("unsupported {keyid}")
+        })
+    }
+
     /// A person's machine, registered for the token in this org: by the sign-in, or now, once,
     /// with `POST {base}/v0/machines`, which a sign-in approved for no org, or for another,
     /// leaves to the first write. A server without machines (404, 405) ignores signatures, so
@@ -2482,27 +3104,10 @@ impl Server {
             return Ok(machine);
         };
         let keyid = machine.keyid();
-        if self.signed_in_machine.as_deref() == Some(keyid.as_str()) {
+        if self.registered(&machine) {
             return Ok(machine);
         }
-        // What an earlier run learned, so a machine registers once per token and org.
-        let marker = crate::context::cache_dir().map(|dir| {
-            let key = format!("{token}\n{}", self.base);
-            dir.join("machines")
-                .join(&Digest::of(key.as_bytes()).hex()[..32])
-        });
-        let remembered = marker
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok());
-        match remembered.as_deref().map(str::trim) {
-            Some(line)
-                if line == format!("registered {keyid}")
-                    || line == format!("unsupported {keyid}") =>
-            {
-                return Ok(machine);
-            }
-            _ => {}
-        }
+        let marker = self.machine_marker(token);
         let body = json!({
             "key": machine.public_key().to_string(),
             "name": crate::machine::name(),
@@ -2739,6 +3344,111 @@ pub fn error_code(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // covers: C-174
+    #[test]
+    fn a_lookup_waits_for_what_is_left_of_the_checks_budget() {
+        use Elsewhere::{Possible, Unlikely};
+        let ms = Duration::from_millis;
+        let wait = |elsewhere, known, variable, spent| {
+            lookup_wait(false, elsewhere, known, variable, spent)
+        };
+        // Code only this machine has, of a check that took 5 s here: 100 ms and a twentieth,
+        // less 30 ms for what follows the lookup.
+        assert_eq!(
+            wait(Unlikely, Some(5000), None, ms(0)),
+            Some((ms(320), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), None, ms(0)),
+            Some((ms(70), WaitFor::Budget))
+        );
+        // Less what the run already spent, the digest for one, and never under 10 ms.
+        assert_eq!(
+            wait(Unlikely, Some(5000), None, ms(80)),
+            Some((ms(240), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), None, ms(65)),
+            Some((ms(10), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), None, ms(500)),
+            Some((ms(10), WaitFor::Budget))
+        );
+        // Never past the run's budget for its requests (L-4).
+        assert_eq!(
+            wait(Unlikely, Some(3_600_000), None, ms(0)),
+            Some((SERVER_BUDGET, WaitFor::Budget))
+        );
+        // A check this machine never ran: a second, wherever the code may have passed.
+        for elsewhere in [Possible, Unlikely] {
+            assert_eq!(
+                wait(elsewhere, None, None, ms(0)),
+                Some((ms(970), WaitFor::NeverRanHere))
+            );
+            assert_eq!(
+                wait(elsewhere, None, None, ms(200)),
+                Some((ms(770), WaitFor::NeverRanHere))
+            );
+        }
+        // Pushed code, which CI or another machine may have passed: a second at least, however
+        // fast the check was here; a long check's budget when that is more.
+        assert_eq!(
+            wait(Possible, Some(200), None, ms(0)),
+            Some((ms(970), WaitFor::Pushed))
+        );
+        assert_eq!(
+            wait(Possible, Some(200), None, ms(100)),
+            Some((ms(870), WaitFor::Pushed))
+        );
+        assert_eq!(
+            wait(Possible, Some(60_000), None, ms(0)),
+            Some((ms(3070), WaitFor::Pushed))
+        );
+        assert_eq!(
+            wait(Possible, Some(0), None, ms(5000)),
+            Some((ms(10), WaitFor::Pushed))
+        );
+        // The variable says another length, whatever was spent and wherever the code may have
+        // passed; 0 is the budget alone; anything else is no value.
+        for elsewhere in [Possible, Unlikely] {
+            assert_eq!(
+                wait(elsewhere, Some(0), Some("400"), ms(300)),
+                Some((ms(400), WaitFor::Variable))
+            );
+            assert_eq!(
+                wait(elsewhere, None, Some(" 400 "), ms(0)),
+                Some((ms(400), WaitFor::Variable))
+            );
+            assert_eq!(wait(elsewhere, None, Some("0"), ms(0)), None);
+            assert_eq!(wait(elsewhere, Some(5000), Some("0"), ms(0)), None);
+            assert_eq!(
+                wait(elsewhere, Some(0), Some("60000"), ms(0)),
+                Some((SERVER_BUDGET, WaitFor::Variable))
+            );
+        }
+        assert_eq!(
+            wait(Unlikely, Some(0), Some("soon"), ms(0)),
+            Some((ms(70), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), Some(""), ms(0)),
+            Some((ms(70), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Possible, Some(0), Some("-5"), ms(0)),
+            Some((ms(970), WaitFor::Pushed))
+        );
+        // In CI a run waits for its answer as L-4 says, whatever else holds.
+        for elsewhere in [Possible, Unlikely] {
+            for known in [None, Some(0), Some(5000)] {
+                for variable in [None, Some("400"), Some("0")] {
+                    assert_eq!(lookup_wait(true, elsewhere, known, variable, ms(0)), None);
+                }
+            }
+        }
+    }
 
     fn pass(provider: Provider, job: Option<&str>) -> RunResult {
         RunResult {

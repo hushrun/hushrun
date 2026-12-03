@@ -455,9 +455,12 @@ fn copilots_setup_step_and_its_sandbox_swap_the_jobs_id_token_for_a_session() {
 fn a_result_the_backend_couldnt_take_waits_skips_here_and_goes_with_the_next_run() {
     let fake = FakeResults::start();
     let r = Repo::new(&fake);
+    // The run does its own work here (C-172): where it leaves a process behind, that process
+    // sends what waited, and the run says nothing of it.
     let vars = [
         ("HUSHRUN_BACKEND", r.backend.as_str()),
         ("HUSHRUN_TOKEN", FakeResults::SESSION_TOKEN),
+        ("HUSHRUN_DETACH", "off"),
     ];
     let unit = ["run", "unit", "--", "git", "--version"];
     // The server fails the record: the result waits on this machine.
@@ -496,21 +499,21 @@ fn a_result_the_backend_couldnt_take_waits_skips_here_and_goes_with_the_next_run
         .filter(|r| r["result"] == "pass")
         .count();
     assert_eq!(passes, 1, "{:?}", fake.recorded());
-    // One file a key and server: `<key>-<server>.json`.
+    // One file a key and server, `<key>-<server>.json`; once the server took the pass it is
+    // this machine's own (C-171), and its entry is gone.
     let key = entries[0]["key"].as_str().unwrap();
-    let file = std::fs::read_dir(&outbox)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&format!("{key}-"))
-        })
-        .unwrap();
-    let entry: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    assert_eq!(entry["state"], "sent");
+    let named = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{key}-"))
+            })
+    };
+    assert!(!named(&outbox));
+    assert!(named(&r.root.join("cache/passes")));
 
     // Nothing waits now; and in CI nothing is kept at all.
     let flush = r.hushrun(&["flush", "--format", "json"], &vars);

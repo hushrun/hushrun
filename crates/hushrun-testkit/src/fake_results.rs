@@ -19,7 +19,7 @@
 //! ([`FakeResults::forget_hints`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use base64::Engine as _;
 use hushrun_attest::SigningKey;
@@ -95,7 +95,25 @@ struct State {
     proxy: bool,
     /// \[ADR 0141\] What `POST {base}/v0/sessions` carried, each: its bearer and its body.
     sessions: Vec<(String, Value)>,
+    /// \[ADR 0172\] It takes several results in one request (`POST {base}/v0/results:batch`).
+    batches: bool,
+    /// How long it waits before each answer, as a server some way off does.
+    delay: Option<std::time::Duration>,
+    /// When each request of `seen` arrived, in the same order.
+    arrived: Vec<std::time::SystemTime>,
+    /// \[ADR 0174\] While set, a lookup's answer waits until the gate opens.
+    held: Option<Arc<Gate>>,
 }
+
+/// What a held lookup waits on: open once the test says so.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+/// The longest a lookup is held, so that a test that never answers it doesn't hang.
+const MOST_HELD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// \[C-38\] One hint the fake keeps, where it is: what `PUT {base}/v0/units/hints/{sha256}` sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +172,25 @@ impl FakeResults {
     pub fn start() -> FakeResults {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
-        let server = Server::start(move |request| handle(&shared, request));
+        let server = Server::start(move |request| {
+            let lookup = request.method == "GET" && request.path.contains("/v0/results");
+            let reply = handle(&shared, request);
+            let held = lookup
+                .then(|| shared.lock().expect("fake results state").held.clone())
+                .flatten();
+            if let Some(gate) = held {
+                let open = gate.open.lock().expect("gate");
+                let _ = gate
+                    .opened
+                    .wait_timeout_while(open, MOST_HELD, |open| !*open)
+                    .expect("gate");
+            }
+            let delay = shared.lock().expect("fake results state").delay;
+            match (delay, reply) {
+                (Some(delay), Reply::Send(response)) => Reply::Later(delay, response),
+                (_, reply) => reply,
+            }
+        });
         FakeResults { server, state }
     }
 
@@ -165,6 +201,34 @@ impl FakeResults {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("fake results state")
+    }
+
+    /// Waits `delay` before each answer from now on, as a server some way off does: what a run
+    /// pays for each request it waits for.
+    pub fn delay(&self, delay: std::time::Duration) {
+        self.state().delay = Some(delay);
+    }
+
+    /// \[ADR 0174\] From now on each lookup (`GET {base}/v0/results…`) is answered only once
+    /// [`FakeResults::answer_lookups`] is called: a server slower than any wait, with no timer for
+    /// a slow machine to lose a race against. What it answers is decided when the request arrives.
+    pub fn hold_lookups(&self) {
+        self.state().held = Some(Arc::new(Gate::default()));
+    }
+
+    /// Answers the lookups held, and from now on each one as it comes.
+    pub fn answer_lookups(&self) {
+        if let Some(gate) = self.state().held.take() {
+            *gate.open.lock().expect("gate") = true;
+            gate.opened.notify_all();
+        }
+    }
+
+    /// When each request so far arrived, in the order of [`FakeResults::requests`]: for tests of
+    /// what a run does before and after a request, by the order of events and never by how long
+    /// they took.
+    pub fn arrivals(&self) -> Vec<std::time::SystemTime> {
+        self.state().arrived.clone()
     }
 
     /// \[ADR 0147\] Holds `events` flakes in the last 30 days for the unit `key` (64 hex), the
@@ -368,6 +432,22 @@ impl FakeResults {
             .unwrap_or_else(|| json!({"state": "on", "generation": 0}))
     }
 
+    /// \[ADR 0172\] From now on it takes `POST {base}/v0/results:batch`, as a server that has the
+    /// request does; until then it answers it 404, as one from before it.
+    pub fn take_batches(&self) {
+        self.state().batches = true;
+    }
+
+    /// Records `result` under `key` (64 hex), the newest there, as another machine would have:
+    /// what a test adds behind a machine's back.
+    pub fn record(&self, key: &str, result: Value) {
+        self.state()
+            .results
+            .entry(key.to_string())
+            .or_default()
+            .push(result);
+    }
+
     /// Every result recorded, oldest first for each key.
     pub fn recorded(&self) -> Vec<Value> {
         self.state().results.values().flatten().cloned().collect()
@@ -461,6 +541,7 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
         authorization: bearer.clone(),
     });
     state.raw.push(request.clone());
+    state.arrived.push(std::time::SystemTime::now());
     let Some(path) = below else {
         return error(404, "not_found", "no such org");
     };
@@ -555,6 +636,54 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
                 "backend": format!("/o/{}", FakeResults::ORG),
             }),
         ));
+    }
+    // \[ADR 0172\] Several results in one request: each is its own text, signed as it would be
+    // alone, recorded or refused on its own, and answered in order.
+    if request.method == "POST" && path == "v0/results:batch" && state.batches {
+        let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+            return error(400, "invalid", "not a batch of results");
+        };
+        let items = body["results"].as_array().cloned().unwrap_or_default();
+        if body["schema"] != "hushrun.results-batch/v0" || items.is_empty() || items.len() > 100 {
+            return error(400, "invalid", "a batch is 1 to 100 results");
+        }
+        let mut answers = Vec::new();
+        for item in items {
+            let (Some(key), Some(text)) = (item["key"].as_str(), item["body"].as_str()) else {
+                answers.push(
+                    json!({"status": 400, "error": {"code": "invalid", "message": "not a result"}}),
+                );
+                continue;
+            };
+            if let Some(agent) = agent {
+                let alone = Request {
+                    body: text.as_bytes().to_vec(),
+                    headers: item["signature"]
+                        .as_str()
+                        .map(|s| vec![("hushrun-signature".to_string(), s.to_string())])
+                        .unwrap_or_default(),
+                    ..request.clone()
+                };
+                if agent_refusal(&agent, key, &alone).is_some() {
+                    answers.push(json!({"status": 401, "error": {"code": "machine_unknown", "message": "no machine of the agent's"}}));
+                    continue;
+                }
+            }
+            match serde_json::from_str::<Value>(text) {
+                Ok(result) if hex64(key) => {
+                    let kept = state.results.entry(key.to_string()).or_default();
+                    // The same caller's result of the same key and body is taken once.
+                    if kept.contains(&result) {
+                        answers.push(json!({"status": 201, "duplicate": true}));
+                    } else {
+                        kept.push(result);
+                        answers.push(json!({"status": 201}));
+                    }
+                }
+                _ => answers.push(json!({"status": 400, "error": {"code": "invalid", "message": "not a run result"}})),
+            }
+        }
+        return Reply::Send(Response::json(200, &json!({"results": answers})));
     }
     let key = path.strip_prefix("v0/results/").map(str::to_string);
     match (request.method.as_str(), path.as_str(), key) {

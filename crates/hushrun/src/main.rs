@@ -173,7 +173,7 @@ fn run(cli: &Cli) -> ExitCode {
         // C-17: results' identity and agent tokens need no hushrun.yaml.
         Command::Whoami => cmd::whoami::run(&cli.global),
         // C-143: the outbox needs no hushrun.yaml.
-        Command::Flush => cmd::flush::run(&cli.global),
+        Command::Flush(args) => cmd::flush::run(&cli.global, args),
         Command::Fetch(args) => cmd::flush::fetch(&cli.global, args),
         Command::Token(command) => cmd::token::run(&cli.global, command),
         // C-20: updating needs no hushrun.yaml either.
@@ -214,7 +214,7 @@ fn run(cli: &Cli) -> ExitCode {
             | Command::Login(_)
             | Command::Logout(_)
             | Command::Whoami
-            | Command::Flush
+            | Command::Flush(_)
             | Command::Fetch(_)
             | Command::Token(_)
             | Command::Update

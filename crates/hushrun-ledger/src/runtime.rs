@@ -17,6 +17,9 @@ pub(crate) const READ_CONCURRENCY: usize = 16;
 pub(crate) struct Io {
     runtime: tokio::runtime::Runtime,
     budget: Option<Budget>,
+    /// The most the next requests wait for their answers, when something set it: a caller that
+    /// would rather go on without an answer than wait for it.
+    wait: Mutex<Option<Duration>>,
     /// What to call the ledger in messages, such as `https://hushrun.example/l/acme/back`.
     name: String,
 }
@@ -71,6 +74,7 @@ impl Io {
         Ok(Io {
             runtime,
             budget: budget.map(Budget::new),
+            wait: Mutex::new(None),
             name: name.into(),
         })
     }
@@ -80,19 +84,47 @@ impl Io {
         &self,
         op: impl Future<Output = Result<T, LedgerError>>,
     ) -> Result<T, LedgerError> {
+        let wait = *self.wait.lock().expect("wait lock");
         let Some(budget) = &self.budget else {
-            return self.runtime.block_on(op);
+            let Some(wait) = wait else {
+                return self.runtime.block_on(op);
+            };
+            return self
+                .runtime
+                .block_on(async { tokio::time::timeout(wait, op).await })
+                .unwrap_or_else(|_| Err(self.waited(wait)));
         };
         let remaining = budget.remaining();
         if remaining.is_zero() {
             return Err(self.out_of_budget(budget));
         }
+        let within = wait.map_or(remaining, |wait| wait.min(remaining));
         let started = Instant::now();
         let result = self
             .runtime
-            .block_on(async { tokio::time::timeout(remaining, op).await });
+            .block_on(async { tokio::time::timeout(within, op).await });
         budget.spend(started.elapsed());
-        result.unwrap_or_else(|_| Err(self.out_of_budget(budget)))
+        result.unwrap_or_else(|_| {
+            Err(match wait {
+                Some(wait) if wait < remaining => self.waited(wait),
+                _ => self.out_of_budget(budget),
+            })
+        })
+    }
+
+    /// From now on a request's answer is waited for `wait` at most, within the budget; `None`
+    /// is the budget alone again. A request that isn't answered in time is given up, with no
+    /// retry.
+    pub(crate) fn wait_at_most(&self, wait: Option<Duration>) {
+        *self.wait.lock().expect("wait lock") = wait;
+    }
+
+    fn waited(&self, wait: Duration) -> LedgerError {
+        LedgerError::Unavailable(format!(
+            "{}: no answer within {} ms",
+            self.name,
+            wait.as_millis()
+        ))
     }
 
     /// What is left of the budget, measured when the current [`run`](Io::run) started; `None`

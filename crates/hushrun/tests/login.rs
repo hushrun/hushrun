@@ -1227,6 +1227,8 @@ fn an_unreachable_backend_just_runs() {
     let run = ran(cmd, UNIT);
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(run.stdout.contains("git version"));
+    // The suite's runs wait for a lookup as long as L-4 allows (`.cargo/config.toml`, C-174), so
+    // the run says what went wrong, not that it gave up waiting.
     assert!(
         run.stderr
             .contains("unit running: can't read earlier results"),

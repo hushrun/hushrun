@@ -317,7 +317,7 @@ pub fn evaluate(global: &GlobalOpts, target: &Target<'_>) -> Result<Report, Fail
         Snapshot::Worktree => true,
         _ => target.flag.is_none() && !uncommitted(&root),
     };
-    in_place |= runs(&content, branch.as_deref(), files_here, &mut report);
+    in_place |= runs(global, &content, branch.as_deref(), files_here, &mut report);
     let ready = report.missing().next().is_none();
     report.ready = ready;
     if in_place && target.snapshot != Snapshot::Worktree {
@@ -576,7 +576,13 @@ fn scoped(content: &Content, name: Option<&str>) -> Result<Scoped, String> {
 
 /// How the `hushrun run`s of package.json's scripts and of CI's files stand. Whether there is a
 /// command to run.
-fn runs(content: &Content, branch: Option<&str>, files_here: bool, report: &mut Report) -> bool {
+fn runs(
+    global: &GlobalOpts,
+    content: &Content,
+    branch: Option<&str>,
+    files_here: bool,
+    report: &mut Report,
+) -> bool {
     let root = content.vcs.root();
     let read = |path: &str| {
         content
@@ -643,7 +649,7 @@ fn runs(content: &Content, branch: Option<&str>, files_here: bool, report: &mut 
     let backend = match Backend::select(Some(root)) {
         Ok(Selection::On(backend)) => {
             // \[ADR 0142\] What waited while the backend was out of reach (C-143).
-            let _ = backend.flush();
+            let _ = backend.flush_waiting(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry));
             backend
         }
         Ok(Selection::Off(off)) => {

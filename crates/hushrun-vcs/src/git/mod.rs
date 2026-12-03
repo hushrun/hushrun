@@ -163,6 +163,7 @@ impl Git {
             reference,
             tree: Some(tree),
             object_format: Some(self.object_format.clone()),
+            head_tree: None,
         })
     }
 
@@ -235,7 +236,7 @@ impl Vcs for Git {
                     object_format: Some(self.object_format.clone()),
                     ..Revision::default()
                 });
-                revision.tree = Some(tree);
+                revision.head_tree = revision.tree.replace(tree);
                 revision
             }
         };

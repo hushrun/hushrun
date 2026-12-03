@@ -178,6 +178,9 @@ impl Repo {
         }
         // What the developer's shell exports never reaches a runner a test starts.
         hushrun_testkit::env::Hermetic::hermetic(cmd);
+        // These tests read the skip the run recorded (C-25). Outside CI a run leaves that
+        // record for a process behind (C-172); off records it before the run returns.
+        cmd.env("HUSHRUN_DETACH", "off");
     }
 
     fn hushrun(&self, args: &[&str]) -> Output {

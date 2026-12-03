@@ -258,6 +258,14 @@ impl HttpLedger {
         })
     }
 
+    /// From now on each request's answer is waited for `wait` at most, within the budget (L-4),
+    /// and a request not answered by then is given up, with no retry; `None` is the budget alone
+    /// again. For a caller that goes on without an answer rather than wait for one, as `hushrun
+    /// run` does for its lookup (C-174).
+    pub fn wait_at_most(&self, wait: Option<Duration>) {
+        self.io.wait_at_most(wait);
+    }
+
     /// `GET {base}`: the protocol, the ledger's URL and its repository.
     pub fn info(&self) -> Result<LedgerInfo, LedgerError> {
         self.io.run(async {

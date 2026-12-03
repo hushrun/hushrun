@@ -6,6 +6,15 @@ xtask = "run --quiet --package xtask --"
 # tests clear the environment, and set what they need.
 [env]
 HUSHRUN_NO_UPDATE_CHECK = "1"
+# [ADR 0172] A test reads what a run recorded as soon as the run returns, so a run a test starts
+# does all of its work itself, as CI's do. The tests of what a run leaves to a process of its own
+# say so themselves (`HUSHRUN_DETACH=on`, crates/hushrun/tests/never_slower.rs).
+HUSHRUN_DETACH = "off"
+# [ADR 0174] A test's assertion about what a lookup answered must not depend on how fast the
+# machine is, so a run a test starts waits for its lookup as long as L-4 allows, as before the
+# deadline. The tests of the deadline set `HUSHRUN_LOOKUP_WAIT_MS` themselves, empty for the rule
+# (crates/hushrun/tests/never_slower.rs).
+HUSHRUN_LOOKUP_WAIT_MS = "0"
 
 # [ADR 0076] mimalloc's C code writes the compiler's __DATE__ and __TIME__ into its library
 # (libmimalloc-sys, options.c), so that library differed in every build, and nothing that links

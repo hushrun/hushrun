@@ -94,9 +94,13 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
     };
     let backend = match Backend::select(build_repo.as_ref().map(|repo| repo.root.as_path())) {
         Ok(Selection::On(backend)) => {
-            // \[ADR 0142\] What waited while the backend was out of reach goes first (C-143).
+            // \[ADR 0142\] What waited while the backend was out of reach goes first (C-143);
+            // \[ADR 0172\] where a run leaves work behind, it goes after the run instead, so
+            // that nothing is sent between a person and COMMAND (C-172).
             if Env::from_process().get(variants::INSIDE_A_RUN).is_none()
-                && let Some(flushed) = backend.flush()
+                && crate::detach::mode() == crate::detach::Mode::Synchronous
+                && let Some(flushed) =
+                    backend.flush_decisions(&mut |entry| as_it_ran(global, entry))
                 && flushed.sent > 0
             {
                 say.line(format_args!(
@@ -125,6 +129,11 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             None
         }
     };
+    // \[ADR 0172\] Whether anything waited in the outbox before this run: what the run itself
+    // keeps there because the server is out of reach isn't worth a try a moment later.
+    let waited = crate::detach::mode() == crate::detach::Mode::Detached
+        && Env::from_process().get(variants::INSIDE_A_RUN).is_none()
+        && backend.as_ref().is_some_and(Backend::waits);
     if let Some(base) = backend.as_ref().and_then(Backend::withheld_token) {
         say.line(format_args!(
             "HUSHRUN_TOKEN isn't sent to {base}: it goes only to the backend HUSHRUN_BACKEND names, and an agent token (hra_…) to hushrun's host, {}",
@@ -182,6 +191,10 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
         &reader_paths,
         invoked,
     );
+    // \[ADR 0172\] What waits in the outbox goes now, with a process of its own (C-172).
+    if waited {
+        crate::detach::start(global, &[]);
+    }
     // \[ADR 0067\] This machine's directory forgets what is 30 days old, once the run is over.
     if let Some(backend) = backend.as_ref() {
         backend.sweep(now(global));
@@ -308,6 +321,13 @@ fn skip_or_run(
     if let (Some(code), Some(backend)) = (code, backend) {
         // B-31: a token's lookup from CI names the repository the run is of.
         backend.names_repository(code.repository_here().as_deref());
+        // \[ADR 0173\] What came of this check's last runs here, which ended before their
+        // results were recorded, when nobody was told yet (C-173).
+        if !inside_run() && crate::detach::mode() == crate::detach::Mode::Detached {
+            for line in backend.untold(&like(code, check, command, global)) {
+                say.line(format_args!("{check}: {line}"));
+            }
+        }
         // \[ADR 0049\] The newest result that counts in this job, and this variant (C-10).
         let variant = code.variant.as_ref().map(|variant| variant.key.as_str());
         if args.force {
@@ -330,7 +350,41 @@ fn skip_or_run(
             let found = counting(backend, &code.key, job.as_deref(), None);
             anyway = passed(found.as_ref()).then_some(rule);
         } else {
-            let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
+            // \[ADR 0171\] A pass this machine recorded for this key, which the server has said
+            // nothing against a short while ago, skips with no request (C-171); never in CI.
+            let own = backend
+                .own_pass(&code.key)
+                .filter(|pass| reports_read.is_none() && pass.counts_in(job.as_deref(), variant));
+            let own_pass = own.is_some();
+            let mut gave_up = None;
+            let latest = match own {
+                Some(pass) => Ok(results::Latest {
+                    result: Some(pass),
+                    ..results::Latest::default()
+                }),
+                None => {
+                    // \[ADR 0174\] A run waits for its answer only as long as its budget:
+                    // past that it runs COMMAND, and the answer isn't acted on (C-174).
+                    // Code that was pushed may have passed elsewhere, and then the answer is
+                    // what skips it: it waits longer.
+                    let like = like(code, check, command, global);
+                    let elsewhere = match &code.committed {
+                        Some(commit) if on_a_remote(&code.root, commit) => {
+                            results::Elsewhere::Possible
+                        }
+                        _ => results::Elsewhere::Unlikely,
+                    };
+                    backend.wait_for_lookup(
+                        elsewhere,
+                        results::known_duration(&like),
+                        invoked.elapsed(),
+                    );
+                    let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
+                    gave_up = latest.is_err().then(|| backend.gave_up_after()).flatten();
+                    backend.end_lookup_wait();
+                    latest
+                }
+            };
             // C-12: the repository lets CI skip only on passes CI recorded.
             let ci_only = match &latest {
                 Ok(latest) if latest.ci_only => "; skipped only on CI's passes",
@@ -382,8 +436,17 @@ fn skip_or_run(
                     };
                     let when = ago(now(global).millis_since(last.finished_at()));
                     // \[ADR 0048\] What the pass's reports said, which the skip stands in for.
+                    // \[ADR 0171\] Which kind of skip it was: the server wasn't asked.
+                    let unasked = if own_pass {
+                        format!(
+                            "; skipped on this machine's own pass, without asking {}",
+                            backend.org().unwrap_or_default()
+                        )
+                    } else {
+                        String::new()
+                    };
                     say.line(format_args!(
-                        "{check} skipped: this exact code passed{place} {when} (saves {}){}{ci_only}",
+                        "{check} skipped: this exact code passed{place} {when} (saves {}){}{ci_only}{unasked}",
                         took(last.duration_ms),
                         said(last.reports.as_ref()),
                     ));
@@ -407,6 +470,29 @@ fn skip_or_run(
                         last.reports.clone(),
                         None,
                     );
+                    // \[ADR 0171\] The skip's record waits, and this run doesn't send it, where a
+                    // process left behind or a hosted sandbox's stop hook will (C-171, C-172).
+                    // The server is asked after the skip, by that process where one may be left:
+                    // a newer fail there contests the pass, and the next run asks.
+                    if crate::detach::holds_the_skip() {
+                        match backend.enqueue(&code.key, &skip) {
+                            Ok(()) => {
+                                let refresh = if own_pass {
+                                    vec![code.key.hex()]
+                                } else {
+                                    Vec::new()
+                                };
+                                crate::detach::start(global, &refresh);
+                                return ExitCode::SUCCESS;
+                            }
+                            Err(err) => {
+                                tracing::debug!("the skip wasn't kept to send later: {err:#}");
+                            }
+                        }
+                    }
+                    if own_pass {
+                        crate::detach::start(global, &[code.key.hex()]);
+                    }
                     if let Err(err) = backend.record(&code.key, &skip) {
                         // Without a machine to sign with, nothing this person or agent runs is
                         // recorded: worth one line (ADR 0028).
@@ -439,9 +525,18 @@ fn skip_or_run(
                         backend.org().unwrap_or_default(),
                         backend.credential().map_or("the token", |c| c.named()),
                     )),
-                    _ => say.line(format_args!(
-                        "{check} running: can't read earlier results ({err})"
-                    )),
+                    _ => match gave_up {
+                        // \[ADR 0174\] Not out of reach: slower than this run waits, and why.
+                        Some((wait, why)) => say.line(format_args!(
+                            "{check} running: {} didn't answer within {}, {}",
+                            backend.org().unwrap_or_default(),
+                            took_ms(wait),
+                            why.says(),
+                        )),
+                        None => say.line(format_args!(
+                            "{check} running: can't read earlier results ({err})"
+                        )),
+                    },
                 },
             }
         }
@@ -656,6 +751,10 @@ fn skip_or_run(
         write_outputs(&runner, verdict, None);
         return ExitCode::from(exit);
     };
+    // \[ADR 0174\] How long it took here, for its next run's wait (C-174).
+    let mut ran = like(code, check, command, global);
+    ran.duration_ms = duration_ms;
+    results::remember_duration(&ran);
     // \[ADR 0060\] A failure here outranks an earlier pass here that nothing recorded (C-22),
     // whatever becomes of its own record.
     if verdict == Verdict::Fail {
@@ -793,6 +892,49 @@ fn skip_or_run(
                 .map(|unit| (unit.clone(), hushrun_core::units::State::NotRun))
                 .collect(),
         };
+    }
+    // \[ADR 0173\] Where a run leaves work behind, a plain check's run ends here: its result is
+    // kept whole, in one file, and a process of its own sees that the files didn't change and
+    // records it (C-173). A check with a rule to measure, test files to observe or a build to
+    // close does that work itself, as before, and so does CI.
+    if crate::detach::mode() == crate::detach::Mode::Detached
+        && code.rule.is_none()
+        && session.is_none()
+        && observed.is_none()
+        && build.session.is_none()
+        && backend.leaves_records()
+    {
+        let result = code.result(
+            check,
+            command,
+            verdict,
+            status.code(),
+            started_at,
+            duration_ms,
+            None,
+            BTreeMap::new(),
+            reports.clone(),
+            anyway,
+        );
+        let files = code.live.then(|| crate::outbox::Files {
+            dir: dir.to_path_buf(),
+            scopes: (args.content.scopes.scopes.iter())
+                .map(|scope| scope.to_string())
+                .collect(),
+            config: global.config.clone(),
+            config_ref: global.config_ref.clone(),
+        });
+        if backend.leave(&code.key, &result, files) {
+            crate::detach::start(global, &[]);
+            if verdict == Verdict::Pass {
+                say.line(format_args!(
+                    "{outcome}; it is recorded after this run, and then it won't run again on this code{flaky}"
+                ));
+            } else {
+                say.line(format_args!("{outcome}{flaky}"));
+            }
+            return ExitCode::from(exit);
+        }
     }
     // B-20: COMMAND starts no more: what its compiles came to, whatever its exit codes. A run
     // that returned before here said it when it returned (`BuildRun`'s drop).
@@ -1125,6 +1267,50 @@ fn tracked_files_are(root: &Path, commit: &str) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// \[ADR 0174\] Whether a remote-tracking ref of the checkout at `root` reaches `commit`: it was
+/// pushed, or came from a remote, so CI or another machine may have run checks on it (C-174).
+/// A commit found so is kept in `<cache dir>/pushed`, written whole, and the next run of the
+/// same commit asks git nothing; one not found is asked again, since a push may come between.
+fn on_a_remote(root: &Path, commit: &str) -> bool {
+    let kept = crate::context::cache_dir().map(|dir| dir.join("pushed"));
+    if kept
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|text| text.trim() == commit)
+    {
+        return true;
+    }
+    let found = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            commit,
+            "refs/remotes/",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty());
+    if found && let Some(path) = kept {
+        let written = path.parent().map_or(Ok(()), |dir| {
+            std::fs::create_dir_all(dir)?;
+            let temp = crate::outbox::temp_in(dir, "pushed");
+            std::fs::write(&temp, format!("{commit}\n"))?;
+            std::fs::rename(&temp, &path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp);
+            })
+        });
+        if let Err(err) = written {
+            tracing::debug!("that the commit is on a remote wasn't kept: {err}");
+        }
+    }
+    found
 }
 
 /// B-2, B-20: a run's build session, begun once before COMMAND first starts. Every start of
@@ -1657,6 +1843,9 @@ struct Code {
     root: PathBuf,
     cwd: String,
     revision: Option<String>,
+    /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's: where
+    /// another machine may have run the check on them (C-174).
+    committed: Option<String>,
     /// `host/owner/name`, when hushrun.yaml or the `origin` remote says.
     repository: Option<String>,
     /// Whether the files can change under the command: they can in the worktree, not at a
@@ -1740,6 +1929,7 @@ impl Code {
             root: current.root,
             cwd,
             revision: current.revision,
+            committed: current.committed,
             repository: current.repository,
             live: args.content.rev.is_none() && args.content.digest.is_none(),
             invoked_by,
@@ -1872,6 +2062,71 @@ impl Code {
         let (content, subject) = content_now(global, args)?;
         let external = content.external(&subject.scope)?;
         Ok(subject.digest == self.digest && external == self.external)
+    }
+}
+
+/// What names this run's check but its code, as a result of it would: for what this machine
+/// keeps by check (C-173, C-174).
+fn like(code: &Code, check: &CheckName, command: &[String], global: &GlobalOpts) -> RunResult {
+    code.result(
+        check,
+        command,
+        Verdict::Skip,
+        None,
+        now(global),
+        0,
+        None,
+        BTreeMap::new(),
+        None,
+        None,
+    )
+}
+
+/// A wait, as a line says it: `150 ms`, `1.2s`.
+fn took_ms(wait: std::time::Duration) -> String {
+    match wait.as_millis() {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms => format!("{:.1}s", ms as f64 / 1000.0),
+    }
+}
+
+/// \[ADR 0173\] Whether the files of `entry`, a result a run left in the outbox, are still the
+/// ones that run started on (C-173): the scope's digest and what it declares outside the
+/// repository, read again where the run was, as [`Code::unchanged`] reads them. Whatever keeps
+/// them from being read is a change: a result that can't be shown to be for this code is
+/// dropped, which costs a run.
+pub(crate) fn as_it_ran(
+    global: &GlobalOpts,
+    entry: &crate::outbox::Entry,
+) -> crate::outbox::Outcome {
+    use crate::outbox::Outcome;
+    let Some(files) = &entry.files else {
+        return Outcome::Changed;
+    };
+    let mut global = global.clone();
+    global.repo = Some(files.dir.clone());
+    global.config.clone_from(&files.config);
+    global.config_ref.clone_from(&files.config_ref);
+    let read = || -> anyhow::Result<bool> {
+        let scopes = crate::cli::ScopeOpts {
+            scopes: (files.scopes.iter())
+                .map(|scope| ScopeName::new(scope.as_str()))
+                .collect::<Result<_, _>>()?,
+            all_scopes: false,
+        };
+        let content =
+            Content::open(&global, Source::Repo(Snapshot::Worktree)).map_err(|f| f.error)?;
+        let subject = content.subject(&scopes, None).map_err(|f| f.error)?;
+        let external = content.external(&subject.scope)?;
+        Ok(subject.digest == entry.result.digest && external == entry.result.external)
+    };
+    match read() {
+        Ok(true) => Outcome::Unchanged,
+        Ok(false) => Outcome::Changed,
+        Err(err) => {
+            tracing::debug!("{}: its files can't be read again: {err:#}", entry.key);
+            Outcome::Changed
+        }
     }
 }
 
@@ -2187,6 +2442,8 @@ struct Current {
     external: Vec<ExternalInput>,
     root: PathBuf,
     revision: Option<String>,
+    /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's.
+    committed: Option<String>,
     repository: Option<String>,
     /// `hushrun.yaml` as this content reads it: the file at `--rev`, `--config`'s or
     /// `--config-ref`'s. It alone says the rule, so a key and what a run must meet can't differ.
@@ -2199,6 +2456,13 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
     let (content, subject) = content_now(global, args)?;
     let repository = repository_of(&content);
     let external = content.external(&subject.scope)?;
+    // `--digest` names code by its digest alone: no commit's.
+    let committed = args
+        .content
+        .digest
+        .is_none()
+        .then(|| content.committed(&subject.scope))
+        .flatten();
     Ok(Current {
         scope: subject.scope,
         scopes: content.scopes.clone(),
@@ -2206,6 +2470,7 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
         external,
         root: content.vcs.root().to_path_buf(),
         revision: subject.source.revision,
+        committed,
         repository,
         policy: content.policy,
     })

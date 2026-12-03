@@ -39,10 +39,24 @@ them.
 
 ## Reading hushrun's lines
 
-- `hushrun: test skipped: this exact code passed …` is a pass, with exit code 0.
+- `hushrun: test skipped: this exact code passed …` is a pass, with exit code 0. When it ends
+  `; skipped on this machine's own pass, without asking acme`, hushrun went by the pass this
+  machine recorded a short while ago and didn't ask the backend: still a pass. `hushrun ready`
+  always asks.
+- `hushrun: test passed in 6s; it won't run again on this code`: the pass is recorded.
+  `…; it is recorded after this run, and then it won't run again on this code`: the same, a
+  moment later, by a process the run left behind so that you don't wait for the backend. There
+  is nothing to wait for or to do: `hushrun ready` and `hushrun flush` finish it if it isn't done.
+- `hushrun: test running: acme didn't answer within 70 ms, as long as this check waits on code
+  that isn't pushed`: hushrun didn't wait for the backend and ran the check, as it would have
+  without hushrun. Nothing to do. Code that was pushed waits up to a second for a pass from CI.
 - `hushrun: test failed in 2s (exit 1)` is a real failure, with the check's own output above it.
-- `… files changed while it ran, so it wasn't recorded …`: the check writes files that aren't
-  ignored. Tell the person, and suggest adding them to `.gitignore`.
+- `… files changed while it ran, so it wasn't recorded …`, or, before a check's next run, `test:
+  its last run here passed, but files changed while it ran or right after, so it wasn't
+  recorded …`: the check writes files that aren't ignored. Tell the person, and suggest adding
+  them to `.gitignore`.
+- `test: its last run here passed, and acme didn't record it: …`: the backend refused that
+  result after the run had ended, for the reason it gives. Tell the person.
 - `hushrun: test passed in 6s on linux, go1.25.14; it counts`: this machine meets what
   `counts_from` in `hushrun.yaml` asks of it, and the pass is recorded.
 - `hushrun: test passed in 6s; it won't count: needs go 1.25, this is go1.24.3`: the command really
@@ -223,7 +237,7 @@ say so instead of trying to sign in, which `HUSHRUN_AGENT` refuses anyway.
 - `hushrun login`, `hushrun logout` and `hushrun token` sign in, sign out and make agent tokens:
   they are the person's. Don't run them unless the person asks.
 - `hushrun flush` sends the results that waited on this machine while the backend was out of
-  reach. Run it before you finish. `hushrun fetch` is for a sandbox's setup script: it keeps the
+  reach, and finishes what a run left for after it. Run it before you finish. `hushrun fetch` is for a sandbox's setup script: it keeps the
   newest result of each check, and compiled code, for runs that later have no network.
   `hushrun packages exec -- COMMAND` runs an install or a build with each package manager pointed
   at the repository's baked packages, when the sandbox has a package store; `hushrun packages

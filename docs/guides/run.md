@@ -439,16 +439,61 @@ machine's events count while you are a member of the org, unless the dashboard m
 
 ### What a run costs
 
-A run digests the repository's files before the command, to find a pass, and again after it, to
-record a pass only if the files didn't change under it. Each digest runs `git add -A` and
-`git write-tree` on a copy of the index, about as long as `git status`: some 50 to 100 ms in a
-repository of 800 files on a laptop. So a skip costs about 0.1 s, and a check that runs about
-0.2 s more than the command alone. A backend adds its own round trips: one request to look up,
-and one to record, the skip included. To a server across the internet each is a few tenths of a
-second, which is most of what a skip costs there. Plain and wrapped runs of one check can
-alternate in one target folder: with build reuse off, nothing a run gives the command changes
-what cargo compiles. A check with `tests` gives cargo a target runner, which runs test binaries
-and compiles nothing.
+The aim: a wrapped check takes at most 100 ms and 5% of its own time longer than the command
+alone. When hushrun's own work doesn't fit in that, it steps aside: it runs the command, and
+records afterwards.
+
+A run digests the repository's files before the command, to find a pass: `git add -A` and
+`git write-tree` on a copy of the index, about as long as `git status`, some 50 to 100 ms in a
+repository of a few hundred files on a laptop. That is all a skip costs when the pass is this
+machine's own: outside CI, a pass this machine recorded skips the same code again without asking
+the backend, for 10 minutes after the backend last heard of it, and the line says so:
+
+```
+hushrun: unit skipped: this exact code passed 2 min ago (saves 41s); skipped on this machine's own pass, without asking acme
+```
+
+A process the run leaves behind then asks the backend, so a fail someone else recorded on the
+same code runs the check here next time. `hushrun ready` always asks.
+
+For code this machine hasn't passed, the run asks the backend, and how long it waits for the
+answer depends on whether anyone else can have passed that code. When the scope's files are a
+commit that was pushed (a remote-tracking branch has it), CI or a teammate may have, and the
+answer is what skips the check: the run waits up to a second, or the check's budget when that is
+longer. A check this machine never ran gets a second too. For code only this machine has,
+uncommitted changes in the scope or a commit not pushed yet, a pass is this machine's own or none,
+so the run waits only as long as the check's budget: 100 ms and a twentieth of how long the check
+took last time here. A backend that answers later doesn't hold the command up, and the line says
+why the run waited as long as it did:
+
+```
+hushrun: unit running: acme didn't answer within 180 ms, as long as this check waits on code that isn't pushed
+```
+
+Changes outside the scope, such as a doc the check doesn't read, don't count.
+`HUSHRUN_LOOKUP_WAIT_MS=1000` waits a second whatever the code and the check, and `0` as long as
+hushrun used to; CI always waits as long as that. In a sandbox, `hushrun fetch` in the setup
+script keeps CI's answers on the machine, where they cost nothing.
+
+When the command exits, the run keeps its result in one file and ends:
+
+```
+hushrun: unit passed in 41s; it is recorded after this run, and then it won't run again on this code
+```
+
+The same process left behind digests the files again, to record the pass only if they didn't
+change under the command, and sends it. If it never finishes, the next run, `hushrun ready`,
+`hushrun flush` or an agent's stop hook does. A check that writes files git doesn't ignore is
+told at its next run. A check with `counts_from`, `tests` or build reuse does that work before
+it reports, as do all runs in CI, in a hosted agent's sandbox (`HUSHRUN_DETACH=on` says the
+sandbox keeps a process after the tool call that started it), on Windows and with
+`HUSHRUN_DETACH=off`: there a run costs a second digest and the backend's round trips, a few
+tenths of a second each across the internet.
+
+Plain and wrapped runs of one check can alternate in one target folder: with build reuse off,
+nothing a run gives the command changes what cargo compiles. A check with `tests` gives cargo a
+target runner, which runs test binaries and compiles nothing. `cargo xtask bench-run` in
+hushrun's repository measures all of this against the budget.
 
 ## In CI: GitHub Actions
 

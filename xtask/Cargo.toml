@@ -17,6 +17,8 @@ workspace = true
 anyhow.workspace = true
 # build-replay starts the wrapper's sessions and reads their logs with the engine's own code.
 hushrun-build.workspace = true
+# bench-run times `hushrun run` against the fake results server, with a delay before each answer.
+hushrun-testkit.workspace = true
 serde_json.workspace = true
 # `cargo xtask jars` checks the API jars it fetches, and prints the jars' digests.
 sha2.workspace = true
