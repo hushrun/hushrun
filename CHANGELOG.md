@@ -51,6 +51,16 @@ codes, environment variables, event formats, the ledger layout) are listed first
   `true`, `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
   after a delay and on one that never answers, and fails when a median is over the plain one by
   more than 100 ms and 5%.
+- **Antigravity's Remote Agents are recognised**
+  ([ADR 0186](docs/adr/0186-antigravitys-remote-workspace-above-its-repositories.md), C-140,
+  C-177): `JULES_SESSION_ID` and `ANTIGRAVITY_APP_DATA_DIR`, both set, make a run that
+  platform's sandbox, with no `HUSHRUN_SANDBOX`; one alone doesn't. `hushrun doctor` says
+  `Antigravity Remote Agents: a hosted sandbox, as JULES_SESSION_ID and ANTIGRAVITY_APP_DATA_DIR
+  say; runs are local`.
+- **A command started above its repositories names them** (ADR 0186, C-177): where no git
+  repository is at or above the folder, it looks one and two levels below, as a hosted workspace
+  in `$HOME` clones them, and says `Repositories below: Owner/repo. Run it in one: cd Owner/repo
+  && hushrun ready, or hushrun -C Owner/repo ready`. It goes into none by itself.
 
 ### Fixed
 
