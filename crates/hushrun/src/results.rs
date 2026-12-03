@@ -807,6 +807,12 @@ pub fn lookups_failed() -> bool {
 fn kept_here(key: &Digest, base: &str, counts: &dyn Fn(&RunResult) -> bool) -> Option<RunResult> {
     crate::outbox::directory()
         .and_then(|dir| crate::outbox::local(&dir, key, base, counts))
+        // \[ADR 0171\] A pass the server took from this machine, and has said nothing against.
+        .or_else(|| {
+            let entry = crate::passes::read(&crate::passes::directory()?, &key.hex(), base)?;
+            (entry.state == crate::passes::State::Trusted && counts(&entry.result))
+                .then_some(entry.result)
+        })
         .or_else(|| {
             crate::outbox::fetched_directory()
                 .and_then(|dir| crate::outbox::fetched(&dir, key, base, counts))
@@ -1792,16 +1798,45 @@ impl Backend {
     /// \[ADR 0142\] Sends what the outbox holds for this server (C-143): a server, outside CI, with
     /// a credential. `None` otherwise, or when another flush is under way.
     pub fn flush(&self) -> Option<crate::outbox::Flushed> {
-        self.flush_matching(true)
+        self.flush_matching(true, None)
+    }
+
+    /// As [`Self::flush`], once a flush under way is done, for [`FLUSH_WAIT`] at most: what
+    /// `hushrun ready` and `hushrun flush` do, since what they say next is about what was sent.
+    pub fn flush_waiting(&self) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(true, Some(FLUSH_WAIT))
     }
 
     /// As [`Self::flush`], leaving a pending skip where it is (C-171): what `hushrun run` does
     /// before it decides, so the next check doesn't pay for the last skip's record.
     pub fn flush_decisions(&self) -> Option<crate::outbox::Flushed> {
-        self.flush_matching(false)
+        self.flush_matching(false, None)
     }
 
-    fn flush_matching(&self, skips: bool) -> Option<crate::outbox::Flushed> {
+    /// Whether the outbox holds anything a flush for this server would send (C-143): what a run
+    /// looks at before it leaves a flush to a process of its own (C-172).
+    pub fn waits(&self) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return false;
+        }
+        let now = crate::outbox::now_ms();
+        crate::outbox::directory().is_some_and(|dir| {
+            crate::outbox::entries(&dir).iter().any(|entry| {
+                entry.base == server.base
+                    && crate::outbox::decide(entry.state, entry.created_at, now, None)
+                        == crate::outbox::State::Pending
+            })
+        })
+    }
+
+    fn flush_matching(
+        &self,
+        skips: bool,
+        wait: Option<Duration>,
+    ) -> Option<crate::outbox::Flushed> {
         let Store::Server(server) = &self.store else {
             return None;
         };
@@ -1838,12 +1873,18 @@ impl Backend {
                 Err(err) => (Outcome::Unreachable, Some(format!("{err:#}"))),
             }
         };
-        match crate::outbox::flush_matching(
+        // \[ADR 0172\] Several skips go in one request, where the server takes one.
+        let mut send_skips = |entries: &[crate::outbox::Entry]| self.post_skips(server, entries);
+        match crate::outbox::flush_with(
             &dir,
             &server.base,
             &server.outbox_credential(),
-            skips,
-            &mut send,
+            crate::outbox::Sender {
+                skips,
+                wait,
+                send: &mut send,
+                send_skips: &mut send_skips,
+            },
         ) {
             Ok(flushed) => flushed,
             Err(err) => {
@@ -1851,6 +1892,99 @@ impl Backend {
                 None
             }
         }
+    }
+}
+
+/// How long `hushrun ready` and `hushrun flush` wait for a flush under way: what a process a
+/// run left behind may take (C-172), and a little more.
+pub const FLUSH_WAIT: Duration = Duration::from_secs(35);
+
+/// \[ADR 0172\] The schema of several results sent in one request (C-12).
+pub const BATCH_SCHEMA: &str = "hushrun.results-batch/v0";
+
+/// The most results one such request carries.
+pub const MOST_IN_A_BATCH: usize = 100;
+
+impl Backend {
+    /// \[ADR 0172\] `POST {base}/v0/results:batch` with `entries`' results, each as its own text
+    /// and signed as it would be alone (ADR 0028): what the server made of each, in order.
+    /// `None` when the server has no such request (404, 405), answers anything this can't read,
+    /// or a result can't be signed: each then goes alone, and says why itself.
+    fn post_skips(
+        &self,
+        server: &Server,
+        entries: &[crate::outbox::Entry],
+    ) -> Option<Vec<(crate::outbox::Outcome, Option<String>)>> {
+        use crate::outbox::Outcome;
+        let machine = server.machine().ok()?;
+        let mut found = Vec::with_capacity(entries.len());
+        for chunk in entries.chunks(MOST_IN_A_BATCH) {
+            let mut results = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let body = serde_json::to_vec(&entry.result).ok()?;
+                let mut item = json!({
+                    "key": entry.key,
+                    "body": String::from_utf8(body.clone()).ok()?,
+                });
+                if let Some(machine) = machine {
+                    item["signature"] = json!(machine.result_signature(&entry.key, &body));
+                }
+                results.push(item);
+            }
+            let body =
+                serde_json::to_vec(&json!({"schema": BATCH_SCHEMA, "results": results})).ok()?;
+            let answer =
+                server
+                    .ledger
+                    .json_request_with("POST", "v0/results:batch", Some(&body), None);
+            let (status, answer) = match answer {
+                Ok(answer) => answer,
+                Err(err) => {
+                    // Out of reach: every one that is left waits.
+                    let why = format!("{:#}", plain_or_unreachable(err));
+                    found.resize(entries.len(), (Outcome::Unreachable, Some(why)));
+                    return Some(found);
+                }
+            };
+            if retryable(status) {
+                let why = error_message(&answer).unwrap_or_else(|| format!("{status}"));
+                found.resize(entries.len(), (Outcome::Unreachable, Some(why)));
+                return Some(found);
+            }
+            if status != 200 {
+                // 404 or 405: a server from before it. Anything else is said by each alone.
+                return None;
+            }
+            #[derive(Deserialize)]
+            struct Item {
+                status: u16,
+                #[serde(default)]
+                error: Option<serde_json::Value>,
+            }
+            #[derive(Deserialize)]
+            struct Answer {
+                results: Vec<Item>,
+            }
+            let answer: Answer = serde_json::from_slice(&answer).ok()?;
+            if answer.results.len() != chunk.len() {
+                return None;
+            }
+            for item in answer.results {
+                let why = item
+                    .error
+                    .as_ref()
+                    .and_then(|error| error["message"].as_str())
+                    .map(str::to_string);
+                found.push(match item.status {
+                    200..300 => (Outcome::Accepted, None),
+                    status if retryable(status) => {
+                        (Outcome::Unreachable, why.or(Some(format!("{status}"))))
+                    }
+                    status => (Outcome::Refused, why.or(Some(format!("{status}")))),
+                });
+            }
+        }
+        Some(found)
     }
 }
 

@@ -13,8 +13,10 @@
 //!
 //! `sent`, `refused` and `expired` stay as they are. An entry is written whole, through a
 //! temporary file and a rename, and every read-change-write holds `outbox.lock`, so two runs at
-//! once neither lose an entry nor send one twice; a flush that can't take the lock leaves it to
-//! the run that has it. A newer result of the same key replaces an entry still pending: the server
+//! once never lose an entry. One flush runs at a time, holding `flush.lock`; it takes
+//! `outbox.lock` only to settle an entry, never across a request, and settles one only if it is
+//! still the entry it sent, so a run that keeps a result never waits for a flush, and a flush
+//! that can't take its lock leaves the work to the one that has it. A newer result of the same key replaces an entry still pending: the server
 //! answers the newest anyway. Sending again is safe: the entry's `id` is its body's SHA-256, and
 //! the server keeps one result of a key per body.
 //!
@@ -200,9 +202,9 @@ pub fn write(dir: &Path, entry: &Entry) -> io::Result<()> {
 
 /// Keeps `result` of `key` for `base`, pending, with the lock held: a newer result replaces an
 /// older one still pending, and the same result (same body) is kept once. A skip never replaces
-/// a pass or a fail. One still pending is the result the server has not taken yet (C-171). One
-/// already sent or refused stays the entry a lookup reads while the server is out of reach
-/// (C-143), and keeping the skip fails so the run records it itself.
+/// a pass or a fail. One still pending is the result the server has not taken yet (C-171). A
+/// fail already sent, or a result refused, stays the entry it is (C-143), and keeping the skip
+/// fails so the run records it itself.
 pub fn keep(
     dir: &Path,
     key: &Digest,
@@ -271,7 +273,8 @@ pub fn entries(dir: &Path) -> Vec<Entry> {
 }
 
 /// \[C-143\] A pass or fail of `key` this machine kept for `base`, pending or sent, that counts by
-/// `counts`: what a lookup answers while the server is out of reach.
+/// `counts`: what a lookup answers while the server is out of reach. Never a skip: a skip
+/// answers no lookup (C-10).
 pub fn local(
     dir: &Path,
     key: &Digest,
@@ -283,8 +286,11 @@ pub fn local(
     let state = decide(entry.state, entry.created_at, now, None);
     // A sent entry answers as long as a pending one would: then the server's answer is the one.
     let fresh = now - entry.created_at < KEPT_MS;
-    (fresh && matches!(state, State::Pending | State::Sent) && counts(&entry.result))
-        .then_some(entry.result)
+    (fresh
+        && entry.result.result != crate::results::Verdict::Skip
+        && matches!(state, State::Pending | State::Sent)
+        && counts(&entry.result))
+    .then_some(entry.result)
 }
 
 /// What a flush did.
@@ -296,63 +302,175 @@ pub struct Flushed {
     pub pending: usize,
 }
 
+/// Holds `flush.lock` in `dir` while it lives: one flush at a time. It is another lock than
+/// [`Lock`], which a flush takes only to write an entry, so a run that keeps a result never
+/// waits for a flush's requests.
+pub struct Flushing(#[allow(dead_code)] std::fs::File);
+
+impl Flushing {
+    /// The lock, when no other flush holds it; with `wait`, once the flush that holds it is
+    /// done, for that long at most.
+    pub fn take(dir: &Path, wait: Option<std::time::Duration>) -> io::Result<Option<Flushing>> {
+        std::fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("flush.lock"))?;
+        let until = wait.map(|wait| std::time::Instant::now() + wait);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(Flushing(file))),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if until.is_none_or(|until| std::time::Instant::now() >= until) {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    tracing::debug!("can't lock the outbox's flush: {err}");
+                    return Ok(Some(Flushing(file)));
+                }
+            }
+        }
+    }
+}
+
+/// What a try to send an entry found, and why it didn't go, in the server's words.
+pub type Tried = (Outcome, Option<String>);
+
+/// How a flush goes about it.
+pub struct Sender<'a> {
+    /// Whether pending skips go too: a run that is about to decide leaves them (C-171).
+    pub skips: bool,
+    /// How long to wait for a flush under way before leaving it to that flush: `hushrun ready`
+    /// and `hushrun flush` wait, since what they say next depends on it; a run never does.
+    pub wait: Option<std::time::Duration>,
+    /// Sends one entry, and says what the try found.
+    pub send: &'a mut dyn FnMut(&Entry) -> Tried,
+    /// Sends several skips in one request, and says what the server made of each, in order;
+    /// `None` when the server has no such request, and each then goes alone.
+    pub send_skips: &'a mut dyn FnMut(&[Entry]) -> Option<Vec<Tried>>,
+}
+
+/// Settles `seen` by [`decide`] with what a try to send it found, holding the lock only for
+/// this: the entry is read again, and changed only if it is still the one that was sent (the
+/// same body, state and time), so a newer result kept meanwhile stays as it is. The state before
+/// and after; `None` when the entry is another by now.
+fn settle(
+    dir: &Path,
+    seen: &Entry,
+    tried: Option<(Outcome, Option<String>)>,
+    now: i64,
+) -> io::Result<Option<(State, State)>> {
+    let _lock = Lock::take(dir)?;
+    let Some(mut entry) = read(dir, &seen.key, &seen.base).filter(|entry| {
+        entry.id == seen.id && entry.state == seen.state && entry.created_at == seen.created_at
+    }) else {
+        return Ok(None);
+    };
+    let before = entry.state;
+    let outcome = tried.as_ref().map(|(outcome, _)| *outcome);
+    let state = decide(before, entry.created_at, now, outcome);
+    if let Some((_, why)) = tried {
+        entry.attempts += 1;
+        entry.last_error = why;
+    }
+    if state != before {
+        entry.state = state;
+        entry.settled_at = Some(now);
+    }
+    // A skip the server took answers nothing more, and a pass it took is this machine's own
+    // from then on (C-171), which a lookup out of reach reads: neither stays here. A fail does,
+    // to answer one.
+    if state == State::Sent && entry.result.result != crate::results::Verdict::Fail {
+        std::fs::remove_file(path_of(dir, &entry.key, &entry.base))?;
+    } else if outcome.is_some() || state != before {
+        write(dir, &entry)?;
+    }
+    Ok(Some((before, state)))
+}
+
 /// Sends the entries pending for `base` with `credential`, each with `send`, which says what the
-/// try found; settles each by [`decide`], with the lock held throughout. Entries for another server
-/// or credential stay as they are. `None` when another flush holds the lock.
+/// try found; settles each by [`decide`]. Entries for another server or credential stay as they
+/// are. `None` when another flush holds the lock.
 pub fn flush(
     dir: &Path,
     base: &str,
     credential: &str,
     send: &mut dyn FnMut(&Entry) -> (Outcome, Option<String>),
 ) -> io::Result<Option<Flushed>> {
-    flush_matching(dir, base, credential, true, send)
+    flush_with(
+        dir,
+        base,
+        credential,
+        Sender {
+            skips: true,
+            wait: None,
+            send,
+            send_skips: &mut |_| None,
+        },
+    )
 }
 
-/// As [`flush`], and a pending skip stays pending when `skips` is false: a run that is about to
-/// decide must not wait to record how long the last skip saved (C-171).
-pub fn flush_matching(
+/// As [`flush`], as `sender` says: one flush at a time (`flush.lock`), each entry settled under
+/// `outbox.lock` and never held across a request. Pending skips go last, in one request when the
+/// server takes one.
+pub fn flush_with(
     dir: &Path,
     base: &str,
     credential: &str,
-    skips: bool,
-    send: &mut dyn FnMut(&Entry) -> (Outcome, Option<String>),
+    sender: Sender<'_>,
 ) -> io::Result<Option<Flushed>> {
-    let Some(_lock) = Lock::try_take(dir)? else {
+    let Some(_flushing) = Flushing::take(dir, sender.wait)? else {
         return Ok(None);
     };
     let mut flushed = Flushed::default();
     let now = now_ms();
+    let mut count = |settled: Option<(State, State)>, ours: bool| match settled {
+        Some((before, State::Sent)) if before != State::Sent => flushed.sent += 1,
+        Some((before, State::Refused)) if before != State::Refused => flushed.refused += 1,
+        Some((before, State::Expired)) if before != State::Expired => flushed.expired += 1,
+        // Still pending; or another entry by now, which a newer run kept, pending too.
+        Some((_, State::Pending)) | None if ours => flushed.pending += 1,
+        _ => {}
+    };
     // A server out of reach is out of reach for the rest: the others wait for the next flush.
     let mut down = false;
-    for mut entry in entries(dir) {
-        let before = entry.state;
+    let mut skips = Vec::new();
+    for entry in entries(dir) {
         let ours = entry.base == base && entry.credential == credential;
-        let mut state = decide(entry.state, entry.created_at, now, None);
-        let hold_skip = !skips && entry.result.result == crate::results::Verdict::Skip;
-        if state == State::Pending && ours && !down && !hold_skip {
-            let (outcome, why) = send(&entry);
-            entry.attempts += 1;
-            entry.last_error = why;
-            state = decide(state, entry.created_at, now, Some(outcome));
-            down = outcome == Outcome::Unreachable;
-            if down {
-                entry.state = state;
-                write(dir, &entry)?;
-            }
+        let pending = decide(entry.state, entry.created_at, now, None) == State::Pending;
+        if pending && ours && entry.result.result == crate::results::Verdict::Skip {
+            skips.push(entry);
+            continue;
         }
-        if state != before {
-            entry.state = state;
-            entry.settled_at = Some(now);
-            write(dir, &entry)?;
+        let tried = (pending && ours && !down).then(|| (sender.send)(&entry));
+        down |= matches!(tried, Some((Outcome::Unreachable, _)));
+        count(settle(dir, &entry, tried, now)?, ours);
+    }
+    if !sender.skips || down {
+        for _ in &skips {
+            count(Some((State::Pending, State::Pending)), true);
         }
-        match state {
-            State::Sent if before != State::Sent => flushed.sent += 1,
-            State::Refused if before != State::Refused => flushed.refused += 1,
-            State::Expired if before != State::Expired => flushed.expired += 1,
-            State::Pending if ours => flushed.pending += 1,
-            _ => {}
+    } else {
+        let together = if skips.len() > 1 {
+            (sender.send_skips)(&skips).filter(|found| found.len() == skips.len())
+        } else {
+            None
+        };
+        let mut together = together.map(Vec::into_iter);
+        for entry in &skips {
+            let tried = match together.as_mut() {
+                Some(found) => found.next(),
+                None if down => None,
+                None => Some((sender.send)(entry)),
+            };
+            down |= matches!(tried, Some((Outcome::Unreachable, _)));
+            count(settle(dir, entry, tried, now)?, true);
         }
     }
+    let _lock = Lock::take(dir)?;
     prune(dir, now);
     Ok(Some(flushed))
 }
@@ -450,27 +568,131 @@ mod tests {
         assert_eq!(entry.result.result, crate::results::Verdict::Pass);
 
         let mut tries = 0;
-        let flushed = flush_matching(dir.path(), "https://a/o/acme", "token", false, &mut |_| {
-            tries += 1;
-            (Outcome::Accepted, None)
-        })
+        let flushed = flush_with(
+            dir.path(),
+            "https://a/o/acme",
+            "token",
+            Sender {
+                skips: false,
+                wait: None,
+                send: &mut |_| {
+                    tries += 1;
+                    (Outcome::Accepted, None)
+                },
+                send_skips: &mut |_| None,
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!((tries, flushed.sent), (1, 1));
-        // The sent pass stays the entry a lookup reads. The skip is not kept in its place.
-        let err = keep(dir.path(), &key, "https://a/o/acme", "token", &skip).unwrap_err();
+        // The server took the pass, so its entry is gone, and the skip is kept in its own right.
+        assert!(read(dir.path(), &key.hex(), "https://a/o/acme").is_none());
+        keep(dir.path(), &key, "https://a/o/acme", "token", &skip).unwrap();
+        // A fail the server took stays, to answer a lookup out of reach, and no skip replaces it.
+        let failed_key = Digest::of(b"failed");
+        let mut failed = result();
+        failed.result = crate::results::Verdict::Fail;
+        keep(
+            dir.path(),
+            &failed_key,
+            "https://a/o/acme",
+            "token",
+            &failed,
+        )
+        .unwrap();
+        flush(dir.path(), "https://a/o/acme", "token", &mut |_| {
+            (Outcome::Accepted, None)
+        })
+        .unwrap();
+        let err = keep(dir.path(), &failed_key, "https://a/o/acme", "token", &skip).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        let entry = read(dir.path(), &key.hex(), "https://a/o/acme").unwrap();
+        let entry = read(dir.path(), &failed_key.hex(), "https://a/o/acme").unwrap();
         assert_eq!(entry.state, State::Sent);
-        assert_eq!(entry.result.result, crate::results::Verdict::Pass);
-        tries = 0;
-        let flushed = flush_matching(dir.path(), "https://a/o/acme", "token", false, &mut |_| {
-            tries += 1;
+        assert_eq!(entry.result.result, crate::results::Verdict::Fail);
+    }
+
+    // covers: C-143
+    #[test]
+    fn a_run_keeps_a_result_while_a_flush_is_sending_and_a_newer_result_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let key = Digest::of(b"one");
+        keep(dir.path(), &key, base, "token", &result()).unwrap();
+        let other = Digest::of(b"two");
+        let mut newer = result();
+        newer.duration_ms = 11;
+        // While the flush waits for its answer, a run keeps another key's result, and a newer
+        // result of the key being sent: neither waits for the flush, and the answer about the
+        // older result doesn't settle the newer one.
+        let flushed = flush(dir.path(), base, "token", &mut |entry| {
+            if entry.key == key.hex() {
+                keep(dir.path(), &other, base, "token", &result()).unwrap();
+                keep(dir.path(), &key, base, "token", &newer).unwrap();
+            }
             (Outcome::Accepted, None)
         })
         .unwrap()
         .unwrap();
-        assert_eq!((tries, flushed.sent, flushed.pending), (0, 0, 0));
+        assert_eq!(flushed.pending, 1);
+        let entry = read(dir.path(), &key.hex(), base).unwrap();
+        assert_eq!(
+            (entry.state, entry.result.duration_ms),
+            (State::Pending, 11)
+        );
+        // A second flush at the same time leaves the work to the first.
+        let _held = Flushing::take(dir.path(), None).unwrap().unwrap();
+        assert!(
+            flush(dir.path(), base, "token", &mut |_| (
+                Outcome::Accepted,
+                None
+            ))
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    // covers: C-143
+    #[test]
+    fn a_skip_answers_no_lookup_goes_once_taken_and_several_go_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let mut skip = result();
+        skip.result = crate::results::Verdict::Skip;
+        let keys: Vec<Digest> = (0..3).map(|n| Digest::of(&[n])).collect();
+        for key in &keys {
+            keep(dir.path(), key, base, "token", &skip).unwrap();
+            assert!(local(dir.path(), key, base, &|_| true).is_none());
+        }
+        let fail = Digest::of(b"fail");
+        let mut failed = result();
+        failed.result = crate::results::Verdict::Fail;
+        keep(dir.path(), &fail, base, "token", &failed).unwrap();
+        let (mut alone, mut together) = (0, 0);
+        let flushed = flush_with(
+            dir.path(),
+            base,
+            "token",
+            Sender {
+                skips: true,
+                wait: None,
+                send: &mut |_| {
+                    alone += 1;
+                    (Outcome::Accepted, None)
+                },
+                send_skips: &mut |skips| {
+                    together += skips.len();
+                    Some(vec![(Outcome::Accepted, None); skips.len()])
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((alone, together, flushed.sent), (1, 3, 4));
+        // The skips are gone; the fail stays, to answer a lookup out of reach.
+        let left = entries(dir.path());
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].state, State::Sent);
+        assert!(local(dir.path(), &fail, base, &|_| true).is_some());
     }
 
     // covers: C-143
@@ -518,12 +740,8 @@ mod tests {
         .unwrap();
         assert_eq!(sent, [key.hex()]);
         assert_eq!(flushed.sent, 1);
-        assert_eq!(
-            read(dir.path(), &key.hex(), "https://a/o/acme")
-                .unwrap()
-                .state,
-            State::Sent
-        );
+        // A pass the server took is this machine's own from then on (C-171): its entry goes.
+        assert!(read(dir.path(), &key.hex(), "https://a/o/acme").is_none());
         // Sent once: a later flush doesn't send it again; the other server's entry waits.
         let mut again = 0;
         flush(dir.path(), "https://a/o/acme", "token", &mut |_| {
@@ -538,9 +756,9 @@ mod tests {
                 .state,
             State::Pending
         );
-        // A lookup out of reach answers it.
-        assert!(local(dir.path(), &key, "https://a/o/acme", &|_| true).is_some());
-        assert!(local(dir.path(), &key, "https://b/o/acme", &|_| true).is_none());
+        // A lookup out of reach answers what still waits, for its server only.
+        assert!(local(dir.path(), &other, "https://b/o/acme", &|_| true).is_some());
+        assert!(local(dir.path(), &other, "https://a/o/acme", &|_| true).is_none());
     }
 
     // covers: C-143
@@ -632,7 +850,9 @@ mod tests {
     fn a_settled_entry_and_a_left_temporary_file_go_after_a_while() {
         let dir = tempfile::tempdir().unwrap();
         let key = Digest::of(b"one");
-        keep(dir.path(), &key, "https://a/o/acme", "token", &result()).unwrap();
+        let mut failed = result();
+        failed.result = crate::results::Verdict::Fail;
+        keep(dir.path(), &key, "https://a/o/acme", "token", &failed).unwrap();
         flush(dir.path(), "https://a/o/acme", "token", &mut |_| {
             (Outcome::Accepted, None)
         })

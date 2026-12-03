@@ -94,8 +94,11 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
     };
     let backend = match Backend::select(build_repo.as_ref().map(|repo| repo.root.as_path())) {
         Ok(Selection::On(backend)) => {
-            // \[ADR 0142\] What waited while the backend was out of reach goes first (C-143).
+            // \[ADR 0142\] What waited while the backend was out of reach goes first (C-143);
+            // \[ADR 0172\] where a run leaves work behind, it goes after the run instead, so
+            // that nothing is sent between a person and COMMAND (C-172).
             if Env::from_process().get(variants::INSIDE_A_RUN).is_none()
+                && crate::detach::mode() == crate::detach::Mode::Synchronous
                 && let Some(flushed) = backend.flush_decisions()
                 && flushed.sent > 0
             {
@@ -125,6 +128,11 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             None
         }
     };
+    // \[ADR 0172\] Whether anything waited in the outbox before this run: what the run itself
+    // keeps there because the server is out of reach isn't worth a try a moment later.
+    let waited = crate::detach::mode() == crate::detach::Mode::Detached
+        && Env::from_process().get(variants::INSIDE_A_RUN).is_none()
+        && backend.as_ref().is_some_and(Backend::waits);
     if let Some(base) = backend.as_ref().and_then(Backend::withheld_token) {
         say.line(format_args!(
             "HUSHRUN_TOKEN isn't sent to {base}: it goes only to the backend HUSHRUN_BACKEND names, and an agent token (hra_…) to hushrun's host, {}",
@@ -182,6 +190,10 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
         &reader_paths,
         invoked,
     );
+    // \[ADR 0172\] What waits in the outbox goes now, with a process of its own (C-172).
+    if waited {
+        crate::detach::start(global, &[]);
+    }
     // \[ADR 0067\] This machine's directory forgets what is 30 days old, once the run is over.
     if let Some(backend) = backend.as_ref() {
         backend.sweep(now(global));
@@ -432,10 +444,15 @@ fn skip_or_run(
                     // process left behind or a hosted sandbox's stop hook will (C-171, C-172).
                     // The server is asked after the skip, by that process where one may be left:
                     // a newer fail there contests the pass, and the next run asks.
-                    if own_pass && crate::detach::holds_the_skip() {
+                    if crate::detach::holds_the_skip() {
                         match backend.enqueue(&code.key, &skip) {
                             Ok(()) => {
-                                crate::detach::start(global, &[code.key.hex()]);
+                                let refresh = if own_pass {
+                                    vec![code.key.hex()]
+                                } else {
+                                    Vec::new()
+                                };
+                                crate::detach::start(global, &refresh);
                                 return ExitCode::SUCCESS;
                             }
                             Err(err) => {

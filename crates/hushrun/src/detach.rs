@@ -100,8 +100,13 @@ pub fn mode() -> Mode {
 /// own, so whoever waits for this run doesn't wait for it. Whether it started; a run never fails
 /// for it, since what it would have done waits in the outbox.
 pub fn start(global: &GlobalOpts, refresh: &[String]) -> bool {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if mode() != Mode::Detached {
         return false;
+    }
+    // One a run: what it leaves is in the outbox, which one process sends whole.
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return true;
     }
     let Ok(exe) = std::env::current_exe() else {
         return false;

@@ -31,7 +31,7 @@ pub struct Flushed {
 pub fn send(global: &GlobalOpts) -> Flushed {
     let root = repository_root(global);
     let flushed = match Backend::select(root.as_deref()) {
-        Ok(Selection::On(backend)) => backend.flush(),
+        Ok(Selection::On(backend)) => backend.flush_waiting(),
         _ => None,
     };
     let waiting = crate::outbox::directory()

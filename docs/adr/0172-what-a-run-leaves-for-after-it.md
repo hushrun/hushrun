@@ -32,6 +32,26 @@ costs the agent nothing while it is still working.
 3. **`HUSHRUN_DETACH=off`** keeps the work in the run, a hosted sandbox included, so the skip is
    recorded before the run returns. `on`, `1` and `true` are on; `off`, `0` and `false` are off.
 
+4. **Nothing is sent between a person and COMMAND.** Where a run leaves a process behind, it no
+   longer sends what waited in the outbox before it decides: the process does, after the run,
+   when something waited before the run or the run kept a skip. The run's line `sent <n> results
+   that waited on this machine` is said only where the run still sends them itself.
+5. **A flush has its own lock.** One flush runs at a time, holding `flush.lock`. It takes
+   `outbox.lock` only to settle an entry, never across a request, and settles an entry only if it
+   is still the one it sent. So a run that keeps a result never waits for the process another
+   run left, and a newer result kept during a flush stays pending. `hushrun ready` and `hushrun
+   flush` wait up to 35 s for a flush under way, since what they say next is about what was
+   sent; a run never waits.
+6. **Skips go together.** A flush sends the pending skips last, and more than one in one
+   request, `POST {base}/v0/results:batch`: each result as its own text, signed as it would be
+   alone, answered with the status it would get alone. A server from before it answers 404 or
+   405, and each skip goes alone. The same caller's result of the same key and body is taken
+   once, as before, so a flush that didn't see its answer sends again safely.
+7. **What the server took doesn't stay in the outbox.** A sent skip answers nothing, and a sent
+   pass is this machine's own pass (C-171), which a lookup out of reach now reads: both entries
+   are removed when they settle, so the outbox holds what waits, a refusal, or a fail, and a run
+   reads few files to know whether anything waits.
+
 ## What is given up
 
 A sandbox that never runs the stop hook, `hushrun flush` or `hushrun ready` doesn't record the

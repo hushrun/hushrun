@@ -95,6 +95,8 @@ struct State {
     proxy: bool,
     /// \[ADR 0141\] What `POST {base}/v0/sessions` carried, each: its bearer and its body.
     sessions: Vec<(String, Value)>,
+    /// \[ADR 0172\] It takes several results in one request (`POST {base}/v0/results:batch`).
+    batches: bool,
     /// How long it waits before each answer, as a server some way off does.
     delay: Option<std::time::Duration>,
     /// When each request of `seen` arrived, in the same order.
@@ -392,6 +394,12 @@ impl FakeResults {
             .unwrap_or_else(|| json!({"state": "on", "generation": 0}))
     }
 
+    /// \[ADR 0172\] From now on it takes `POST {base}/v0/results:batch`, as a server that has the
+    /// request does; until then it answers it 404, as one from before it.
+    pub fn take_batches(&self) {
+        self.state().batches = true;
+    }
+
     /// Records `result` under `key` (64 hex), the newest there, as another machine would have:
     /// what a test adds behind a machine's back.
     pub fn record(&self, key: &str, result: Value) {
@@ -590,6 +598,54 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
                 "backend": format!("/o/{}", FakeResults::ORG),
             }),
         ));
+    }
+    // \[ADR 0172\] Several results in one request: each is its own text, signed as it would be
+    // alone, recorded or refused on its own, and answered in order.
+    if request.method == "POST" && path == "v0/results:batch" && state.batches {
+        let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+            return error(400, "invalid", "not a batch of results");
+        };
+        let items = body["results"].as_array().cloned().unwrap_or_default();
+        if body["schema"] != "hushrun.results-batch/v0" || items.is_empty() || items.len() > 100 {
+            return error(400, "invalid", "a batch is 1 to 100 results");
+        }
+        let mut answers = Vec::new();
+        for item in items {
+            let (Some(key), Some(text)) = (item["key"].as_str(), item["body"].as_str()) else {
+                answers.push(
+                    json!({"status": 400, "error": {"code": "invalid", "message": "not a result"}}),
+                );
+                continue;
+            };
+            if let Some(agent) = agent {
+                let alone = Request {
+                    body: text.as_bytes().to_vec(),
+                    headers: item["signature"]
+                        .as_str()
+                        .map(|s| vec![("hushrun-signature".to_string(), s.to_string())])
+                        .unwrap_or_default(),
+                    ..request.clone()
+                };
+                if agent_refusal(&agent, key, &alone).is_some() {
+                    answers.push(json!({"status": 401, "error": {"code": "machine_unknown", "message": "no machine of the agent's"}}));
+                    continue;
+                }
+            }
+            match serde_json::from_str::<Value>(text) {
+                Ok(result) if hex64(key) => {
+                    let kept = state.results.entry(key.to_string()).or_default();
+                    // The same caller's result of the same key and body is taken once.
+                    if kept.contains(&result) {
+                        answers.push(json!({"status": 201, "duplicate": true}));
+                    } else {
+                        kept.push(result);
+                        answers.push(json!({"status": 201}));
+                    }
+                }
+                _ => answers.push(json!({"status": 400, "error": {"code": "invalid", "message": "not a run result"}})),
+            }
+        }
+        return Reply::Send(Response::json(200, &json!({"results": answers})));
     }
     let key = path.strip_prefix("v0/results/").map(str::to_string);
     match (request.method.as_str(), path.as_str(), key) {

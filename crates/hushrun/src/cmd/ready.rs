@@ -643,7 +643,7 @@ fn runs(content: &Content, branch: Option<&str>, files_here: bool, report: &mut 
     let backend = match Backend::select(Some(root)) {
         Ok(Selection::On(backend)) => {
             // \[ADR 0142\] What waited while the backend was out of reach (C-143).
-            let _ = backend.flush();
+            let _ = backend.flush_waiting();
             backend
         }
         Ok(Selection::Off(off)) => {

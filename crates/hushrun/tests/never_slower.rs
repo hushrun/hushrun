@@ -639,3 +639,118 @@ fn a_cursor_cloud_repeat_skips_nineteen_node_checks_and_three_rust_checks_withou
         "3 rust checks took {rust:?} without asking and {rust_asking:?} asking"
     );
 }
+
+/// The entries the outbox holds, as their files have them.
+fn outbox(r: &Repo) -> Vec<Value> {
+    let Ok(dir) = std::fs::read_dir(r.cache().join("outbox")) else {
+        return Vec::new();
+    };
+    dir.filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".json") && !name.starts_with('.')
+        })
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect()
+}
+
+// covers: C-143, C-172
+#[test]
+fn skips_that_waited_go_in_one_request_and_one_by_one_to_a_server_from_before_it() {
+    for batches in [true, false] {
+        let fake = FakeResults::start();
+        if batches {
+            fake.take_batches();
+        }
+        let r = Repo::new(&fake);
+        // A hosted sandbox holds a skip's record for its stop hook's flush (C-171).
+        let cursor = [("CURSOR_AGENT_SOCKET", "/tmp/cursor.sock")];
+        for name in ["lint", "test", "build"] {
+            run_check(&r, name, &cursor);
+        }
+        let seen = fake.requests().len();
+        // One of them is a skip the server answered, the others skips on this machine's pass.
+        let asked = run_check(&r, "lint", &[cursor[0], ("HUSHRUN_OWN_PASS_SECONDS", "0")]);
+        assert!(
+            asked.contains("lint skipped") && !asked.contains("own pass"),
+            "{asked}"
+        );
+        for name in ["test", "build"] {
+            assert!(run_check(&r, name, &cursor).contains("own pass"));
+        }
+        assert_eq!(
+            requests(&fake, seen),
+            ["GET v0/results"],
+            "batches: {batches}"
+        );
+        assert_eq!(outbox(&r).len(), 3, "{:?}", outbox(&r));
+
+        let seen = fake.requests().len();
+        let flushed = r.hushrun(&["flush"], &cursor);
+        assert!(
+            stderr(&flushed).contains("sent 3 results"),
+            "{}",
+            stderr(&flushed)
+        );
+        let sent = requests(&fake, seen);
+        if batches {
+            assert_eq!(sent, ["POST v0/results:batch"]);
+        } else {
+            // 404 to the one request, then each alone.
+            assert_eq!(sent[0], "POST v0/results:batch");
+            assert_eq!(sent[1..], ["POST v0/results"; 3]);
+        }
+        let skips = fake
+            .recorded()
+            .iter()
+            .filter(|r| r["result"] == "skip")
+            .count();
+        assert_eq!(skips, 3, "batches: {batches}: {:?}", fake.recorded());
+        // A skip the server took answers nothing more: its entry is gone.
+        assert!(outbox(&r).is_empty(), "{:?}", outbox(&r));
+        // Sent again by a flush that didn't see the answer, the server takes each once.
+        let again = r.hushrun(&["flush"], &cursor);
+        assert!(stderr(&again).contains("nothing waits to be sent"));
+    }
+}
+
+// covers: C-143, C-172
+#[test]
+fn what_waited_is_sent_after_the_run_where_a_run_leaves_work_behind() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // The server fails the record: the pass waits on this machine.
+    fake.answer("POST", "v0/results", 503, json!({}), 4);
+    let first = r.unit(&[IN_THE_RUN]);
+    assert!(
+        first.contains("the result waits on this machine"),
+        "{first}"
+    );
+    assert!(fake.recorded().is_empty());
+    fake.forget_answers();
+
+    // Another check, where a run leaves work behind: the run sends nothing of what waited
+    // itself, and says nothing of it; the process it leaves sends it.
+    let other = run_check(&r, "lint", &[DETACHED]);
+    assert!(!other.contains("waited on this machine"), "{other}");
+    eventually("the pass that waited was recorded", || {
+        fake.recorded()
+            .iter()
+            .any(|r| r["check"] == "unit" && r["result"] == "pass")
+    });
+    // The server took it, so it is this machine's own pass now, and its entry is gone.
+    let key = fake
+        .recorded_by_key()
+        .into_iter()
+        .find(|(_, r)| r["check"] == "unit")
+        .expect("unit")
+        .0;
+    eventually("the pass is this machine's own", || {
+        r.own_pass(&key).is_some()
+    });
+    eventually("the outbox is empty", || outbox(&r).is_empty());
+    // With the server out of reach, that pass still skips the check (C-143).
+    fake.answer("GET", "v0/results", 503, json!({}), 8);
+    let offline = r.unit(&[IN_THE_RUN, ("HUSHRUN_OWN_PASS_SECONDS", "0")]);
+    assert!(offline.contains("unit skipped"), "{offline}");
+}
