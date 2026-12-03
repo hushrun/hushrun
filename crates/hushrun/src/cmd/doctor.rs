@@ -21,6 +21,7 @@ use crate::context::{Content, Source};
 use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
+mod events;
 pub(crate) mod sandbox;
 mod setup_runs;
 mod toolchains;
@@ -170,34 +171,9 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
         }
     };
     variants(&mut report, &content);
-    let policy = match content.policy() {
-        Ok(policy) => {
-            report.add(
-                "hushrun.yaml",
-                Level::Ok,
-                format!(
-                    "{} scope(s), {}, repository {}",
-                    content.scopes.len(),
-                    match policy.deploy.as_ref().map(|d| d.branch.as_deref()) {
-                        Some(Some(branch)) => format!("deploys from {branch}"),
-                        Some(None) => "deploys".to_string(),
-                        None => "no deploy".to_string(),
-                    },
-                    policy.repository
-                ),
-            );
-            // \[ADR 0062\] What an older file says that this release reads past.
-            for retired in &policy.retired {
-                report.add("hushrun.yaml", Level::Warning, retired.notice(&policy.file));
-            }
-            policy
-        }
-        Err(failure) => {
-            report.add("hushrun.yaml", Level::Error, format!("{:#}", failure.error));
-            return finish(app, report);
-        }
-    };
-    if let Some(repository) = &app.run.repository
+    // A repository that uses `hushrun run` alone needs neither the file nor a server (C-22).
+    let policy = events::policy(&mut report, &content);
+    if let (Some(repository), Some(policy)) = (&app.run.repository, policy)
         && !repository.eq_ignore_ascii_case(&policy.repository)
     {
         report.add(
@@ -211,25 +187,20 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
     }
 
     // The repository's server, and who counts (T-15).
-    let mut ledger_url = None;
-    let ledger = match app.ledger(Some(policy)) {
-        Ok((url, ledger)) => match ledger.list_first("v1/", 1) {
-            Ok(_) => {
-                report.add("server", Level::Ok, format!("{url} is reachable"));
-                protocol(&mut report, app, &url, policy);
-                clock(&mut report, &url, app);
-                ledger_url = Some(url);
-                Some(ledger)
-            }
-            Err(e) => {
-                report.add("server", Level::Error, format!("{url}: {e}"));
-                None
-            }
-        },
-        Err(failure) => {
-            report.add("server", Level::Error, format!("{:#}", failure.error));
-            None
-        }
+    let (ledger_url, ledger) = match events::server(
+        &mut report,
+        app,
+        policy,
+        identity.place.as_ref(),
+        identity.off.as_deref(),
+    ) {
+        Some((url, ledger)) => (Some(url), Some(ledger)),
+        None => (None, None),
+    };
+    let Some(policy) = policy else {
+        workflows(&mut report, &content);
+        baked_configuration(&mut report, &content);
+        return finish(app, report);
     };
     if let (Some(ledger), Some(url)) = (ledger.as_deref(), &ledger_url) {
         transparency_log(&mut report, app, url, ledger, policy);

@@ -26,10 +26,47 @@ use crate::yaml::{self, ConfigError, ConfigErrors, Errors, Map, Pos, Spanned};
 /// The default name of the policy file, at the repository root.
 pub const POLICY_FILE: &str = "hushrun.yaml";
 
+/// \[ADR 0177\] What a file that names no repository says when nothing else names one either
+/// (C-2): a run then can't say which repository its result is of, so it runs without skipping
+/// (C-14).
+pub const NO_REPOSITORY: &str = "hushrun.yaml names no repository and this clone has no origin remote; add repository: <host/owner/name>";
+
+/// \[ADR 0177\] Where `Policy::repository` came from (C-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryFrom {
+    /// The file's own `repository`.
+    File,
+    /// The CI provider's id for the repository that runs, the file naming none.
+    Ci,
+    /// The `origin` remote of the clone, the file naming none.
+    Origin,
+}
+
+impl RepositoryFrom {
+    /// What follows the id where a line names it: nothing for the file's own.
+    pub fn note(self) -> &'static str {
+        match self {
+            RepositoryFrom::File => "",
+            RepositoryFrom::Ci => " (from the CI provider)",
+            RepositoryFrom::Origin => " (from the origin remote)",
+        }
+    }
+}
+
+/// A repository id that something other than the file names, for a file that names none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedRepository {
+    pub id: String,
+    pub from: RepositoryFrom,
+}
+
 /// A validated `hushrun.yaml`.
 #[derive(Debug, Clone)]
 pub struct Policy {
+    /// `repository`, or \[ADR 0177\] for a file that names none and records no events, the id the
+    /// CI provider or the origin remote gives (C-2): `repository_from` says which.
     pub repository: String,
+    pub repository_from: RepositoryFrom,
     /// `repository_url`: where the repository's events go (C-3).
     pub ledger: Option<LedgerUrl>,
     /// \[ADR 0037\] `backend`: where its `hushrun run`s share results (C-3, C-11).
@@ -306,7 +343,9 @@ pub const DEFAULT_LEASE: Dur = Dur::from_secs(3 * 3600);
 #[serde(deny_unknown_fields)]
 struct RawPolicy {
     version: Spanned<u64>,
-    repository: Spanned<String>,
+    /// \[ADR 0177\] Required only where the file records events (C-2).
+    #[serde(default)]
+    repository: Option<Spanned<String>>,
     #[serde(default)]
     repository_url: Option<Spanned<String>>,
     #[serde(default)]
@@ -498,8 +537,29 @@ fn default_include() -> Spanned<Vec<Spanned<String>>> {
 // --- Parsing and validation ------------------------------------------------------------------
 
 impl Policy {
-    /// Parses and validates `hushrun.yaml`. `file` names it in error messages.
+    /// Parses and validates `hushrun.yaml`. `file` names it in error messages. The file must name
+    /// its repository: what reads a pipeline's file, or one init writes, takes no other.
     pub fn parse(file: &str, bytes: &[u8]) -> Result<Policy, ConfigErrors> {
+        Policy::parse_inner(file, bytes, None::<fn() -> Option<NamedRepository>>)
+    }
+
+    /// \[ADR 0177\] Parses and validates `hushrun.yaml` as `hushrun run` and what shares its
+    /// reading take it (C-2): a file that records no events may name no repository, and then
+    /// `named`, asked only then, gives the id, the CI provider's first, then the origin remote's.
+    /// When it gives none, the error is [`NO_REPOSITORY`].
+    pub fn parse_with(
+        file: &str,
+        bytes: &[u8],
+        named: impl FnOnce() -> Option<NamedRepository>,
+    ) -> Result<Policy, ConfigErrors> {
+        Policy::parse_inner(file, bytes, Some(named))
+    }
+
+    fn parse_inner(
+        file: &str,
+        bytes: &[u8],
+        named: Option<impl FnOnce() -> Option<NamedRepository>>,
+    ) -> Result<Policy, ConfigErrors> {
         // \[ADR 0046\] Before anything can quote it: what this file says gets printed, such as a
         // rule's values, and the file is in git.
         let text = String::from_utf8_lossy(bytes);
@@ -518,10 +578,40 @@ impl Policy {
         if raw.version.value != 1 {
             errors.push(raw.version.pos, "`version` must be 1");
         }
-        // C-2
-        if let Err(reason) = check_repository(&raw.repository.value) {
-            errors.push(raw.repository.pos, reason);
-        }
+        // C-2, \[ADR 0177\]
+        let (repository, repository_from) = match (&raw.repository, records_events(&raw)) {
+            (Some(repository), _) => {
+                if let Err(reason) = check_repository(&repository.value) {
+                    errors.push(repository.pos, reason);
+                }
+                (repository.value.clone(), RepositoryFrom::File)
+            }
+            (None, Some((_, pos))) => {
+                errors.push(
+                    pos,
+                    "`repository` is required here: add `repository: <host/owner/name>`",
+                );
+                (String::new(), RepositoryFrom::File)
+            }
+            (None, None) => {
+                // The strict reading looks for none elsewhere, so it can't say there is none.
+                let looked = named.is_some();
+                match named.and_then(|named| named()) {
+                    Some(named) => (named.id, named.from),
+                    None => {
+                        errors.push(
+                            Pos::UNKNOWN,
+                            if looked {
+                                NO_REPOSITORY
+                            } else {
+                                "hushrun.yaml names no repository: add repository: <host/owner/name>"
+                            },
+                        );
+                        (String::new(), RepositoryFrom::File)
+                    }
+                }
+            }
+        };
         // C-3
         let mut parse_url = |l: &Spanned<String>| match LedgerUrl::parse(&l.value) {
             Ok(url) => Some(url),
@@ -898,7 +988,8 @@ impl Policy {
 
         retired.sort_by_key(|r| (r.pos.line, r.pos.column));
         errors.finish(Policy {
-            repository: raw.repository.value.clone(),
+            repository,
+            repository_from,
             ledger,
             backend,
             scopes,
@@ -942,6 +1033,15 @@ impl Policy {
         self.deploy.is_some() || self.retired.iter().any(|r| r.key == "stages")
     }
 
+    /// \[ADR 0177\] Whether the file records events (C-2): it names a URL for them, deploys, has
+    /// artifacts or pins a log key. Only such a file must name its repository itself.
+    pub fn records_events(&self) -> bool {
+        self.ledger.is_some()
+            || self.deploys()
+            || !self.artifacts.is_empty()
+            || self.transparency_log.is_some()
+    }
+
     /// The `deploy` settings, or their defaults when the file has none.
     pub fn deploy_or_default(&self) -> DeployDef {
         self.deploy.clone().unwrap_or_default()
@@ -956,6 +1056,26 @@ impl Policy {
             .iter()
             .filter(move |(_, a)| &a.scope == scope)
     }
+}
+
+/// \[ADR 0177\] The first key, as written, that makes the file record events (C-2), with where it
+/// is: `repository_url`, `deploy` (or the retired `stages`, which its author is to move there),
+/// `artifacts` or `transparency_log`. Events and evidence name the repository, so a file with one
+/// must name it itself. [`Policy::records_events`] says the same of a parsed file.
+fn records_events(raw: &RawPolicy) -> Option<(&'static str, Pos)> {
+    let artifacts = raw.artifacts.iter().next().map(|(_, pos, _)| pos);
+    [
+        ("repository_url", raw.repository_url.as_ref().map(|s| s.pos)),
+        ("deploy", raw.deploy.as_ref().map(|s| s.pos)),
+        ("stages", raw.stages.as_ref().map(|s| s.pos)),
+        ("artifacts", artifacts),
+        (
+            "transparency_log",
+            raw.transparency_log.as_ref().map(|s| s.pos),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(key, pos)| Some((key, pos?)))
 }
 
 /// C-7: `deploy`.

@@ -51,6 +51,63 @@ codes, environment variables, event formats, the ledger layout) are listed first
   `true`, `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
   after a delay and on one that never answers, and fails when a median is over the plain one by
   more than 100 ms and 5%.
+- **Antigravity's Remote Agents are recognised**
+  ([ADR 0186](docs/adr/0186-antigravitys-remote-workspace-above-its-repositories.md), C-140,
+  C-177): `JULES_SESSION_ID` and `ANTIGRAVITY_APP_DATA_DIR`, both set, make a run that
+  platform's sandbox, with no `HUSHRUN_SANDBOX`; one alone doesn't. `hushrun doctor` says
+  `Antigravity Remote Agents: a hosted sandbox, as JULES_SESSION_ID and ANTIGRAVITY_APP_DATA_DIR
+  say; runs are local`.
+- **A command started above its repositories names them** (ADR 0186, C-177): where no git
+  repository is at or above the folder, it looks one and two levels below, as a hosted workspace
+  in `$HOME` clones them, and says `Repositories below: Owner/repo. Run it in one: cd Owner/repo
+  && hushrun ready, or hushrun -C Owner/repo ready`. It goes into none by itself.
+
+### Fixed
+
+- **A `hushrun.yaml` that names no repository skips again**
+  ([ADR 0177](docs/adr/0177-a-hushrun-yaml-that-names-no-repository.md), C-2, C-14). A file
+  with `version` and `checks` alone, as a person or an agent writes one, failed to parse, and
+  every run said `can't tell which code this is (… missing field repository)`. `repository` is now
+  required only with `repository_url`, `deploy`, `artifacts` or `transparency_log`
+  (``repository` is required here``); otherwise the id is the CI provider's, else the origin
+  remote's, as with no file at all. With neither, a run says `running without skipping:
+  hushrun.yaml names no repository and this clone has no origin remote; add repository:
+  <host/owner/name>`. Such a file's `backend:` is read, and `hushrun doctor` says
+  `(from the origin remote)` after the id.
+- **`hushrun doctor` no longer fails a repository that uses `hushrun run` alone** (C-17,
+  C-22): with no `hushrun.yaml` it says `ok  hushrun.yaml  none: one scope, every file` and goes
+  on; where nothing names a URL for events and the file records none, `ok  server  none: this
+  repository records no events (no repository_url); results: <where they go>`, and it asks no
+  server for its protocol, clock, signers or log. A file with `deploy`, `artifacts` or a log key
+  and no URL still fails.
+- In Claude Code on the web, the credential hushrun names leads with a Network secret for
+  `api.hushrun.com` (a bearer token from `hushrun token create --bearer`, with
+  `HUSHRUN_AUTH=proxy` and `HUSHRUN_BACKEND`), and keeps the variable `HUSHRUN_AGENT`, which
+  everyone who uses the environment can read, as the fallback (C-141); `hushrun doctor` notes it
+  when `HUSHRUN_AGENT` is set there.
+- In a Cursor agent, `hushrun doctor`'s line for a Build that left no record says first that the
+  agent may have started before the Build ended, as the first one after a change to the
+  environment does, and that the next agent boots its disk (C-170).
+- `hushrun guide` tells an agent how to install hushrun without root (the installer line, or
+  `npm install -g --prefix "$HOME/.local" hushrun`), and that Claude Code on the web's
+  credential may be a Network secret it can't see. The guides and the agent clouds' recipes say
+  the same, and what Cursor's own limits mean: the toolchain first in the install, drafts that
+  agents don't boot, and stores at most about a day old.
+
+### Fixed
+
+- **A Cursor cloud agent's ID token is minted as Cursor documents it**
+  ([ADR 0185](docs/adr/0185-cursors-id-token-socket-as-documented.md), C-142):
+  `POST /v1/tokens/oidc` sends `{"aud": …}`, which Cursor's socket answers, where hushrun sent
+  `{"audience": …}`, which it answered 400 `invalid_json`. The cache keeps the token until the
+  answer's `expires_at`. An answer that isn't a 2xx is said with its `error` code, as in
+  `Cursor's socket answered 400 (invalid_json) for an ID token`; a 429, 503, 500, 502 or 504, or a
+  socket not there yet, is asked again twice at most within 10 s, after its `Retry-After`; a 403
+  is `Cursor refused to mint an ID token (403)`. Runs started together mint one token and make
+  one session (`<cache dir>/cursor-oidc.lock`, and `sessions.json`'s lock held from the read to
+  the save). A token that names no team, a personal account's, is sent nowhere, and `whoami`,
+  doctor's `credential` line, `login --session` and the run say that such an account can't be
+  linked and to set `HUSHRUN_AGENT` in the Cursor environment instead.
 
 ## [0.23.0] - 2026-12-01
 

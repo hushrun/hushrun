@@ -102,6 +102,8 @@ const CLEARED: &[&str] = &[
     "COPILOT_AGENT_SESSION_ID",
     "CODEX_PROXY_CERT",
     "HUSHRUN_SANDBOX",
+    "JULES_SESSION_ID",
+    "ANTIGRAVITY_APP_DATA_DIR",
     // `hushrun run`'s backend and its credentials (C-11, C-13): doctor asks the backend who it
     // is, so a test never reaches a developer's own.
     "HUSHRUN_BACKEND",

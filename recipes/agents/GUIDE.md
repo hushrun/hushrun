@@ -222,9 +222,17 @@ person can do in that platform's settings: the allowed hosts, the credential and
 Tell the person those lines as they are; you can't change those settings from the sandbox. When the
 repository's `package.json` pins a hushrun older than those files need, init's plan raises it.
 
-In a sandbox with no browser, a person gives you one variable, `HUSHRUN_AGENT`. Some sandboxes have
-`HUSHRUN_TOKEN` and `HUSHRUN_MACHINE_KEY` instead. Without any, checks still run but share nothing:
-say so instead of trying to sign in, which `HUSHRUN_AGENT` refuses anyway.
+In a sandbox with no browser, a person gives you one variable, `HUSHRUN_AGENT`; in Claude Code on
+the web, a Network secret the platform adds to hushrun's requests, which you can't see, with
+`HUSHRUN_AUTH=proxy`. Some sandboxes have `HUSHRUN_TOKEN` and `HUSHRUN_MACHINE_KEY` instead.
+Without any, checks still run but share nothing: say so instead of trying to sign in, which
+`HUSHRUN_AGENT` refuses anyway.
+
+Where hushrun isn't installed and `package.json` doesn't hold it, install it without root, as a
+sandbox's user often is (Cursor's agent is `ubuntu`, and `npm install -g hushrun` fails there):
+the installer line, `curl --proto '=https' --tlsv1.2 -LsSf
+https://github.com/hushrun/hushrun/releases/latest/download/hushrun-installer.sh | sh`, or `npm
+install -g --prefix "$HOME/.local" hushrun` with `export PATH="$HOME/.local/bin:$PATH"`.
 
 ## Other commands
 

@@ -3322,6 +3322,29 @@ fn doctor_says_what_the_session_start_hook_did_here() {
     );
 }
 
+// covers: C-141 (in Claude Code on the web, doctor notes that HUSHRUN_AGENT, an environment's
+// variable there, is readable by everyone on the environment, and names the Network secret)
+#[test]
+fn doctor_in_claude_code_on_the_web_notes_a_readable_hushrun_agent() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake.url());
+    let said = details(&doctor_checks(&r, CLAUDE_CODE_WEB, &[], "credential"));
+    assert!(
+        !said.contains("everyone who uses the environment"),
+        "{said}"
+    );
+    let with_agent: Vec<(&str, &str)> = CLAUDE_CODE_WEB
+        .iter()
+        .copied()
+        .chain([("HUSHRUN_AGENT", "a string doctor needn't read")])
+        .collect();
+    let said = details(&doctor_checks(&r, &with_agent, &[], "credential"));
+    assert!(
+        said.contains("\"ok\": \"HUSHRUN_AGENT is one of this environment's variables, which everyone who uses the environment can read: a Network secret for api.hushrun.com"),
+        "{said}"
+    );
+}
+
 // covers: C-145, C-170 (Cursor's Build leaves a record through `hushrun hook record`, and doctor
 // in a Cursor agent says whether the Build ran the script, for which commit, and when it never did,
 // what to check)

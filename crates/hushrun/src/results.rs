@@ -905,7 +905,7 @@ pub fn sandbox_no_credential(
 ) -> Option<String> {
     let how = hushrun_ci::platforms::credential(hosted_sandbox(env)?)?;
     Some(match tried {
-        Some(tried) if tried.answered => tried.why.clone(),
+        Some(tried) if tried.tells_what_to_do => tried.why.clone(),
         Some(tried) => format!("{}; {how}", tried.why),
         None => format!("this sandbox has no credential for it: {how}"),
     })

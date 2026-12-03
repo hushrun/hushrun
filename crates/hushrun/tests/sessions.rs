@@ -6,7 +6,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use hushrun_testkit::fake_results::FakeResults;
 use hushrun_testkit::git;
@@ -108,6 +108,11 @@ impl Repo {
     }
 
     fn hushrun(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
+        self.command(args, vars).output().unwrap()
+    }
+
+    /// `hushrun ARGS` in the repository, with its own home and cache, and `vars`.
+    fn command(&self, args: &[&str], vars: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
         for var in CLEARED {
             cmd.env_remove(var);
@@ -124,7 +129,7 @@ impl Repo {
         for (name, value) in vars {
             cmd.env(name, value);
         }
-        cmd.output().unwrap()
+        cmd
     }
 
     fn run(&self, vars: &[(&str, &str)]) -> Output {
@@ -317,37 +322,164 @@ fn login_session_swaps_an_agent_token_and_runs_use_the_saved_session() {
     assert!(!r.sessions().exists());
 }
 
-/// A unix socket that answers Cursor's `POST /v1/tokens/oidc` with `token`, once per connection;
-/// what each request asked.
+/// An ID token Cursor mints for an agent of a team: `exp` in 2099, so the cache keeps it.
 #[cfg(unix)]
-fn cursor_socket(dir: &Path, token: &'static str) -> (PathBuf, std::sync::mpsc::Receiver<String>) {
+const TEAM_TOKEN: &str =
+    "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQwNzA5MDg4MDAsInRlYW1faWQiOiJ0ZWFtXzEifQ.signature";
+
+/// One answer of Cursor's fake socket.
+#[cfg(unix)]
+#[derive(Clone)]
+struct Answer {
+    status: u16,
+    /// Header lines, each ending `\r\n`.
+    headers: &'static str,
+    body: String,
+}
+
+#[cfg(unix)]
+impl Answer {
+    /// 200, with `token` and `expires_at` as Cursor answers them.
+    fn token(token: &str) -> Answer {
+        Answer {
+            status: 200,
+            headers: "",
+            body: format!(r#"{{"token":"{token}","expires_at":4070908800}}"#),
+        }
+    }
+
+    /// `status`, with `{"error": code}`.
+    fn error(status: u16, headers: &'static str, code: &str) -> Answer {
+        Answer {
+            status,
+            headers,
+            body: format!(
+                r#"{{"error":"{code}","usage":"POST /v1/tokens/oidc {{\"aud\":\"...\"}}"}}"#
+            ),
+        }
+    }
+}
+
+/// A request read whole: its head, and its body by `Content-Length`.
+#[cfg(unix)]
+fn read_request(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&seen).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if body.len() >= length {
+                return text;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&seen).into_owned(),
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// Whether a request is one Cursor's socket takes: a POST to `/v1/tokens/oidc` with a JSON
+/// content type and a body that names `aud`.
+#[cfg(unix)]
+fn as_cursor_takes(request: &str) -> bool {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let json = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("content-type")
+                && value.trim().starts_with("application/json")
+        })
+    });
+    head.starts_with("POST /v1/tokens/oidc ")
+        && json
+        && serde_json::from_str::<Value>(body).is_ok_and(|v| v["aud"].is_string())
+}
+
+/// A unix socket that answers Cursor's `POST /v1/tokens/oidc` as Cursor does: 400 `invalid_json`
+/// to a request it doesn't take (`as_cursor_takes`), else the next of `answers`, the last over
+/// and over. With `hold`, the first request's answer waits until another connection comes, or
+/// 2 s pass, so that processes that don't wait their turn ask more than once. What each request
+/// asked.
+#[cfg(unix)]
+fn cursor_socket_answering(
+    dir: &Path,
+    answers: Vec<Answer>,
+    hold: bool,
+) -> (PathBuf, std::sync::mpsc::Receiver<String>) {
     use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Condvar, Mutex};
     let path = dir.join("cursor.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
+    let connections = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            let body = format!(r#"{{"token":"{token}"}}"#);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
+            let nth = {
+                let mut count = connections.0.lock().unwrap();
+                *count += 1;
+                connections.1.notify_all();
+                *count
+            };
+            let (tx, connections, answers) = (tx.clone(), connections.clone(), answers.clone());
+            std::thread::spawn(move || {
+                let request = read_request(&mut stream);
+                let _ = tx.send(request.clone());
+                if hold && nth == 1 {
+                    let count = connections.0.lock().unwrap();
+                    let _ = connections
+                        .1
+                        .wait_timeout_while(count, std::time::Duration::from_secs(2), |n| *n == 1)
+                        .unwrap();
+                }
+                let answer = if as_cursor_takes(&request) {
+                    let mut answers = answers.lock().unwrap();
+                    if answers.len() > 1 {
+                        answers.pop_front().unwrap()
+                    } else {
+                        answers.front().cloned().unwrap()
+                    }
+                } else {
+                    Answer::error(400, "", "invalid_json")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.status,
+                    answer.headers,
+                    answer.body.len(),
+                    answer.body
+                );
+            });
         }
     });
     (path, rx)
+}
+
+/// Cursor's socket answering `token`, each request.
+#[cfg(unix)]
+fn cursor_socket(dir: &Path, token: &str) -> (PathBuf, std::sync::mpsc::Receiver<String>) {
+    cursor_socket_answering(dir, vec![Answer::token(token)], false)
 }
 
 // covers: C-142
 #[cfg(unix)]
 #[test]
 fn a_cursor_cloud_agent_gets_a_session_by_itself_and_keeps_it() {
-    // exp in 2099: the cache keeps it.
-    const ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQwNzA5MDg4MDB9.signature";
+    const ID_TOKEN: &str = TEAM_TOKEN;
     let fake = FakeResults::start();
     let r = Repo::new(&fake);
     let (socket, asked) = cursor_socket(&r.root, ID_TOKEN);
@@ -364,7 +496,7 @@ fn a_cursor_cloud_agent_gets_a_session_by_itself_and_keeps_it() {
     let request = asked.recv().unwrap();
     assert!(request.starts_with("POST /v1/tokens/oidc"), "{request}");
     assert!(
-        request.contains(&format!(r#"{{"audience":"{}"}}"#, r.origin())),
+        request.ends_with(&format!(r#"{{"aud":"{}"}}"#, r.origin())),
         "{request}"
     );
     assert_eq!(fake.sessions()[0].0, ID_TOKEN);
@@ -540,7 +672,7 @@ fn a_result_the_backend_couldnt_take_waits_skips_here_and_goes_with_the_next_run
 #[cfg(unix)]
 #[test]
 fn a_backend_a_repositorys_file_chose_gets_no_sandbox_credential_for_a_session() {
-    const ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQwNzA5MDg4MDB9.signature";
+    const ID_TOKEN: &str = TEAM_TOKEN;
     let fake = FakeResults::start();
     let r = Repo::new(&fake);
     let (socket, asked) = cursor_socket(&r.root, ID_TOKEN);
@@ -650,7 +782,7 @@ fn says_sign_in(text: &str) -> bool {
 #[cfg(unix)]
 #[test]
 fn a_cursor_agent_with_no_linked_team_is_told_what_cursor_and_the_server_said() {
-    const ID_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQwNzA5MDg4MDB9.signature";
+    const ID_TOKEN: &str = TEAM_TOKEN;
     const UNLINKED: &str = "Cursor team team_1 isn't linked to acme: an owner or admin links it on the dashboard's Agents page";
     let fake = FakeResults::start();
     fake.answer(
@@ -751,4 +883,204 @@ fn a_hosted_sandbox_with_no_credential_is_told_its_platforms_credential() {
     // On a person's machine, signing in is still what it says.
     let whoami = r.hushrun(&["whoami"], &[("HUSHRUN_BACKEND", r.backend.as_str())]);
     assert!(says_sign_in(&String::from_utf8_lossy(&whoami.stdout)));
+}
+
+/// Each `POST {base}/v0/sessions` the fake got, whatever it answered.
+#[cfg(unix)]
+fn session_posts(fake: &FakeResults) -> usize {
+    fake.raw_requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.contains("/v0/sessions"))
+        .count()
+}
+
+/// As in Cursor's sandbox: its markers, no CI, and the org named by the environment.
+#[cfg(unix)]
+fn in_cursor<'a>(r: &'a Repo, socket: &'a str) -> [(&'a str, &'a str); 3] {
+    [
+        ("CURSOR_AGENT", "1"),
+        ("CURSOR_AGENT_SOCKET", socket),
+        ("HUSHRUN_BACKEND", r.backend.as_str()),
+    ]
+}
+
+// covers: C-142
+#[cfg(unix)]
+#[test]
+fn the_code_cursors_socket_answers_an_error_with_is_in_doctors_credential_line() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let (socket, asked) =
+        cursor_socket_answering(&r.root, vec![Answer::error(400, "", "invalid_aud")], false);
+    let socket = socket.to_str().unwrap().to_string();
+    let doctor = r.hushrun(&["doctor", "--format", "json"], &in_cursor(&r, &socket));
+    let all = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    let credential = &checks(&doctor, "credential")[0];
+    assert_eq!(credential.0, "warning", "{all}");
+    assert!(
+        credential
+            .1
+            .contains("Cursor's socket answered 400 (invalid_aud) for an ID token"),
+        "{all}"
+    );
+    // The code alone: nothing else of the body.
+    assert!(!all.contains("usage"), "{all}");
+    // A 400 is not asked again.
+    assert_eq!(asked.try_iter().count(), 1);
+    assert_eq!(session_posts(&fake), 0);
+}
+
+// covers: C-142
+#[cfg(unix)]
+#[test]
+fn a_429_from_cursors_socket_is_asked_again_after_its_retry_after() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let (socket, asked) = cursor_socket_answering(
+        &r.root,
+        vec![
+            Answer::error(429, "Retry-After: 1\r\n", "rate_limited"),
+            Answer::token(TEAM_TOKEN),
+        ],
+        false,
+    );
+    let socket = socket.to_str().unwrap().to_string();
+    let run = r.run(&in_cursor(&r, &socket));
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert_eq!(asked.try_iter().count(), 2, "{}", stderr(&run));
+    assert_eq!(fake.sessions().len(), 1, "{}", stderr(&run));
+    assert_eq!(fake.sessions()[0].0, TEAM_TOKEN);
+    assert_eq!(
+        posts(&fake),
+        [(
+            Some(format!("Bearer {}", FakeResults::SESSION_TOKEN)),
+            false
+        )],
+        "{}",
+        stderr(&run)
+    );
+}
+
+// covers: C-142
+#[cfg(unix)]
+#[test]
+fn runs_started_together_in_a_cursor_agent_mint_once_and_make_one_session() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // The first answer waits for a second request, or 2 s: runs that don't wait their turn ask
+    // again meanwhile.
+    let (socket, asked) = cursor_socket_answering(&r.root, vec![Answer::token(TEAM_TOKEN)], true);
+    let socket = socket.to_str().unwrap().to_string();
+    let vars = in_cursor(&r, &socket);
+    let runs: Vec<_> = (0..12)
+        .map(|_| {
+            r.command(&["run", "unit", "--force", "--", "git", "--version"], &vars)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for run in runs {
+        let run = run.wait_with_output().unwrap();
+        assert!(run.status.success(), "{}", stderr(&run));
+    }
+    assert_eq!(
+        asked.try_iter().count(),
+        1,
+        "one request to Cursor's socket"
+    );
+    assert_eq!(session_posts(&fake), 1, "{:?}", fake.sessions());
+    assert_eq!(posts(&fake).len(), 12);
+    assert!(posts(&fake).iter().all(|(bearer, signed)| {
+        bearer.as_deref() == Some(&format!("Bearer {}", FakeResults::SESSION_TOKEN)) && !signed
+    }));
+}
+
+// covers: C-142
+#[cfg(unix)]
+#[test]
+fn sessions_asked_for_together_share_one_id_token() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let (socket, asked) = cursor_socket_answering(&r.root, vec![Answer::token(TEAM_TOKEN)], true);
+    let socket = socket.to_str().unwrap().to_string();
+    let logins: Vec<_> = (0..12)
+        .map(|_| {
+            r.command(
+                &["login", "--session", &r.backend],
+                &[("CURSOR_AGENT_SOCKET", socket.as_str())],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+        })
+        .collect();
+    for login in logins {
+        let login = login.wait_with_output().unwrap();
+        assert!(login.status.success(), "{}", stderr(&login));
+    }
+    // Each login makes its session, all with the one ID token.
+    assert_eq!(
+        asked.try_iter().count(),
+        1,
+        "one request to Cursor's socket"
+    );
+    assert_eq!(fake.sessions().len(), 12);
+    assert!(
+        fake.sessions()
+            .iter()
+            .all(|(bearer, _)| bearer == TEAM_TOKEN)
+    );
+}
+
+// covers: C-140, C-142
+#[cfg(unix)]
+#[test]
+fn a_cursor_id_token_that_names_no_team_is_said_so_and_never_sent() {
+    // A personal account's token: claims, but no team_id.
+    // In pieces, so that a scanner for secrets doesn't take this made-up token for a real one.
+    const PERSONAL: &str = concat!(
+        "eyJhbGciOiJSUzI1NiJ9",
+        ".",
+        "eyJleHAiOjQwNzA5MDg4MDAsImlzcyI6Imh0dHBzOi8vYXBpLmN1cnNvci5jb20iLCJyZXBvX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9hY21lL3Nob3AiLCJvd25lcl9lbWFpbCI6ImFAYi5jIn0",
+        ".",
+        "personalsig",
+    );
+    const WORDS: &str = "Cursor's ID token names no team, so a personal Cursor account can't be linked: a person stores the string `hushrun token create --agent cursor` prints as the secret HUSHRUN_AGENT";
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let (socket, asked) = cursor_socket(&r.root, PERSONAL);
+    let socket = socket.to_str().unwrap().to_string();
+    let vars = in_cursor(&r, &socket);
+
+    let doctor = r.hushrun(&["doctor", "--format", "json"], &vars);
+    let all = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    let credential = &checks(&doctor, "credential")[0];
+    assert_eq!(credential.0, "warning", "{all}");
+    assert!(credential.1.contains(WORDS), "{all}");
+    assert!(!says_sign_in(&all), "{all}");
+    // Neither the token nor a claim's value is shown.
+    for secret in [PERSONAL, "a@b.c", "personalsig"] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
+
+    let whoami = r.hushrun(&["whoami"], &vars);
+    let said = String::from_utf8_lossy(&whoami.stdout).into_owned();
+    assert!(said.contains(WORDS), "{said}");
+
+    let run = r.run(&vars);
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert!(stderr(&run).contains(WORDS), "{}", stderr(&run));
+    assert!(fake.recorded().is_empty());
+
+    let login = r.hushrun(&["login", "--session", &r.backend], &vars);
+    assert!(!login.status.success());
+    assert!(stderr(&login).contains(WORDS), "{}", stderr(&login));
+    assert!(!stderr(&login).contains(PERSONAL), "{}", stderr(&login));
+
+    // The server was never asked; Cursor's socket once, its token cached.
+    assert_eq!(session_posts(&fake), 0, "{:?}", fake.raw_requests());
+    assert_eq!(asked.try_iter().count(), 1);
 }

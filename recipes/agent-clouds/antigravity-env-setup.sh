@@ -24,7 +24,9 @@ if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
 fi
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" || true
 
-# hushrun's platform id for this sandbox (Antigravity sets no marker hushrun knows yet).
+# hushrun's platform id for this sandbox. A hushrun newer than 0.23 knows a Remote Agent's shell by its
+# variables (JULES_SESSION_ID and ANTIGRAVITY_APP_DATA_DIR); this names it where they may be missing,
+# as in this script, and for an older hushrun.
 export HUSHRUN_SANDBOX=antigravity-remote
 # The package store: when CI publishes it with `hushrun packages bake --oci hushrun`
 # (recipes/github/packages-bake.yml), the pull finds it on hushrun's registry by itself. When CI

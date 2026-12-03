@@ -78,6 +78,15 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
     // Which code this is, and where results live. Without either, the command just runs.
     let code = match Code::read(global, args, &check, command, &dir, invoked_by) {
         Ok(code) => Some(code),
+        // \[ADR 0177\] A hushrun.yaml that names no repository, in a clone nothing else names one
+        // of, says the one line to add (C-2, C-14).
+        Err(err) if names_no_repository(&err) => {
+            say.line(format_args!(
+                "{check} running without skipping: {}",
+                hushrun_core::policy::NO_REPOSITORY
+            ));
+            None
+        }
         Err(err) => {
             say.line(format_args!(
                 "{check} running without skipping: can't tell which code this is ({err:#})"
@@ -2499,6 +2508,19 @@ pub(crate) fn results_repository(global: &GlobalOpts) -> Option<String> {
         .or_else(|| {
             let content = Content::open(global, Source::Repo(Snapshot::Worktree)).ok()?;
             repository_of(&content)
+        })
+}
+
+/// \[ADR 0177\] Whether `err` is only that hushrun.yaml names no repository and nothing else names
+/// one (C-2): the file is otherwise as it should be.
+fn names_no_repository(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<hushrun_core::yaml::ConfigErrors>()
+        .is_some_and(|errors| {
+            !errors.0.is_empty()
+                && errors
+                    .0
+                    .iter()
+                    .all(|e| e.message == hushrun_core::policy::NO_REPOSITORY)
         })
 }
 

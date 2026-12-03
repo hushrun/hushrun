@@ -35,7 +35,8 @@ pub fn agent(var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let env = hushrun_ci::Env::from_pairs(
         hushrun_ci::platforms::PLATFORMS
             .iter()
-            .flat_map(|platform| platform.markers.iter().map(|marker| marker.name()))
+            .flat_map(|platform| platform.markers.iter().flat_map(|marker| marker.names()))
+            .copied()
             .filter_map(|name| var(name).map(|value| (name, value)))
             .collect::<Vec<_>>()
             .iter()
@@ -51,7 +52,7 @@ pub fn agent(var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 mod tests {
     use super::*;
 
-    // covers: C-23, C-140
+    // covers: C-23, C-140, C-177
     #[test]
     fn an_agent_is_who_the_environment_says() {
         let who = |vars: &[(&str, &str)]| {
@@ -97,11 +98,21 @@ mod tests {
             who(&[("CURSOR_EXTENSION_HOST_ROLE", "agent-exec")]).as_deref(),
             Some("Cursor")
         );
-        // Antigravity's Remote Agents, by HUSHRUN_SANDBOX, and its local agent by its own marker.
+        // Antigravity's Remote Agents, by HUSHRUN_SANDBOX or \[ADR 0186\] by both their variables,
+        // and its local agent by its own marker.
         assert_eq!(
             who(&[("HUSHRUN_SANDBOX", "antigravity-remote")]).as_deref(),
             Some("Antigravity")
         );
+        assert_eq!(
+            who(&[
+                ("JULES_SESSION_ID", "s-1"),
+                ("ANTIGRAVITY_APP_DATA_DIR", "/home/antigravity/.antigravity")
+            ])
+            .as_deref(),
+            Some("Antigravity")
+        );
+        assert_eq!(who(&[("JULES_SESSION_ID", "s-1")]), None);
         assert_eq!(
             who(&[("ANTIGRAVITY_AGENT", "1")]).as_deref(),
             Some("Antigravity")

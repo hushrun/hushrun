@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use hushrun_core::ledger_url::LedgerUrl;
-use hushrun_core::policy::{POLICY_FILE, Policy};
+use hushrun_core::policy::POLICY_FILE;
 use hushrun_ledger::{HttpLedger, Options, Secret};
 
 use crate::credentials::{self, Credentials, Login};
@@ -121,9 +121,11 @@ fn package_backend(root: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// \[ADR 0037\] hushrun.yaml's `backend`, \[ADR 0177\] read as every command reads the file, so a
+/// file that names no repository still names where results go (C-2, C-11).
 fn policy_backend(root: &Path) -> Option<String> {
     let bytes = std::fs::read(root.join(POLICY_FILE)).ok()?;
-    let policy = Policy::parse(POLICY_FILE, &bytes).ok()?;
+    let policy = crate::context::parse_policy(POLICY_FILE, &bytes, root).ok()?;
     policy.backend.map(|url| url.to_string())
 }
 
@@ -1008,6 +1010,39 @@ mod tests {
         std::fs::remove_file(dir.path().join("package.json")).unwrap();
         std::fs::write(dir.path().join(POLICY_FILE), "version: 2\n").unwrap();
         assert_eq!(named_backend(dir.path()), None);
+    }
+
+    // covers: C-2, C-11
+    #[test]
+    fn a_hushrun_yaml_that_names_no_repository_still_names_the_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/shop.git",
+        ]);
+        let yaml =
+            "version: 1\nbackend: https://yaml.example/o/acme\nchecks:\n  unit: {run: \"true\"}\n";
+        std::fs::write(dir.path().join(POLICY_FILE), yaml).unwrap();
+        assert_eq!(
+            named_backend(dir.path()),
+            Some(("https://yaml.example/o/acme".into(), NamedBy::Policy))
+        );
     }
 
     // covers: C-11

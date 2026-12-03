@@ -82,8 +82,8 @@
  {
   "RuleID": "generic-api-key",
   "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
-  "StartLine": 719,
-  "EndLine": 719,
+  "StartLine": 892,
+  "EndLine": 892,
   "StartColumn": 10,
   "EndColumn": 81,
   "Match": "key = \"REDACTED\"",
@@ -97,7 +97,7 @@
   "Date": "",
   "Message": "",
   "Tags": [],
-  "Fingerprint": "crates/hushrun/tests/wrap.rs:generic-api-key:719"
+  "Fingerprint": "crates/hushrun/tests/wrap.rs:generic-api-key:892"
  },
  {
   "RuleID": "jwt",

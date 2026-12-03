@@ -22,6 +22,16 @@ const PLAN_LEDGER_BUDGET: std::time::Duration = std::time::Duration::from_secs(6
 /// `policy explain`'s budget for the signers answer.
 const EXPLAIN_LEDGER_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Where a repository's events go (T-4), as [`App::events_place`] decides it.
+pub enum Events {
+    /// The repository's server, at this URL.
+    At(LedgerUrl),
+    /// Nowhere: nothing names a URL, and nothing in hushrun.yaml records events.
+    None,
+    /// Something names a URL, or needs one, and no URL can be found: why.
+    Misconfigured(Failure),
+}
+
 /// The shared state of one command.
 pub struct App<'a> {
     pub global: &'a GlobalOpts,
@@ -134,6 +144,28 @@ impl<'a> App<'a> {
                     ),
                 })
             })
+    }
+
+    /// Where this repository's events go, as every reader that may go on without them takes it
+    /// (T-4): `None` when nothing names a URL for them, neither a variable, a flag nor the file,
+    /// and the file has nothing that records them (C-2's keys) nor names a URL not yet committed:
+    /// such a repository uses `hushrun run` alone. Otherwise the URL [`App::ledger_url`] finds, or
+    /// why it finds none, which is a mistake to fix.
+    pub fn events_place(&self, policy: Option<&Policy>) -> Events {
+        let named = ["HUSHRUN_REPOSITORY_URL", "HUSHRUN_REPOSITORY_BASE"]
+            .iter()
+            .any(|name| self.env.get(name).is_some())
+            || self.global.repository_url.is_some();
+        if !named
+            && !policy.is_some_and(Policy::records_events)
+            && self.uncommitted_repository_url(policy).is_none()
+        {
+            return Events::None;
+        }
+        match self.ledger_url(policy) {
+            Ok(url) => Events::At(url),
+            Err(failure) => Events::Misconfigured(failure),
+        }
     }
 
     /// Why the URL is missing when the working tree's `hushrun.yaml` names one, but the committed

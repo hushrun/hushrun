@@ -311,6 +311,179 @@ fn a_run_that_changes_the_files_isnt_recorded() {
     );
 }
 
+/// A hushrun.yaml with `version` and `checks` alone, as a person or an agent writes one by hand.
+const CHECKS_ONLY: &str = "version: 1\nchecks:\n  unit: {run: \"git --version\"}\n";
+
+// covers: C-2, C-10
+#[test]
+fn a_hushrun_yaml_that_names_no_repository_takes_the_origin_remotes() {
+    let r = Repo::new();
+    git::run(
+        &r.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/shop.git",
+        ],
+        None,
+    );
+    r.write("hushrun.yaml", CHECKS_ONLY);
+    git::commit_all(&r.repo, "checks");
+    let first = r.version();
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert!(first.ran(), "{}", first.stderr);
+    assert!(
+        !first.stderr.contains("without skipping"),
+        "{}",
+        first.stderr
+    );
+    let second = r.version();
+    assert!(!second.ran(), "it ran again: {}", second.stderr);
+    assert!(
+        second
+            .stderr
+            .contains("unit skipped: this exact code passed"),
+        "{}",
+        second.stderr
+    );
+    // doctor says where the id came from.
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert!(
+        doctor
+            .stdout
+            .contains("repository github.com/acme/shop (from the origin remote)"),
+        "{}",
+        doctor.stdout
+    );
+}
+
+/// `hushrun doctor`'s line named `name`, as it prints it: `<level>  <name>  <detail>`.
+fn doctor_line(doctor: &Ran, name: &str) -> String {
+    doctor
+        .stdout
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some(name))
+        .unwrap_or_else(|| panic!("no {name} line: {}", doctor.stdout))
+        .to_string()
+}
+
+// covers: C-17, C-22
+#[test]
+fn doctor_finds_nothing_wrong_where_hushrun_run_needs_no_file_and_no_server() {
+    let r = Repo::new();
+    // No hushrun.yaml at all.
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert_eq!(doctor.code, 0, "{}{}", doctor.stdout, doctor.stderr);
+    assert!(!doctor.stdout.contains("FAIL"), "{}", doctor.stdout);
+    assert!(
+        doctor_line(&doctor, "hushrun.yaml").ends_with("none: one scope, every file"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        doctor_line(&doctor, "server").ends_with(
+            "none: this repository records no events (no repository_url); results: this machine only"
+        ),
+        "{}",
+        doctor.stdout
+    );
+    // A file that names its repository and checks, and no URL.
+    r.write(
+        "hushrun.yaml",
+        "version: 1\nrepository: github.com/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\n",
+    );
+    git::commit_all(&r.repo, "checks");
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert_eq!(doctor.code, 0, "{}{}", doctor.stdout, doctor.stderr);
+    assert!(
+        doctor_line(&doctor, "server").contains("none: this repository records no events"),
+        "{}",
+        doctor.stdout
+    );
+    for skipped in ["server protocol", "signers", "transparency log"] {
+        assert!(!doctor.stdout.contains(skipped), "{}", doctor.stdout);
+    }
+    // A file that deploys needs the URL its events go to.
+    r.write(
+        "hushrun.yaml",
+        "version: 1\nrepository: github.com/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\ndeploy:\n  require: [unit]\n",
+    );
+    git::commit_all(&r.repo, "deploy");
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert_eq!(doctor.code, 2, "{}{}", doctor.stdout, doctor.stderr);
+    let server = doctor_line(&doctor, "server");
+    assert!(
+        server.starts_with("FAIL") && server.contains("no repository URL"),
+        "{}",
+        doctor.stdout
+    );
+}
+
+// covers: C-2, C-14
+#[test]
+fn a_hushrun_yaml_that_names_no_repository_in_a_clone_without_origin_says_the_line_to_add() {
+    let r = Repo::new();
+    r.write("hushrun.yaml", CHECKS_ONLY);
+    git::commit_all(&r.repo, "checks");
+    for _ in 0..2 {
+        let run = r.version();
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(run.ran(), "{}", run.stderr);
+        assert!(
+            run.stderr.contains(
+                "hushrun: unit running without skipping: hushrun.yaml names no repository and this clone has no origin remote; add repository: <host/owner/name>\n"
+            ),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
+// covers: C-177
+#[test]
+fn above_the_repositories_ready_names_those_below_and_goes_into_none() {
+    let r = Repo::new();
+    // As a hosted workspace has them: `repo` one level below, `Owner/shop` two.
+    let shop = r.root.join("Owner/shop");
+    std::fs::create_dir_all(&shop).expect("mkdir");
+    git::init(&shop, "sha1");
+    let ready = ran(r.hushrun_in(&r.root), &["ready"]);
+    assert_eq!(ready.code, 2, "{}{}", ready.stdout, ready.stderr);
+    assert!(
+        ready.stderr.contains(&format!(
+            "no git repository at or above {}. Repositories below: Owner/shop, repo. Run it in one: cd Owner/shop && hushrun ready, or hushrun -C Owner/shop ready",
+            // The folder as the system names it: on macOS, /var is /private/var.
+            std::fs::canonicalize(&r.root).expect("root").display()
+        )),
+        "{}",
+        ready.stderr
+    );
+    // With -C, from where the person is.
+    let elsewhere = r.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("mkdir");
+    let ready = ran(r.hushrun_in(&elsewhere), &["-C", "..", "ready"]);
+    assert_eq!(ready.code, 2, "{}", ready.stderr);
+    assert!(
+        ready.stderr.contains(
+            "Run it in one: cd ../Owner/shop && hushrun ready, or hushrun -C ../Owner/shop ready"
+        ),
+        "{}",
+        ready.stderr
+    );
+    // A folder with none below says what it always said.
+    let plain = r.root.join("plain");
+    std::fs::create_dir_all(&plain).expect("mkdir");
+    let ready = ran(r.hushrun_in(&plain), &["ready"]);
+    assert_eq!(ready.code, 2, "{}", ready.stderr);
+    assert!(
+        ready.stderr.contains("no git repository at or above")
+            && !ready.stderr.contains("Repositories below"),
+        "{}",
+        ready.stderr
+    );
+}
+
 // covers: C-14
 #[test]
 fn outside_a_repository_it_just_runs() {
