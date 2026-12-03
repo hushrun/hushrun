@@ -56,6 +56,12 @@ codes, environment variables, event formats, the ledger layout) are listed first
   `rustc --print sysroot` a run, where there were up to three and two. Under `-v`, each phase
   of reuse logs what it took: `phase: plan build: 812 ms`, then `metadata`, `dep-info read`,
   `lookup`, `read after COMMAND` and `store write`.
+- **With reuse, a run's time holds its plan's build**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180): `passed in <time>`
+  and the record's `durationMs` start before the plan, whose build is COMMAND's made first, so
+  they mean the same with reuse as without; they left it out, and reuse looked faster than it
+  was. A run whose reuse cost more than it saved says so at the end of its last line: `; reuse
+  saved about 0s and cost about 1.4s`.
 - **`tests` sees through a launcher before the test runner**
   ([ADR 0178](docs/adr/0178-a-launcher-before-the-test-runner.md), C-32). `env -u NAME cargo
   test`, `nice -n 10 cargo test`, `timeout 30m go test ./...` and the like got no adapter and

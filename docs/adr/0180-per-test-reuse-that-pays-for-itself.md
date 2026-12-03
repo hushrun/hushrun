@@ -40,6 +40,14 @@ since nothing said.
    read, the lookup, the reading after COMMAND (and whether it kept the plan's, or why not) and
    the store's write, each as it ends. What the research couldn't tell, where hushrun's own time
    goes, can then be read from any run.
+4. **A run's time holds its plan.** The clock started at COMMAND, so a run with reuse left out the
+   plan's build, COMMAND's own made first: a 49.9 s run said `passed in 36s` while a 47.5 s run
+   without reuse said `passed in 46s`, and reuse looked faster than it was. The clock now starts
+   before the plan, for the last line and the record's `durationMs` alike. What reuse **cost** is
+   the plan's own time beyond its build and its reading of it, and the build read again after
+   COMMAND when the plan's reading couldn't be kept; when that is more than the run's reuse saved,
+   by a tenth of a second or more, the last line says `; reuse saved about 0s and cost about
+   1.4s`.
 
 ## What is given up
 

@@ -744,7 +744,10 @@ fn a_test_binary_built_with_another_value_of_a_variable_it_read_runs_again() {
 /// `<root>/starts.log`, every start that hushrun itself made of it (its parent is hushrun: not
 /// Cargo's own starts of `rustc`), then hands over to the real one. A start of `cargo` that is
 /// COMMAND's (`test` without `--no-run`) touches `$HUSHRUN_FIXTURE_TOUCH` first when it is set,
-/// as a COMMAND that touches a source before it builds. The `PATH` to give hushrun.
+/// as a COMMAND that touches a source before it builds, and when `$HUSHRUN_FIXTURE_COMMAND_MS`
+/// names a file, writes there how many milliseconds the real `cargo` of COMMAND took. A start of
+/// `cargo test --no-run` hushrun made sleeps `$HUSHRUN_FIXTURE_BUILD_SLEEP` seconds first when it
+/// is set, as a slow build. The `PATH` to give hushrun.
 #[cfg(unix)]
 fn counting_shims(r: &Repo) -> String {
     use std::os::unix::fs::PermissionsExt as _;
@@ -757,18 +760,29 @@ fn counting_shims(r: &Repo) -> String {
             .map(|dir| dir.join(tool))
             .find(|found| found.is_file())
             .unwrap_or_else(|| panic!("{tool} on PATH"));
-        let touch = if tool == "cargo" {
-            "case \" $* \" in *\" --no-run \"*) ;; \" test \"*) [ -n \"$HUSHRUN_FIXTURE_TOUCH\" ] && touch \"$HUSHRUN_FIXTURE_TOUCH\" ;; esac\n"
+        let real = real.display();
+        let now = "perl -MTime::HiRes=time -e 'printf \"%d\", time * 1000'";
+        let cargo = if tool == "cargo" {
+            format!(
+                "case \" $* \" in\n\
+                 *\" --no-run \"*) [ -n \"$by\" ] && [ -n \"$HUSHRUN_FIXTURE_BUILD_SLEEP\" ] && sleep \"$HUSHRUN_FIXTURE_BUILD_SLEEP\" ;;\n\
+                 \" test \"*)\n\
+                 [ -n \"$HUSHRUN_FIXTURE_TOUCH\" ] && touch \"$HUSHRUN_FIXTURE_TOUCH\"\n\
+                 if [ -n \"$HUSHRUN_FIXTURE_COMMAND_MS\" ]; then\n\
+                 start=$({now}); '{real}' \"$@\"; code=$?; end=$({now})\n\
+                 echo $((end - start)) > \"$HUSHRUN_FIXTURE_COMMAND_MS\"; exit $code\n\
+                 fi ;;\n\
+                 esac\n"
+            )
         } else {
-            ""
+            String::new()
         };
         let shim = shims.join(tool);
         std::fs::write(
             &shim,
             format!(
-                "#!/bin/sh\ncase \"$(ps -o comm= -p $PPID)\" in *hushrun) printf '%s %s\\n' {tool} \"$*\" >> '{}' ;; esac\n{touch}exec '{}' \"$@\"\n",
+                "#!/bin/sh\nby=\ncase \"$(ps -o comm= -p $PPID)\" in *hushrun) by=1; printf '%s %s\\n' {tool} \"$*\" >> '{}' ;; esac\n{cargo}exec '{real}' \"$@\"\n",
                 log.display(),
-                real.display()
             ),
         )
         .unwrap();
@@ -901,6 +915,91 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
         json!(4),
         "{}",
         r.newest_result()
+    );
+}
+
+// covers: C-180
+// \[ADR 0180\] With reuse, a run's time and its record's `durationMs` hold the plan's build, which
+// is COMMAND's made first, so that they mean what they mean without reuse: here the plan's build
+// sleeps 2 s first, and the run's time is at least COMMAND's own and those 2 s. A run whose
+// reuse cost more than it saved says so in its last line: here the build read again after a
+// COMMAND that rebuilt it, which sleeps too, against two binaries that take no time.
+#[cfg(unix)]
+#[test]
+fn a_runs_time_holds_the_plans_build_and_says_when_reuse_cost_more_than_it_saved() {
+    let r = env_repo();
+    let path = counting_shims(&r);
+    let command_ms = r.root.join("command-ms");
+    let cargo_test = [
+        "run",
+        "test",
+        "--",
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+    ];
+    let first = r.run(&cargo_test, &[("PATH", path.as_str())]);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    hushrun_starts(&r);
+    edit_other(&r, 1);
+    let slow = r.run(
+        &cargo_test,
+        &[
+            ("PATH", path.as_str()),
+            ("HUSHRUN_FIXTURE_BUILD_SLEEP", "2"),
+            ("HUSHRUN_FIXTURE_COMMAND_MS", command_ms.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(slow.code, 0, "{}\n{}", slow.stdout, slow.stderr);
+    let starts = hushrun_starts(&r);
+    assert_eq!(count(&starts, "cargo test --no-run"), 1, "{starts:#?}");
+    let command: u64 = std::fs::read_to_string(&command_ms)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let recorded = r.newest_result()["durationMs"].as_u64().unwrap();
+    assert!(
+        recorded >= command + 2_000,
+        "{recorded} ms recorded, COMMAND took {command} ms and the plan's build slept 2 s:\n{}",
+        slow.stderr
+    );
+    // The last line says the same time as the record.
+    let said = format!(
+        "hushrun: test passed in {}",
+        hushrun::units::words::took(recorded)
+    );
+    assert!(
+        slow.stderr.lines().any(|line| line.starts_with(&said)),
+        "{said}\n{}",
+        slow.stderr
+    );
+
+    // COMMAND rebuilds: the build is read again after it, which sleeps 2 s, more than the reused
+    // binaries ever took.
+    edit_other(&r, 2);
+    let touched = r.repo.join("crates/steady/src/lib.rs");
+    let costly = r.run(
+        &cargo_test,
+        &[
+            ("PATH", path.as_str()),
+            ("HUSHRUN_FIXTURE_BUILD_SLEEP", "2"),
+            ("HUSHRUN_FIXTURE_TOUCH", touched.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(costly.code, 0, "{}\n{}", costly.stdout, costly.stderr);
+    let starts = hushrun_starts(&r);
+    assert_eq!(count(&starts, "cargo test --no-run"), 2, "{starts:#?}");
+    assert!(
+        costly
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("hushrun: test passed in ")
+                && line.contains("; reuse saved about ")
+                && line.contains(" and cost about ")),
+        "{}",
+        costly.stderr
     );
 }
 

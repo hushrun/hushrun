@@ -264,6 +264,11 @@ pub struct Plan {
     /// \[ADR 0162\] Each test file's tests as its adapter listed them before COMMAND: what a
     /// test file reused whole counts as reused, though this machine never ran it.
     listed: BTreeMap<String, BTreeSet<String>>,
+    /// \[ADR 0180\] What the adapter's own build and reading of it took, of the plan.
+    spent: adapter::Spent,
+    /// \[C-180\] The plan's own time beyond them, once the run measured the plan's whole
+    /// ([`Observer::plan_took`]).
+    plan_ms: Option<u64>,
 }
 
 /// \[C-39\] A test whose key had a pass that counts here, and nothing that failed: what its reuse
@@ -1103,7 +1108,7 @@ impl Observer {
             test_lists,
             listed,
             notes: adapter_notes,
-            spent: _,
+            spent,
         } = planning;
         let keyer = Keyer::new(input.tree, &sets, &input.base, self.profile.keys);
         let total = known.len();
@@ -1334,9 +1339,24 @@ impl Observer {
             tests: tested,
             audited,
             listed,
+            spent,
+            plan_ms: None,
         });
         self.plan_notes = notes;
         Planned::Plan(line)
+    }
+
+    /// \[C-180\] The plan's whole took `wall_ms`, from its context to its line: what of it was its
+    /// own, beyond the build it made for COMMAND and its reading of that build, which the run
+    /// records as the plan's cost. Nothing when no plan was made.
+    pub fn plan_took(&mut self, wall_ms: u64) {
+        if let Some(plan) = self.plan.as_mut() {
+            plan.plan_ms = Some(
+                wall_ms
+                    .saturating_sub(plan.spent.build_ms)
+                    .saturating_sub(plan.spent.reading_ms),
+            );
+        }
     }
 
     /// \[C-39\] What the plan says once, before its line, each a line after `hushrun: `.
@@ -1574,7 +1594,17 @@ impl Observer {
         }
         let by_unit = read.failures_by_unit;
         let failed_words = mode.words.failed.clone();
+        // \[C-180\] What this run's plan cost: its own time, and the build read again after COMMAND
+        // when its reading couldn't be kept.
+        let cost = match &how {
+            How::Plan(plan) => plan.plan_ms.map(|plan_ms| units::PlanCost {
+                plan_ms,
+                read_ms: read.spent.reading_ms,
+            }),
+            _ => None,
+        };
         let mut observed = decide(end, &self.tests, &mode, read, &map, at, how);
+        observed.cost = cost;
         // \[C-32\] What holds for the whole run, said once: a start that didn't say what it saw,
         // or, in a run that failed whose failures aren't told by unit, the adapter's words for why
         // no pass of it is kept (Maven's cases no class owns, a facts file's `notKept`).
@@ -2365,6 +2395,8 @@ pub struct Observed {
     /// \[C-41\] The test files that ran whole but for tests reused one by one: their hint is
     /// this machine's to send, as a test file that ran is.
     partly: BTreeSet<String>,
+    /// \[C-180\] What this run's plan cost, when a plan was made and measured.
+    pub cost: Option<units::PlanCost>,
 }
 
 impl Observed {

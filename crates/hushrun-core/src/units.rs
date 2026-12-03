@@ -912,6 +912,25 @@ pub fn decided(facts: &Facts, run: &RunFacts) -> Decision {
     }
 }
 
+/// \[C-180, ADR 0180\] What planning a run's reuse cost beyond the build it made for COMMAND,
+/// which COMMAND would otherwise have made itself, in milliseconds: `plan_ms`, the plan's own
+/// time less that build and its reading of it (the lookup, the lists, the keys); `read_ms`, the
+/// build read again after COMMAND because the plan's reading couldn't be kept, 0 when it was.
+/// What a run with reuse spends that one without it doesn't: a run without a plan reads the build
+/// after COMMAND too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanCost {
+    pub plan_ms: u64,
+    pub read_ms: u64,
+}
+
+impl PlanCost {
+    /// What it cost in all.
+    pub fn total_ms(&self) -> u64 {
+        self.plan_ms.saturating_add(self.read_ms)
+    }
+}
+
 /// \[C-34, ADR 0069\] How many of `reusable` units an audit runs anyway: 2%, rounded up, and at
 /// least one when there is any (RFC 0003 D5).
 pub fn audit_share(reusable: usize) -> usize {
