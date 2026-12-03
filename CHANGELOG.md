@@ -133,6 +133,36 @@ codes, environment variables, event formats, the ledger layout) are listed first
   says test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves
   documentation out`. `hushrun ready` notes the same of a check it would run when only
   documentation changed since its last pass here.
+- Contract: **`hushrun repository move OLD [NEW]`**
+  ([ADR 0188](docs/adr/0188-a-repository-that-moves.md), C-179): an owner or admin of the org
+  moves a repository on its server after it moved or was renamed on its forge, with the login
+  `hushrun login` saved: `POST {base}/v0/repositories:move` `{"from", "to"}`, `NEW` this
+  repository's id unless given. It says how long the old id still leads to the new one, or
+  `hushrun.repository.move/v1` with `--format json`. 403 exits 6; 404 (no such repository there)
+  and 409 (the new id is held already) exit 2.
+- **A repository that moved is said as such** (ADR 0188, C-179). hushrun compares
+  `hushrun.yaml`'s repository id, the remotes' and the one the server holds. Where the file and
+  `origin` name the new id and the server the old one, `hushrun doctor`'s `server protocol` says
+  `…: it moved. An owner or admin moves it on the server with hushrun repository move <old>`, and
+  `signers` is a warning that points at it, not a second failure. Where the server already
+  followed the move, it says there is nothing to move and which line of `hushrun.yaml` to change;
+  where the repository was renamed on the forge and the file still names the old id, a
+  `repository` warning gives the line. `hushrun ready` adds one note, and `hushrun init` says it
+  too and offers to change the line (`--yes`, `--dry-run`). A fork whose `upstream` remote names the
+  file's id isn't taken for a rename.
+- Contract: **Claude Code on the web's setup script**
+  ([ADR 0187](docs/adr/0187-claude-code-on-the-webs-setup-script.md), C-178):
+  `recipes/agent-clouds/claude-code-setup.sh` installs hushrun, pulls the baked and package stores
+  into the disk the environment's sessions start from (a public repository's; a private one's come
+  with the session-start hook, since setup sees no variable and no Network secret), installs
+  through the package store, fetches results and records `claude-setup` in the setup record
+  (`hushrun hook record claude-setup …`). `hushrun doctor` there expects `claude-setup` and
+  `session-start`, and says how old the setup's disk is, which is no fault; doctor's JSON `setup.by`
+  may be `claude-setup`. `hushrun init --agent-clouds claude-code` gives the recipe's link.
+- **Cursor's pre-push hook from an agent's start** (ADR 0187, C-145): `hushrun init --agent-clouds
+  cursor` adds `"start": "hushrun hook install -q || true"` to `.cursor/environment.json`, after a
+  `start` already there, so the hook is in the folder Cursor makes as the agent starts before the
+  agent's first hushrun command.
 - `cargo xtask bench-run` times `hushrun run NAME -- COMMAND` against COMMAND run plainly, for
   `true`, `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
   after a delay and on one that never answers, and fails when a median is over the plain one by

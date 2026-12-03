@@ -193,6 +193,40 @@ summary of each plan job shows the decision and why.
   validate before pushing with `hushrun run --isolated`; see [the agent guide](agents.md). Set the
   reusable workflow's `isolated: true` so CI runs checks in the same pinned images.
 
+## Moving or renaming a repository
+
+hushrun's server holds a repository's events, results and signers under its id, such as
+`github.com/jdoe/shop`. After the repository moves to another owner or is renamed on GitHub, say
+to `github.com/acme/shop`, `hushrun doctor` compares three ids: the one `hushrun.yaml` names, the
+one the `origin` remote names, and the one the server holds for the repository's URL. It says
+which case you are in, and what to do:
+
+- **It moved, and the server didn't follow**: `hushrun.yaml` and `origin` name the new id, and the
+  server the old one. `server protocol` fails with `…: it moved. An owner or admin moves it on the
+  server with hushrun repository move github.com/jdoe/shop`, and `signers` is a warning that
+  points at that line. An owner or admin of the org, signed in with `hushrun login`, runs:
+
+  ```bash
+  hushrun repository move github.com/jdoe/shop
+  ```
+
+  The new id is this repository's unless you name it (`hushrun repository move OLD NEW`). The
+  server answers how long the old id still leads to the new one. Anyone else gets 403 and exit 6; a
+  new id the server holds already gets 409, and an old id it doesn't hold 404, both exit 2.
+- **The server followed by itself**: `origin` and the server name the new id, and `hushrun.yaml`
+  the old one. A connected repository on GitHub keeps its numeric id through a rename, so the
+  server can follow it with nobody asking. There is nothing to move: change `repository:` in
+  `hushrun.yaml` to the new id, and commit it.
+- **Renamed, and the file not edited yet**: `hushrun.yaml` (and the server) name the old id, and
+  `origin` the new one. doctor warns with the line to change, and the move to run after it when the
+  server still holds the old id. A fork whose `upstream` remote names the repository's id isn't
+  taken for a rename.
+
+`hushrun ready` adds one note in each case, and `hushrun init` says it too and offers to change
+the `repository:` line for you (`--yes` changes it, `--dry-run` shows it). A URL that holds a
+repository none of these names is still `one URL holds one repository`: check
+`repository_url:` and `HUSHRUN_REPOSITORY_URL`.
+
 ## Merge queues
 
 A check's key comes from the files it reads, not from the branch or the event, so a merge queue
