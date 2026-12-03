@@ -36,6 +36,10 @@ since nothing said.
    COMMAND's environment's changes), whoever asks (the runner's variables, the plan's metadata,
    the keys' roots). `cargo metadata` is asked once while the manifests and lockfile it read keep
    their stamps. A run asks one `rustc -vV` and one `rustc --print sysroot`.
+3. **Each phase says what it took, under `-v`.** The plan's build, `cargo metadata`, the dep-info
+   read, the lookup, the reading after COMMAND (and whether it kept the plan's, or why not) and
+   the store's write, each as it ends. What the research couldn't tell, where hushrun's own time
+   goes, can then be read from any run.
 
 ## What is given up
 

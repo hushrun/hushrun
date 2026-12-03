@@ -904,6 +904,63 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
     );
 }
 
+// covers: C-180
+// \[ADR 0180\] Under `-v`, a run with reuse says how long each of its own phases took, in the
+// order they happen: the plan's build, `cargo metadata`, the dep-info read, the lookup, then after
+// COMMAND the reading and the store's write. Names and order only: never how long.
+#[test]
+fn each_phase_of_reuse_says_how_long_it_took_under_v() {
+    let r = env_repo();
+    let ran = r.run(
+        &[
+            "-v",
+            "run",
+            "test",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+            "--locked",
+        ],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let phases: Vec<&str> = ran
+        .stderr
+        .lines()
+        .filter_map(|line| line.split_once("phase: ")?.1.split_once(':'))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "plan build",
+            "metadata",
+            "dep-info read",
+            "lookup",
+            "read after COMMAND",
+            "store write"
+        ],
+        "{}",
+        ran.stderr
+    );
+    // Without `-v`, none.
+    edit_other(&r, 1);
+    let quiet = r.run(
+        &[
+            "run",
+            "test",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+            "--locked",
+        ],
+        &[],
+    );
+    assert!(!quiet.stderr.contains("phase: "), "{}", quiet.stderr);
+}
+
 // covers: C-31, C-32, C-34
 // \[ADR 0178\] `env -u NAME cargo …` is Cargo's, and a variable the launcher unsets is unset for
 // the plan's build, the reading after COMMAND and every key: a run with it set in hushrun's

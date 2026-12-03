@@ -1117,7 +1117,10 @@ impl Observer {
             ));
         }
         let keyed = keyed(&keyer, &known, &self.tests);
-        let lookup = match shared::lookup(input.store, all_keys(&keyed), input.counts) {
+        let looking = std::time::Instant::now();
+        let lookup = shared::lookup(input.store, all_keys(&keyed), input.counts);
+        adapter::phase("lookup", looking, None);
+        let lookup = match lookup {
             Ok(lookup) => lookup,
             Err(why) => return Planned::Everything(format!("can't read which passed ({why})")),
         };
@@ -2470,7 +2473,10 @@ impl Observed {
             hints: &self.received,
             now_ms: now.millis(),
         };
-        if let Err(err) = db::write(&at.path, &write) {
+        let writing = std::time::Instant::now();
+        let written = db::write(&at.path, &write);
+        adapter::phase("store write", writing, None);
+        if let Err(err) = written {
             tracing::debug!("what the test files read wasn't kept: {}", err.why());
         }
     }
