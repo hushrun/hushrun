@@ -286,6 +286,7 @@ mod tests {
         let (level, text) = said(By::CursorBuild, Seen::Never);
         assert_eq!(level, Level::Warning);
         for needle in [
+            "or this agent started before the Build ended, as the first one after a change to the environment does: the next agent boots its disk",
             "environment.json location",
             "default branch",
             "root",
