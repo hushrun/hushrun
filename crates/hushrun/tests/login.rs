@@ -1227,9 +1227,14 @@ fn an_unreachable_backend_just_runs() {
     let run = ran(cmd, UNIT);
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(run.stdout.contains("git version"));
+    // \[ADR 0174\] Outside CI the run tries again only as long as the check waits (C-174), and
+    // says it got no answer in that time; with the whole budget it says what went wrong.
     assert!(
         run.stderr
-            .contains("unit running: can't read earlier results"),
+            .contains("unit running: acme didn't answer within ")
+            || run
+                .stderr
+                .contains("unit running: can't read earlier results"),
         "{}",
         run.stderr
     );
