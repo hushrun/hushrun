@@ -62,6 +62,12 @@ codes, environment variables, event formats, the ledger layout) are listed first
   they mean the same with reuse as without; they left it out, and reuse looked faster than it
   was. A run whose reuse cost more than it saved says so at the end of its last line: `; reuse
   saved about 0s and cost about 1.4s`.
+- **Doctests run each in its own process again with `tests` on**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180). `cargo test` had
+  rustdoc start them through hushrun's target runner, so a merged doctest binary ran them all in
+  one process and warned `No rustdoc doctest environment variable provided`. The runner now
+  gives it `RUSTDOC_DOCTEST_BIN_PATH`, as rustdoc does with no runner, unless it chains to a runner
+  of the environment's.
 - **A run with reuse decides before its build whether planning pays**
   ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180, C-36): from how
   long each test binary took here and what the check's last plan cost, when the binaries whose

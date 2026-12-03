@@ -63,6 +63,15 @@ since nothing said.
    files, so the next prediction has their times. `HUSHRUN_PLAN_COST_MS` sets the cost for a test
    suite, whose tiny fixtures would otherwise stand down by the speed of the machine.
 
+6. **Doctests run as they do without hushrun.** rustdoc's source sets `RUSTDOC_DOCTEST_BIN_PATH`
+   on a merged doctest binary only when it starts it with no runner; started through a runner,
+   the binary runs every doctest in one process and warns that it does. hushrun's target runner,
+   when it chains to no runner of the environment's, gives a binary in a folder rustdoc made
+   (`rustdoctest…`) that variable with its own path, as rustdoc would have: the binary then starts
+   each doctest itself, in a process of its own, outside the runner, as it would without hushrun.
+   Behind a runner of the person's (an emulator for another target), it is left as it is: the
+   binary would start each doctest outside that runner.
+
 ## What is given up
 
 A stamp is not a hash: a build that rewrote a file to the same size, at the same modification

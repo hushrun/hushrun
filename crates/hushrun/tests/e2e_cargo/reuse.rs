@@ -1010,6 +1010,46 @@ fn a_runs_time_holds_the_plans_build_and_says_when_reuse_cost_more_than_it_saved
 }
 
 // covers: C-180
+// \[ADR 0180\] With the target runner set, `cargo test` has rustdoc start its doctests through
+// it, and rustdoc then doesn't tell a merged doctest binary its path: each doctest ran in one
+// process, with a warning. The runner tells it, as rustdoc does without one: each doctest runs in
+// a process of its own, which this doctest checks, and nothing warns.
+#[test]
+fn doctests_started_through_the_runner_each_run_in_a_process_of_their_own() {
+    let r = new_repo(&[
+        (
+            "hushrun.yaml",
+            "version: 1\nrepository: example.com/acme/ws\nchecks:\n  test:\n    tests: reuse\n",
+        ),
+        (".gitignore", "target/\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"docs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "/// ```\n/// assert!(std::env::var_os(\"RUSTDOC_DOCTEST_RUN_NB_TEST\").is_some(), \"not in a process of its own\");\n/// ```\npub fn one() {}\n\n/// ```\n/// assert_eq!(2, 1 + 1);\n/// ```\npub fn two() {}\n",
+        ),
+    ]);
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline", "-q"])
+        .current_dir(&r.repo)
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .expect("cargo");
+    assert!(lock.success());
+    git::commit_all(&r.repo, "lock");
+    let ran = r.run(&["run", "test", "--", "cargo", "test", "--locked"], &[]);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(
+        !ran.stderr
+            .contains("No rustdoc doctest environment variable provided"),
+        "{}",
+        ran.stderr
+    );
+}
+
+// covers: C-180
 // \[ADR 0180\] Before its build, a run decides whether planning pays, from what this machine
 // recorded and the files now: a change that reaches every test binary predicts no saving against a
 // plan that cost a second here, so it stands down, says so, and makes no plan's build; `hushrun
