@@ -358,6 +358,68 @@ fn a_hushrun_yaml_that_names_no_repository_takes_the_origin_remotes() {
     );
 }
 
+/// `hushrun doctor`'s line named `name`, as it prints it: `<level>  <name>  <detail>`.
+fn doctor_line(doctor: &Ran, name: &str) -> String {
+    doctor
+        .stdout
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some(name))
+        .unwrap_or_else(|| panic!("no {name} line: {}", doctor.stdout))
+        .to_string()
+}
+
+// covers: C-17, C-22
+#[test]
+fn doctor_finds_nothing_wrong_where_hushrun_run_needs_no_file_and_no_server() {
+    let r = Repo::new();
+    // No hushrun.yaml at all.
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert_eq!(doctor.code, 0, "{}{}", doctor.stdout, doctor.stderr);
+    assert!(!doctor.stdout.contains("FAIL"), "{}", doctor.stdout);
+    assert!(
+        doctor_line(&doctor, "hushrun.yaml").ends_with("none: one scope, every file"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        doctor_line(&doctor, "server").ends_with(
+            "none: this repository records no events (no repository_url); results: this machine only"
+        ),
+        "{}",
+        doctor.stdout
+    );
+    // A file that names its repository and checks, and no URL.
+    r.write(
+        "hushrun.yaml",
+        "version: 1\nrepository: github.com/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\n",
+    );
+    git::commit_all(&r.repo, "checks");
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert_eq!(doctor.code, 0, "{}{}", doctor.stdout, doctor.stderr);
+    assert!(
+        doctor_line(&doctor, "server").contains("none: this repository records no events"),
+        "{}",
+        doctor.stdout
+    );
+    for skipped in ["server protocol", "signers", "transparency log"] {
+        assert!(!doctor.stdout.contains(skipped), "{}", doctor.stdout);
+    }
+    // A file that deploys needs the URL its events go to.
+    r.write(
+        "hushrun.yaml",
+        "version: 1\nrepository: github.com/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\ndeploy:\n  require: [unit]\n",
+    );
+    git::commit_all(&r.repo, "deploy");
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert_eq!(doctor.code, 2, "{}{}", doctor.stdout, doctor.stderr);
+    let server = doctor_line(&doctor, "server");
+    assert!(
+        server.starts_with("FAIL") && server.contains("no repository URL"),
+        "{}",
+        doctor.stdout
+    );
+}
+
 // covers: C-2, C-14
 #[test]
 fn a_hushrun_yaml_that_names_no_repository_in_a_clone_without_origin_says_the_line_to_add() {

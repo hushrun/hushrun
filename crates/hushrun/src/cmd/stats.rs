@@ -79,8 +79,12 @@ fn counts_here(app: &App<'_>) -> bool {
         Backend::select(root.as_deref()),
         Ok(Selection::On(backend)) if backend.local().is_some()
     );
-    here && Content::open(app.global, Source::Repo(Snapshot::default()))
-        .is_ok_and(|content| app.ledger_url(content.policy.as_ref()).is_err())
+    here && Content::open(app.global, Source::Repo(Snapshot::default())).is_ok_and(|content| {
+        !matches!(
+            app.events_place(content.policy.as_ref()),
+            crate::app::Events::At(_)
+        )
+    })
 }
 
 /// The repository's events, counted by kind and digest.
