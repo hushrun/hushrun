@@ -94,6 +94,21 @@ codes, environment variables, event formats, the ledger layout) are listed first
   the same, and what Cursor's own limits mean: the toolchain first in the install, drafts that
   agents don't boot, and stores at most about a day old.
 
+### Fixed
+
+- **A Cursor cloud agent's ID token is minted as Cursor documents it**
+  ([ADR 0185](docs/adr/0185-cursors-id-token-socket-as-documented.md), C-142):
+  `POST /v1/tokens/oidc` sends `{"aud": …}`, which Cursor's socket answers, where hushrun sent
+  `{"audience": …}`, which it answered 400 `invalid_json`. The cache keeps the token until the
+  answer's `expires_at`. An answer that isn't a 2xx is said with its `error` code, as in
+  `Cursor's socket answered 400 (invalid_json) for an ID token`; a 429, 503, 500, 502 or 504, or a
+  socket not there yet, is asked again twice at most within 10 s, after its `Retry-After`; a 403
+  is `Cursor refused to mint an ID token (403)`. Runs started together mint one token and make
+  one session (`<cache dir>/cursor-oidc.lock`, and `sessions.json`'s lock held from the read to
+  the save). A token that names no team, a personal account's, is sent nowhere, and `whoami`,
+  doctor's `credential` line, `login --session` and the run say that such an account can't be
+  linked and to set `HUSHRUN_AGENT` in the Cursor environment instead.
+
 ## [0.23.0] - 2026-12-01
 
 ### Changed
