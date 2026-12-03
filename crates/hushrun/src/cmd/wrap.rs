@@ -99,7 +99,8 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
             // that nothing is sent between a person and COMMAND (C-172).
             if Env::from_process().get(variants::INSIDE_A_RUN).is_none()
                 && crate::detach::mode() == crate::detach::Mode::Synchronous
-                && let Some(flushed) = backend.flush_decisions()
+                && let Some(flushed) =
+                    backend.flush_decisions(&mut |entry| as_it_ran(global, entry))
                 && flushed.sent > 0
             {
                 say.line(format_args!(
@@ -320,6 +321,25 @@ fn skip_or_run(
     if let (Some(code), Some(backend)) = (code, backend) {
         // B-31: a token's lookup from CI names the repository the run is of.
         backend.names_repository(code.repository_here().as_deref());
+        // \[ADR 0173\] What came of this check's last runs here, which ended before their
+        // results were recorded, when nobody was told yet (C-173).
+        if !inside_run() && crate::detach::mode() == crate::detach::Mode::Detached {
+            let like = code.result(
+                check,
+                command,
+                Verdict::Skip,
+                None,
+                now(global),
+                0,
+                None,
+                BTreeMap::new(),
+                None,
+                None,
+            );
+            for line in backend.untold(&like) {
+                say.line(format_args!("{check}: {line}"));
+            }
+        }
         // \[ADR 0049\] The newest result that counts in this job, and this variant (C-10).
         let variant = code.variant.as_ref().map(|variant| variant.key.as_str());
         if args.force {
@@ -849,6 +869,49 @@ fn skip_or_run(
                 .map(|unit| (unit.clone(), hushrun_core::units::State::NotRun))
                 .collect(),
         };
+    }
+    // \[ADR 0173\] Where a run leaves work behind, a plain check's run ends here: its result is
+    // kept whole, in one file, and a process of its own sees that the files didn't change and
+    // records it (C-173). A check with a rule to measure, test files to observe or a build to
+    // close does that work itself, as before, and so does CI.
+    if crate::detach::mode() == crate::detach::Mode::Detached
+        && code.rule.is_none()
+        && session.is_none()
+        && observed.is_none()
+        && build.session.is_none()
+        && backend.leaves_records()
+    {
+        let result = code.result(
+            check,
+            command,
+            verdict,
+            status.code(),
+            started_at,
+            duration_ms,
+            None,
+            BTreeMap::new(),
+            reports.clone(),
+            anyway,
+        );
+        let files = code.live.then(|| crate::outbox::Files {
+            dir: dir.to_path_buf(),
+            scopes: (args.content.scopes.scopes.iter())
+                .map(|scope| scope.to_string())
+                .collect(),
+            config: global.config.clone(),
+            config_ref: global.config_ref.clone(),
+        });
+        if backend.leave(&code.key, &result, files) {
+            crate::detach::start(global, &[]);
+            if verdict == Verdict::Pass {
+                say.line(format_args!(
+                    "{outcome}; it is recorded after this run, and then it won't run again on this code{flaky}"
+                ));
+            } else {
+                say.line(format_args!("{outcome}{flaky}"));
+            }
+            return ExitCode::from(exit);
+        }
     }
     // B-20: COMMAND starts no more: what its compiles came to, whatever its exit codes. A run
     // that returned before here said it when it returned (`BuildRun`'s drop).
@@ -1928,6 +1991,46 @@ impl Code {
         let (content, subject) = content_now(global, args)?;
         let external = content.external(&subject.scope)?;
         Ok(subject.digest == self.digest && external == self.external)
+    }
+}
+
+/// \[ADR 0173\] Whether the files of `entry`, a result a run left in the outbox, are still the
+/// ones that run started on (C-173): the scope's digest and what it declares outside the
+/// repository, read again where the run was, as [`Code::unchanged`] reads them. Whatever keeps
+/// them from being read is a change: a result that can't be shown to be for this code is
+/// dropped, which costs a run.
+pub(crate) fn as_it_ran(
+    global: &GlobalOpts,
+    entry: &crate::outbox::Entry,
+) -> crate::outbox::Outcome {
+    use crate::outbox::Outcome;
+    let Some(files) = &entry.files else {
+        return Outcome::Changed;
+    };
+    let mut global = global.clone();
+    global.repo = Some(files.dir.clone());
+    global.config.clone_from(&files.config);
+    global.config_ref.clone_from(&files.config_ref);
+    let read = || -> anyhow::Result<bool> {
+        let scopes = crate::cli::ScopeOpts {
+            scopes: (files.scopes.iter())
+                .map(|scope| ScopeName::new(scope.as_str()))
+                .collect::<Result<_, _>>()?,
+            all_scopes: false,
+        };
+        let content =
+            Content::open(&global, Source::Repo(Snapshot::Worktree)).map_err(|f| f.error)?;
+        let subject = content.subject(&scopes, None).map_err(|f| f.error)?;
+        let external = content.external(&subject.scope)?;
+        Ok(subject.digest == entry.result.digest && external == entry.result.external)
+    };
+    match read() {
+        Ok(true) => Outcome::Unchanged,
+        Ok(false) => Outcome::Changed,
+        Err(err) => {
+            tracing::debug!("{}: its files can't be read again: {err:#}", entry.key);
+            Outcome::Changed
+        }
     }
 }
 

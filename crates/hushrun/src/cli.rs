@@ -25,7 +25,7 @@ pub struct Cli {
 /// Options every command accepts (§10.1). Precedence: flags, then environment, then
 /// `hushrun.yaml`, then defaults. hushrun reads the variables itself once the command line is
 /// parsed (`crate::environment`): clap refuses a bad flag, but a variable never stops a command.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
     /// Run as if hushrun was started in DIR.
     #[arg(short = 'C', long = "repo", global = true, value_name = "DIR")]

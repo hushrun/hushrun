@@ -24,6 +24,8 @@ pub struct Flushed {
     pub refused: usize,
     pub expired: usize,
     pub waiting: usize,
+    /// \[ADR 0173\] Results of runs whose files changed while they ran, or right after.
+    pub dropped: usize,
 }
 
 /// Sends what the outbox holds for the backend `hushrun run` records to here, and prints
@@ -31,7 +33,9 @@ pub struct Flushed {
 pub fn send(global: &GlobalOpts) -> Flushed {
     let root = repository_root(global);
     let flushed = match Backend::select(root.as_deref()) {
-        Ok(Selection::On(backend)) => backend.flush_waiting(),
+        Ok(Selection::On(backend)) => {
+            backend.flush_waiting(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry))
+        }
         _ => None,
     };
     let waiting = crate::outbox::directory()
@@ -39,12 +43,15 @@ pub fn send(global: &GlobalOpts) -> Flushed {
             crate::outbox::entries(&dir)
                 .iter()
                 .filter(|entry| {
-                    crate::outbox::decide(
-                        entry.state,
-                        entry.created_at,
-                        crate::outbox::now_ms(),
-                        None,
-                    ) == crate::outbox::State::Pending
+                    matches!(
+                        crate::outbox::decide(
+                            entry.state,
+                            entry.created_at,
+                            crate::outbox::now_ms(),
+                            None,
+                        ),
+                        crate::outbox::State::Pending | crate::outbox::State::Ran
+                    )
                 })
                 .count()
         })
@@ -55,6 +62,7 @@ pub fn send(global: &GlobalOpts) -> Flushed {
         refused: flushed.refused,
         expired: flushed.expired,
         waiting,
+        dropped: flushed.dropped,
     }
 }
 
@@ -71,6 +79,7 @@ pub fn run(global: &GlobalOpts, args: &FlushArgs) -> CmdResult {
             "refused": flushed.refused,
             "expired": flushed.expired,
             "waiting": flushed.waiting,
+            "dropped": flushed.dropped,
         }))?;
         return Ok(Exit::Ok);
     }
@@ -90,7 +99,7 @@ fn left_behind(global: &GlobalOpts, args: &FlushArgs) {
     let Ok(Selection::On(backend)) = Backend::select(root.as_deref()) else {
         return;
     };
-    let _ = backend.flush();
+    let _ = backend.flush(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry));
     for key in &args.refresh {
         if let Ok(key) = hushrun_core::digest::Digest::from_hex(key) {
             backend.refresh_own_pass(&key);
@@ -114,6 +123,12 @@ pub fn said(flushed: &Flushed) -> String {
         parts.push(format!(
             "{} given up after 7 days",
             results(flushed.expired)
+        ));
+    }
+    if flushed.dropped > 0 {
+        parts.push(format!(
+            "{} not recorded: files changed while the check ran, or right after",
+            results(flushed.dropped)
         ));
     }
     if flushed.waiting > 0 {

@@ -6,7 +6,11 @@
 //!
 //! | From | To | When |
 //! |---|---|---|
-//! | none | `pending` | a result's request didn't reach its server |
+//! | none | `pending` | a result's request didn't reach its server, or a skip is left for a flush |
+//! | none | `ran` | \[ADR 0173\] a run ended, and left the check that its files didn't change, and its record, for after it |
+//! | `ran` | `pending` | the files are still the ones the run started on |
+//! | `ran` | `dropped` | they aren't, or can't be read: the result is for no code |
+//! | `ran` | `expired` | 7 days passed |
 //! | `pending` | `sent` | the server took it (2xx) |
 //! | `pending` | `refused` | the server refused it for good (4xx but 408 and 429) |
 //! | `pending` | `expired` | 7 days passed, by this machine's clock when read |
@@ -46,6 +50,11 @@ pub const KEPT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
+    /// \[ADR 0173\] A run ended with this result; nothing yet says its files stayed as they
+    /// were while it ran.
+    Ran,
+    /// \[ADR 0173\] The files changed: the result is for neither version, and is never sent.
+    Dropped,
     Pending,
     Sent,
     Refused,
@@ -61,15 +70,21 @@ pub enum Outcome {
     Refused,
     /// It didn't reach the server, or the server failed (5xx, 408, 429).
     Unreachable,
+    /// \[ADR 0173\] The files are the ones the run started on.
+    Unchanged,
+    /// \[ADR 0173\] The files aren't the ones the run started on, or can't be read.
+    Changed,
 }
 
 /// The one function that decides an entry's state: what it was, when it was written, the time
 /// now, and what a try to send it found, if one was made.
 pub fn decide(state: State, created_at: i64, now: i64, outcome: Option<Outcome>) -> State {
     match (state, outcome) {
+        (State::Ran, Some(Outcome::Unchanged)) => State::Pending,
+        (State::Ran, Some(Outcome::Changed)) => State::Dropped,
         (State::Pending, Some(Outcome::Accepted)) => State::Sent,
         (State::Pending, Some(Outcome::Refused)) => State::Refused,
-        (State::Pending, _) if now - created_at >= KEPT_MS => State::Expired,
+        (State::Ran | State::Pending, _) if now - created_at >= KEPT_MS => State::Expired,
         (state, _) => state,
     }
 }
@@ -99,6 +114,30 @@ pub struct Entry {
     /// When it was sent, refused or given up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<i64>,
+    /// \[ADR 0173\] Where the files of a `ran` entry are, to see whether they changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Files>,
+    /// \[ADR 0173\] The run that left it ended before anything came of it: what came of it, a
+    /// refusal or a drop, is still to tell, by the next run of its check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
+}
+
+/// \[ADR 0173\] What a later process needs to digest the files a run started on again: where
+/// hushrun ran, and what of its command line says which files and whose `hushrun.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Files {
+    /// The directory hushrun ran in, absolute.
+    pub dir: PathBuf,
+    /// `--scope`, as given.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// `--config`, as given, from `dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+    /// `--config-ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_ref: Option<String>,
 }
 
 /// `<cache dir>/outbox`.
@@ -212,6 +251,32 @@ pub fn keep(
     credential: &str,
     result: &RunResult,
 ) -> io::Result<()> {
+    keep_as(dir, key, base, credential, result, None, false)
+}
+
+/// \[ADR 0173\] Keeps `result`, with which a run just ended, for a flush to check and send
+/// (C-173): `ran` with `files`, where they are, when they could have changed under the run;
+/// `pending` without, as for a run of a revision. What comes of it is still to tell.
+pub fn leave(
+    dir: &Path,
+    key: &Digest,
+    base: &str,
+    credential: &str,
+    result: &RunResult,
+    files: Option<Files>,
+) -> io::Result<()> {
+    keep_as(dir, key, base, credential, result, files, true)
+}
+
+fn keep_as(
+    dir: &Path,
+    key: &Digest,
+    base: &str,
+    credential: &str,
+    result: &RunResult,
+    files: Option<Files>,
+    untold: bool,
+) -> io::Result<()> {
     let body = serde_json::to_vec(result)?;
     let id = Digest::of(&body).hex();
     let _lock = Lock::take(dir)?;
@@ -219,6 +284,7 @@ pub fn keep(
         if existing.id == id
             && existing.credential == credential
             && existing.state == State::Pending
+            && files.is_none()
         {
             return Ok(());
         }
@@ -226,7 +292,7 @@ pub fn keep(
             && existing.result.result != crate::results::Verdict::Skip
             && result.result == crate::results::Verdict::Skip
         {
-            if existing.state == State::Pending {
+            if matches!(existing.state, State::Pending | State::Ran) {
                 return Ok(());
             }
             if matches!(existing.state, State::Sent | State::Refused) {
@@ -241,7 +307,11 @@ pub fn keep(
         dir,
         &Entry {
             schema: SCHEMA.to_string(),
-            state: State::Pending,
+            state: if files.is_some() {
+                State::Ran
+            } else {
+                State::Pending
+            },
             key: key.hex(),
             id,
             base: base.to_string(),
@@ -251,8 +321,37 @@ pub fn keep(
             attempts: 0,
             last_error: None,
             settled_at: None,
+            files,
+            untold,
         },
     )
+}
+
+/// \[ADR 0173\] What came of the results earlier runs of this check left (C-173) that nobody was
+/// told: each entry `dropped` or `refused` and still `untold` that `mine` takes, marked told
+/// under the lock, so that one run says it once.
+pub fn tell(dir: &Path, mine: &dyn Fn(&Entry) -> bool) -> Vec<Entry> {
+    let untold = |entry: &Entry| {
+        entry.untold && matches!(entry.state, State::Dropped | State::Refused) && mine(entry)
+    };
+    // Most runs find nothing: no lock for that.
+    if !entries(dir).iter().any(untold) {
+        return Vec::new();
+    }
+    let Ok(_lock) = Lock::take(dir) else {
+        return Vec::new();
+    };
+    let mut told = Vec::new();
+    for mut entry in entries(dir) {
+        if !untold(&entry) {
+            continue;
+        }
+        entry.untold = false;
+        if write(dir, &entry).is_ok() {
+            told.push(entry);
+        }
+    }
+    told
 }
 
 /// Every entry that reads, in no order.
@@ -300,6 +399,8 @@ pub struct Flushed {
     pub refused: usize,
     pub expired: usize,
     pub pending: usize,
+    /// \[ADR 0173\] Results of runs whose files changed, which are never sent.
+    pub dropped: usize,
 }
 
 /// Holds `flush.lock` in `dir` while it lives: one flush at a time. It is another lock than
@@ -346,6 +447,9 @@ pub struct Sender<'a> {
     /// How long to wait for a flush under way before leaving it to that flush: `hushrun ready`
     /// and `hushrun flush` wait, since what they say next depends on it; a run never does.
     pub wait: Option<std::time::Duration>,
+    /// \[ADR 0173\] Whether the files of a `ran` entry are still the ones its run started on:
+    /// [`Outcome::Unchanged`] or [`Outcome::Changed`].
+    pub check: &'a mut dyn FnMut(&Entry) -> Outcome,
     /// Sends one entry, and says what the try found.
     pub send: &'a mut dyn FnMut(&Entry) -> Tried,
     /// Sends several skips in one request, and says what the server made of each, in order;
@@ -372,8 +476,10 @@ fn settle(
     let before = entry.state;
     let outcome = tried.as_ref().map(|(outcome, _)| *outcome);
     let state = decide(before, entry.created_at, now, outcome);
-    if let Some((_, why)) = tried {
-        entry.attempts += 1;
+    if let Some((found, why)) = tried {
+        if !matches!(found, Outcome::Unchanged | Outcome::Changed) {
+            entry.attempts += 1;
+        }
         entry.last_error = why;
     }
     if state != before {
@@ -407,6 +513,7 @@ pub fn flush(
         Sender {
             skips: true,
             wait: None,
+            check: &mut |_| Outcome::Changed,
             send,
             send_skips: &mut |_| None,
         },
@@ -431,6 +538,7 @@ pub fn flush_with(
         Some((before, State::Sent)) if before != State::Sent => flushed.sent += 1,
         Some((before, State::Refused)) if before != State::Refused => flushed.refused += 1,
         Some((before, State::Expired)) if before != State::Expired => flushed.expired += 1,
+        Some((before, State::Dropped)) if before != State::Dropped => flushed.dropped += 1,
         // Still pending; or another entry by now, which a newer run kept, pending too.
         Some((_, State::Pending)) | None if ours => flushed.pending += 1,
         _ => {}
@@ -438,8 +546,25 @@ pub fn flush_with(
     // A server out of reach is out of reach for the rest: the others wait for the next flush.
     let mut down = false;
     let mut skips = Vec::new();
-    for entry in entries(dir) {
+    for mut entry in entries(dir) {
         let ours = entry.base == base && entry.credential == credential;
+        // \[ADR 0173\] First whether a run's files stayed as they were, whoever's the entry
+        // is: that needs no server. Unchanged, it is pending, and goes on as one.
+        if decide(entry.state, entry.created_at, now, None) == State::Ran {
+            let found = (sender.check)(&entry);
+            let why = (found == Outcome::Changed)
+                .then(|| "the files changed while it ran, or right after".to_string());
+            match settle(dir, &entry, Some((found, why)), now)? {
+                Some((_, State::Pending)) => match read(dir, &entry.key, &entry.base) {
+                    Some(now_pending) => entry = now_pending,
+                    None => continue,
+                },
+                settled => {
+                    count(settled, ours);
+                    continue;
+                }
+            }
+        }
         let pending = decide(entry.state, entry.created_at, now, None) == State::Pending;
         if pending && ours && entry.result.result == crate::results::Verdict::Skip {
             skips.push(entry);
@@ -482,7 +607,7 @@ const SETTLED_MS: i64 = KEPT_MS;
 /// temporary file a writer that stopped left a day ago.
 fn prune(dir: &Path, now: i64) {
     for entry in entries(dir) {
-        if entry.state != State::Pending
+        if !matches!(entry.state, State::Pending | State::Ran)
             && entry.settled_at.is_some_and(|at| now - at >= SETTLED_MS)
         {
             let _ = std::fs::remove_file(path_of(dir, &entry.key, &entry.base));
@@ -542,13 +667,22 @@ mod tests {
             decide(S::Pending, 0, 7 * day, Some(O::Unreachable)),
             S::Expired
         );
+        // A run's result is pending once its files are seen unchanged, and never sent before.
+        assert_eq!(decide(S::Ran, 0, day, Some(O::Unchanged)), S::Pending);
+        assert_eq!(decide(S::Ran, 0, day, Some(O::Changed)), S::Dropped);
+        assert_eq!(decide(S::Ran, 0, day, Some(O::Accepted)), S::Ran);
+        assert_eq!(decide(S::Ran, 0, day, None), S::Ran);
+        assert_eq!(decide(S::Ran, 0, 7 * day, None), S::Expired);
+        assert_eq!(decide(S::Pending, 0, day, Some(O::Changed)), S::Pending);
         // Settled stays settled, whatever a later try says.
-        for state in [S::Sent, S::Refused, S::Expired] {
+        for state in [S::Sent, S::Refused, S::Expired, S::Dropped] {
             for outcome in [
                 None,
                 Some(O::Accepted),
                 Some(O::Refused),
                 Some(O::Unreachable),
+                Some(O::Unchanged),
+                Some(O::Changed),
             ] {
                 assert_eq!(decide(state, 0, 30 * day, outcome), state);
             }
@@ -575,6 +709,7 @@ mod tests {
             Sender {
                 skips: false,
                 wait: None,
+                check: &mut |_| Outcome::Changed,
                 send: &mut |_| {
                     tries += 1;
                     (Outcome::Accepted, None)
@@ -675,6 +810,7 @@ mod tests {
             Sender {
                 skips: true,
                 wait: None,
+                check: &mut |_| Outcome::Changed,
                 send: &mut |_| {
                     alone += 1;
                     (Outcome::Accepted, None)
@@ -693,6 +829,88 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].state, State::Sent);
         assert!(local(dir.path(), &fail, base, &|_| true).is_some());
+    }
+
+    // covers: C-173
+    #[test]
+    fn a_runs_result_is_sent_only_once_its_files_are_seen_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let files = || {
+            Some(Files {
+                dir: PathBuf::from("/repo"),
+                scopes: Vec::new(),
+                config: None,
+                config_ref: None,
+            })
+        };
+        let (same, changed) = (Digest::of(b"same"), Digest::of(b"changed"));
+        leave(dir.path(), &same, base, "token", &result(), files()).unwrap();
+        leave(dir.path(), &changed, base, "token", &result(), files()).unwrap();
+        // While it is `ran` it answers no lookup: nothing says it is for this code.
+        assert_eq!(
+            read(dir.path(), &same.hex(), base).unwrap().state,
+            State::Ran
+        );
+        assert!(local(dir.path(), &same, base, &|_| true).is_none());
+        // A skip never takes its place.
+        let mut skip = result();
+        skip.result = crate::results::Verdict::Skip;
+        keep(dir.path(), &same, base, "token", &skip).unwrap();
+        assert_eq!(
+            read(dir.path(), &same.hex(), base).unwrap().state,
+            State::Ran
+        );
+
+        let mut sent = Vec::new();
+        let flushed = flush_with(
+            dir.path(),
+            base,
+            "token",
+            Sender {
+                skips: true,
+                wait: None,
+                check: &mut |entry| {
+                    if entry.key == same.hex() {
+                        Outcome::Unchanged
+                    } else {
+                        Outcome::Changed
+                    }
+                },
+                send: &mut |entry| {
+                    sent.push(entry.key.clone());
+                    (Outcome::Refused, Some("the plan's limit".into()))
+                },
+                send_skips: &mut |_| None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sent, [same.hex()]);
+        assert_eq!((flushed.dropped, flushed.refused), (1, 1));
+        let dropped = read(dir.path(), &changed.hex(), base).unwrap();
+        assert_eq!(dropped.state, State::Dropped);
+        assert_eq!(dropped.attempts, 0);
+        // What came of both is told once, to whoever they are of.
+        assert!(tell(dir.path(), &|_| false).is_empty());
+        let told = tell(dir.path(), &|_| true);
+        assert_eq!(told.len(), 2);
+        assert!(tell(dir.path(), &|_| true).is_empty());
+        // A dropped result is never sent, by any later flush.
+        let mut tries = 0;
+        flush(dir.path(), base, "token", &mut |_| {
+            tries += 1;
+            (Outcome::Accepted, None)
+        })
+        .unwrap();
+        assert_eq!(tries, 0);
+        // A result left with no files to check, as a run of a revision's, is pending at once.
+        let rev = Digest::of(b"rev");
+        leave(dir.path(), &rev, base, "token", &result(), None).unwrap();
+        assert_eq!(
+            read(dir.path(), &rev.hex(), base).unwrap().state,
+            State::Pending
+        );
     }
 
     // covers: C-143

@@ -255,7 +255,7 @@ fn a_pass_this_machine_recorded_skips_without_asking_and_says_so() {
 fn a_newer_fail_on_the_server_runs_the_check_again_once_the_refresh_saw_it() {
     let fake = FakeResults::start();
     let r = Repo::new(&fake);
-    r.unit(&[DETACHED]);
+    r.unit(&[IN_THE_RUN]);
     let key = key_of_the_pass(&fake);
     eventually("the pass is this machine's own", || {
         r.own_pass(&key).is_some()
@@ -753,4 +753,229 @@ fn what_waited_is_sent_after_the_run_where_a_run_leaves_work_behind() {
     fake.answer("GET", "v0/results", 503, json!({}), 8);
     let offline = r.unit(&[IN_THE_RUN, ("HUSHRUN_OWN_PASS_SECONDS", "0")]);
     assert!(offline.contains("unit skipped"), "{offline}");
+}
+
+/// Rewrites the one outbox entry with `edit`, as a process that stopped short would leave it.
+fn edit_outbox(r: &Repo, edit: impl FnOnce(&mut Value)) {
+    let dir = r.cache().join("outbox");
+    let path = std::fs::read_dir(&dir)
+        .expect("outbox")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let name = p.file_name().expect("name").to_string_lossy().into_owned();
+            name.ends_with(".json") && !name.starts_with('.')
+        })
+        .expect("an entry");
+    let mut entry: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+    edit(&mut entry);
+    std::fs::write(&path, serde_json::to_vec_pretty(&entry).expect("json")).expect("write");
+}
+
+fn passes_recorded(fake: &FakeResults, check: &str) -> usize {
+    fake.recorded()
+        .iter()
+        .filter(|r| r["check"] == check && r["result"] == "pass")
+        .count()
+}
+
+// covers: C-173, C-172
+#[test]
+fn a_run_ends_before_its_result_is_recorded_and_the_process_it_leaves_records_it() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let delay = Duration::from_millis(1500);
+    fake.delay(delay);
+    let out = r.hushrun(UNIT, &[DETACHED]);
+    let returned = SystemTime::now();
+    let said = stderr(&out);
+    assert!(out.status.success(), "{said}");
+    // The last line promises only what is true by now.
+    assert!(
+        said.contains("unit passed in ")
+            && said.contains(
+                "; it is recorded after this run, and then it won't run again on this code"
+            ),
+        "{said}"
+    );
+    eventually("the record was sent", || {
+        requests(&fake, 0).contains(&"POST v0/results".to_string())
+    });
+    let sent = fake.arrivals()[requests(&fake, 0)
+        .iter()
+        .position(|r| r == "POST v0/results")
+        .expect("sent")];
+    // The server answers the record `delay` after it arrives: the run was back before that.
+    assert!(
+        returned < sent + delay,
+        "the run returned {:?} after its record arrived",
+        returned.duration_since(sent)
+    );
+    eventually("the pass was recorded", || {
+        passes_recorded(&fake, "unit") == 1
+    });
+    let key = key_of_the_pass(&fake);
+    eventually("the pass is this machine's own", || {
+        r.own_pass(&key).is_some()
+    });
+    eventually("nothing waits", || outbox(&r).is_empty());
+
+    // In CI the run records before it reports, and says so, as it always did.
+    let other = FakeResults::start();
+    let ci = Repo::new(&other);
+    let said = ci.unit(&[DETACHED, ("CI", "true")]);
+    assert_eq!(passes_recorded(&other, "unit"), 1, "{said}");
+    assert!(
+        said.contains("unit passed in ") && said.contains("; it won't run again on this code"),
+        "{said}"
+    );
+    assert!(outbox(&ci).is_empty());
+}
+
+// covers: C-173
+#[test]
+fn a_result_whose_process_died_is_recorded_by_the_next_ready_or_the_next_runs_process() {
+    for finisher in ["ready", "run", "flush"] {
+        let fake = FakeResults::start();
+        let r = Repo::new(&fake);
+        // The process the run leaves checks the files, then can't reach the server.
+        fake.answer("POST", "v0/results", 503, json!({}), 100);
+        let said = r.unit(&[DETACHED]);
+        assert!(said.contains("it is recorded after this run"), "{said}");
+        eventually("the process tried, and stopped", || {
+            outbox(&r)
+                .first()
+                .is_some_and(|entry| entry["state"] == "pending" && entry["attempts"] == 1)
+        });
+        fake.forget_answers();
+        // As a process killed between the run's end and its check would leave it.
+        edit_outbox(&r, |entry| {
+            entry["state"] = json!("ran");
+            entry["attempts"] = json!(0);
+        });
+        assert_eq!(passes_recorded(&fake, "unit"), 0);
+        match finisher {
+            // `hushrun ready` finishes it itself, before it says anything of the check.
+            "ready" => {
+                let ready = r.hushrun(&["ready", "--format", "json"], &[DETACHED]);
+                let report: Value = serde_json::from_slice(&ready.stdout)
+                    .unwrap_or_else(|e| panic!("{e}: {}", stderr(&ready)));
+                assert_eq!(report["checks"][0]["state"], "passed", "{report:#}");
+            }
+            // A run of another check leaves it to its own process, and doesn't wait.
+            "run" => {
+                run_check(&r, "lint", &[DETACHED]);
+            }
+            _ => {
+                let flushed = r.hushrun(&["flush"], &[DETACHED]);
+                assert!(
+                    stderr(&flushed).contains("sent 1 result"),
+                    "{}",
+                    stderr(&flushed)
+                );
+            }
+        }
+        eventually("the pass was recorded", || {
+            passes_recorded(&fake, "unit") == 1
+        });
+        // Once: whoever sends it again is told it is there already.
+        let again = r.hushrun(&["flush"], &[DETACHED]);
+        assert!(again.status.success());
+        assert_eq!(passes_recorded(&fake, "unit"), 1, "{finisher}");
+    }
+}
+
+// covers: C-173, C-22
+#[test]
+fn ready_right_after_a_run_waits_for_its_record_and_says_passed() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // The record takes a while: the run is back long before the server has it.
+    fake.delay(Duration::from_millis(700));
+    r.unit(&[DETACHED]);
+    let ready = r.hushrun(&["ready", "--format", "json"], &[DETACHED]);
+    let report: Value =
+        serde_json::from_slice(&ready.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&ready)));
+    assert_eq!(report["checks"][0]["state"], "passed", "{report:#}");
+    assert_eq!(passes_recorded(&fake, "unit"), 1);
+}
+
+// covers: C-173
+#[test]
+fn a_check_that_changes_its_files_is_dropped_and_the_next_run_says_so() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // The check writes a file git doesn't ignore: its pass is for neither version.
+    std::fs::write(r.repo.join("checks/test.sh"), "date > out.txt\nexit 0\n").expect("write");
+    git::commit_all(&r.repo, "writes");
+    let said = r.unit(&[DETACHED]);
+    assert!(said.contains("it is recorded after this run"), "{said}");
+    eventually("the result was dropped", || {
+        outbox(&r)
+            .first()
+            .is_some_and(|entry| entry["state"] == "dropped")
+    });
+    assert_eq!(passes_recorded(&fake, "unit"), 0);
+    // `hushrun ready` reads that the pass can't be recorded, and doesn't ask for it for ever.
+    let key = outbox(&r)[0]["key"].as_str().expect("key").to_string();
+    assert!(r.cache().join("unrecorded").join(&key).exists());
+    // The next run of the check says what came of the last one, once.
+    std::fs::remove_file(r.repo.join("out.txt")).expect("remove");
+    let line = "unit: its last run here passed, but files changed while it ran or right after, so it wasn't recorded. If unit writes files, list them in .gitignore";
+    let next = r.unit(&[IN_THE_RUN]);
+    assert!(
+        !next.contains(line),
+        "a run that leaves nothing tells nothing: {next}"
+    );
+    std::fs::remove_file(r.repo.join("out.txt")).expect("remove");
+    let next = r.unit(&[DETACHED]);
+    assert!(next.contains(line), "{next}");
+    eventually("that run's result was dropped too", || {
+        outbox(&r).iter().all(|entry| entry["state"] == "dropped")
+            && outbox(&r).iter().any(|entry| entry["untold"] == true)
+    });
+    // A flush never sends it, and says nothing waits.
+    let flushed = r.hushrun(&["flush"], &[DETACHED]);
+    assert!(
+        stderr(&flushed).contains("nothing waits to be sent"),
+        "{}",
+        stderr(&flushed)
+    );
+    assert_eq!(passes_recorded(&fake, "unit"), 0);
+}
+
+// covers: C-173
+#[test]
+fn a_refusal_that_came_after_the_run_is_told_by_the_checks_next_run() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    fake.answer(
+        "POST",
+        "v0/results",
+        402,
+        hushrun_testkit::fake_results::quota_exceeded(
+            "acme recorded its 2,000 checks this period",
+            "https://hushrun.example/acme/billing",
+        ),
+        1,
+    );
+    r.unit(&[DETACHED]);
+    eventually("the server refused it", || {
+        outbox(&r)
+            .first()
+            .is_some_and(|entry| entry["state"] == "refused")
+    });
+    let next = r.unit(&[DETACHED]);
+    assert!(
+        next.contains(
+            "unit: its last run here passed, and acme didn't record it: acme recorded its 2,000 checks this period"
+        ),
+        "{next}"
+    );
+    // Nothing recorded it, so it ran again, and this time the server takes it.
+    assert!(next.contains("unit passed in "), "{next}");
+    eventually("the pass was recorded", || {
+        passes_recorded(&fake, "unit") == 1
+    });
 }

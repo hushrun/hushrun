@@ -1797,20 +1797,108 @@ impl Backend {
 
     /// \[ADR 0142\] Sends what the outbox holds for this server (C-143): a server, outside CI, with
     /// a credential. `None` otherwise, or when another flush is under way.
-    pub fn flush(&self) -> Option<crate::outbox::Flushed> {
-        self.flush_matching(true, None)
+    pub fn flush(&self, check: Check<'_>) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(true, None, check)
     }
 
     /// As [`Self::flush`], once a flush under way is done, for [`FLUSH_WAIT`] at most: what
     /// `hushrun ready` and `hushrun flush` do, since what they say next is about what was sent.
-    pub fn flush_waiting(&self) -> Option<crate::outbox::Flushed> {
-        self.flush_matching(true, Some(FLUSH_WAIT))
+    pub fn flush_waiting(&self, check: Check<'_>) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(true, Some(FLUSH_WAIT), check)
     }
 
     /// As [`Self::flush`], leaving a pending skip where it is (C-171): what `hushrun run` does
     /// before it decides, so the next check doesn't pay for the last skip's record.
-    pub fn flush_decisions(&self) -> Option<crate::outbox::Flushed> {
-        self.flush_matching(false, None)
+    pub fn flush_decisions(&self, check: Check<'_>) -> Option<crate::outbox::Flushed> {
+        self.flush_matching(false, None, check)
+    }
+
+    /// \[ADR 0173\] Whether a run may end before its result is recorded, leaving it to a flush
+    /// (C-173): a server, outside CI, with a credential, and a result that needs no machine's
+    /// signature or has a key the server already knows, so that nothing a person must be told
+    /// at once (no key, a machine to register) is left to a process that says nothing.
+    pub fn leaves_records(&self) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return false;
+        }
+        match (server.signer(), server.key()) {
+            (Signer::Nobody, _) | (Signer::Agent, Ok(Some(_))) => true,
+            (Signer::Person, Ok(Some(machine))) => server.registered(&machine),
+            _ => false,
+        }
+    }
+
+    /// \[ADR 0173\] Leaves `result` of `key`, with which a run just ended, to a flush (C-173):
+    /// `files` says where its files are when they could have changed under it. Whether it was
+    /// kept; when it wasn't, the run records it itself.
+    pub fn leave(
+        &self,
+        key: &Digest,
+        result: &RunResult,
+        files: Option<crate::outbox::Files>,
+    ) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        let Some(dir) = crate::outbox::directory() else {
+            return false;
+        };
+        match crate::outbox::leave(
+            &dir,
+            key,
+            &server.base,
+            &server.outbox_credential(),
+            result,
+            files,
+        ) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!("the result wasn't left for after the run: {err}");
+                false
+            }
+        }
+    }
+
+    /// \[ADR 0173\] What came of the results earlier runs of `like`'s check left for this server
+    /// (C-173) that nobody was told: each said once, in a line's words.
+    pub fn untold(&self, like: &RunResult) -> Vec<String> {
+        let Store::Server(server) = &self.store else {
+            return Vec::new();
+        };
+        let Some(dir) = crate::outbox::directory() else {
+            return Vec::new();
+        };
+        let mine = |entry: &crate::outbox::Entry| {
+            entry.base == server.base
+                && entry.result.check == like.check
+                && entry.result.command == like.command
+                && entry.result.cwd == like.cwd
+                && entry.result.scope == like.scope
+                && entry.result.repository == like.repository
+        };
+        let org = self.org().unwrap_or_default();
+        crate::outbox::tell(&dir, &mine)
+            .into_iter()
+            .map(|entry| {
+                let ended = match entry.result.result {
+                    Verdict::Pass => "passed",
+                    _ => "failed",
+                };
+                match entry.state {
+                    crate::outbox::State::Dropped => format!(
+                        "its last run here {ended}, but files changed while it ran or right after, so it wasn't recorded. If {} writes files, list them in .gitignore",
+                        like.check
+                    ),
+                    _ => format!(
+                        "its last run here {ended}, and {org} didn't record it: {}",
+                        entry.last_error.unwrap_or_else(|| "it refused the result".into())
+                    ),
+                }
+            })
+            .collect()
     }
 
     /// Whether the outbox holds anything a flush for this server would send (C-143): what a run
@@ -1826,8 +1914,10 @@ impl Backend {
         crate::outbox::directory().is_some_and(|dir| {
             crate::outbox::entries(&dir).iter().any(|entry| {
                 entry.base == server.base
-                    && crate::outbox::decide(entry.state, entry.created_at, now, None)
-                        == crate::outbox::State::Pending
+                    && matches!(
+                        crate::outbox::decide(entry.state, entry.created_at, now, None),
+                        crate::outbox::State::Pending | crate::outbox::State::Ran
+                    )
             })
         })
     }
@@ -1836,6 +1926,7 @@ impl Backend {
         &self,
         skips: bool,
         wait: Option<Duration>,
+        check: Check<'_>,
     ) -> Option<crate::outbox::Flushed> {
         let Store::Server(server) = &self.store else {
             return None;
@@ -1856,16 +1947,29 @@ impl Backend {
                 );
             };
             let path = format!("v0/results/{}", key.hex());
+            // \[ADR 0060\] What `hushrun ready` reads of a key nothing recorded (C-22) moves
+            // with what comes of the result, as it does when the run records it itself.
+            let pass = entry.result.result == Verdict::Pass;
             match self.post_result(server, &key, &path, &entry.result) {
-                Ok((status, _)) if (200..300).contains(&status) => (Outcome::Accepted, None),
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    if entry.result.result != Verdict::Skip {
+                        let _ = ran_here(&key, Ended::Recorded);
+                    }
+                    (Outcome::Accepted, None)
+                }
                 Ok((status, answer)) if retryable(status) => (
                     Outcome::Unreachable,
                     Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
                 ),
-                Ok((status, answer)) => (
-                    Outcome::Refused,
-                    Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
-                ),
+                Ok((status, answer)) => {
+                    if pass {
+                        let _ = ran_here(&key, Ended::Unrecorded);
+                    }
+                    (
+                        Outcome::Refused,
+                        Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
+                    )
+                }
                 Err(err) if err.downcast_ref::<Unreachable>().is_some() => {
                     (Outcome::Unreachable, Some(format!("{err:#}")))
                 }
@@ -1875,6 +1979,18 @@ impl Backend {
         };
         // \[ADR 0172\] Several skips go in one request, where the server takes one.
         let mut send_skips = |entries: &[crate::outbox::Entry]| self.post_skips(server, entries);
+        // \[ADR 0173\] A pass whose files changed is never recorded: `hushrun ready` mustn't ask
+        // for the same run for ever (C-22).
+        let mut check = |entry: &crate::outbox::Entry| {
+            let found = check(entry);
+            if found == crate::outbox::Outcome::Changed
+                && entry.result.result == Verdict::Pass
+                && let Ok(key) = Digest::from_hex(&entry.key)
+            {
+                let _ = ran_here(&key, Ended::Unrecorded);
+            }
+            found
+        };
         match crate::outbox::flush_with(
             &dir,
             &server.base,
@@ -1882,6 +1998,7 @@ impl Backend {
             crate::outbox::Sender {
                 skips,
                 wait,
+                check: &mut check,
                 send: &mut send,
                 send_skips: &mut send_skips,
             },
@@ -1894,6 +2011,10 @@ impl Backend {
         }
     }
 }
+
+/// \[ADR 0173\] Whether the files of an outbox entry a run left are still the ones the run
+/// started on: what a flush asks before it sends the entry (C-173).
+pub type Check<'a> = &'a mut dyn FnMut(&crate::outbox::Entry) -> crate::outbox::Outcome;
 
 /// How long `hushrun ready` and `hushrun flush` wait for a flush under way: what a process a
 /// run left behind may take (C-172), and a little more.
@@ -2729,6 +2850,34 @@ impl Server {
         }
     }
 
+    /// Where an earlier run kept that this machine is registered for `token` in this org, so a
+    /// machine registers once per token and org.
+    fn machine_marker(&self, token: &str) -> Option<PathBuf> {
+        crate::context::cache_dir().map(|dir| {
+            let key = format!("{token}\n{}", self.base);
+            dir.join("machines")
+                .join(&Digest::of(key.as_bytes()).hex()[..32])
+        })
+    }
+
+    /// Whether `machine` signs here with no request first: no token to register it with, the
+    /// sign-in registered it, or an earlier run did, or learned the server has no machines.
+    fn registered(&self, machine: &crate::machine::Machine) -> bool {
+        let Some(token) = self.token.as_deref() else {
+            return true;
+        };
+        let keyid = machine.keyid();
+        if self.signed_in_machine.as_deref() == Some(keyid.as_str()) {
+            return true;
+        }
+        let remembered = self
+            .machine_marker(token)
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        remembered.as_deref().map(str::trim).is_some_and(|line| {
+            line == format!("registered {keyid}") || line == format!("unsupported {keyid}")
+        })
+    }
+
     /// A person's machine, registered for the token in this org: by the sign-in, or now, once,
     /// with `POST {base}/v0/machines`, which a sign-in approved for no org, or for another,
     /// leaves to the first write. A server without machines (404, 405) ignores signatures, so
@@ -2741,27 +2890,10 @@ impl Server {
             return Ok(machine);
         };
         let keyid = machine.keyid();
-        if self.signed_in_machine.as_deref() == Some(keyid.as_str()) {
+        if self.registered(&machine) {
             return Ok(machine);
         }
-        // What an earlier run learned, so a machine registers once per token and org.
-        let marker = crate::context::cache_dir().map(|dir| {
-            let key = format!("{token}\n{}", self.base);
-            dir.join("machines")
-                .join(&Digest::of(key.as_bytes()).hex()[..32])
-        });
-        let remembered = marker
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok());
-        match remembered.as_deref().map(str::trim) {
-            Some(line)
-                if line == format!("registered {keyid}")
-                    || line == format!("unsupported {keyid}") =>
-            {
-                return Ok(machine);
-            }
-            _ => {}
-        }
+        let marker = self.machine_marker(token);
         let body = json!({
             "key": machine.public_key().to_string(),
             "name": crate::machine::name(),
