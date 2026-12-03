@@ -1764,10 +1764,10 @@ impl Backend {
             return err;
         };
         match crate::outbox::keep(&dir, key, &server.base, &server.outbox_credential(), result) {
-            Ok(()) => anyhow!(
-                "{}: {err:#}; the result waits on this machine, and the next run, hushrun ready or hushrun flush sends it",
-                server.base
-            ),
+            Ok(()) => anyhow::Error::new(Delayed {
+                base: server.base.clone(),
+                why: format!("{err:#}"),
+            }),
             Err(io) => {
                 tracing::debug!("keeping the result in the outbox: {io}");
                 err
@@ -2076,6 +2076,39 @@ impl Backend {
 /// \[ADR 0174\] The variable that sets how long a run's lookup waits, in milliseconds; 0 waits as
 /// long as the budget allows (L-4).
 pub const LOOKUP_WAIT_VARIABLE: &str = "HUSHRUN_LOOKUP_WAIT_MS";
+
+/// \[ADR 0142\] A result whose request didn't reach `base`, kept in the outbox (C-143): its
+/// record is delayed, not lost, and the next run, `hushrun ready` or `hushrun flush` sends it.
+/// `why` is what kept it from the server.
+#[derive(Debug)]
+pub struct Delayed {
+    pub base: String,
+    pub why: String,
+}
+
+impl Delayed {
+    /// Where it waits, and what sends it.
+    pub const WAITS: &'static str = "the result waits on this machine, and the next run, hushrun ready or hushrun flush sends it";
+}
+
+impl Delayed {
+    /// What kept it from the server, with the server's URL once.
+    pub fn cause(&self) -> String {
+        if self.why.starts_with(&self.base) {
+            self.why.clone()
+        } else {
+            format!("{}: {}", self.base, self.why)
+        }
+    }
+}
+
+impl std::fmt::Display for Delayed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}; {}", self.base, self.why, Self::WAITS)
+    }
+}
+
+impl std::error::Error for Delayed {}
 
 /// \[ADR 0174\] What a run keeps of its budget for what follows the lookup: starting COMMAND,
 /// keeping the result and leaving.

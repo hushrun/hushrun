@@ -1,5 +1,6 @@
 //! \[ADR 0175\] What this machine remembers of a check (C-175): the lines `hushrun run`, `hushrun
-//! ready` and `hushrun doctor` say from it, and \[ADR 0176\] `hushrun why NAME` (C-176).
+//! ready` and `hushrun doctor` say from it, and \[ADR 0176\] `hushrun why NAME` (C-176). \[ADR
+//! 0142\] And the line of a record that waits on this machine (C-143).
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -282,6 +283,28 @@ fn a_checks_time_kept_by_an_older_hushrun_is_still_read() {
         "{said}"
     );
     fake.answer_lookups();
+}
+
+// covers: C-143
+#[test]
+fn a_result_that_waits_on_this_machine_is_said_as_delayed() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // The server fails the record: the pass waits on this machine.
+    fake.answer("POST", "v0/results", 503, json!({}), 4);
+    let (code, said) = r.unit(&[]);
+    assert_eq!(code, 0, "{said}");
+    let line = last(&said);
+    assert!(
+        line.starts_with("hushrun: unit passed in ")
+            && line.contains(
+                "; its record is delayed: the result waits on this machine, and the next run, hushrun ready or hushrun flush sends it ("
+            )
+            && line.ends_with(&format!("({}: recording the result: 503)", fake.url()))
+            && !line.contains("couldn't be recorded"),
+        "{said}"
+    );
+    assert!(fake.recorded().is_empty());
 }
 
 // covers: C-176

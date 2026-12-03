@@ -1191,10 +1191,19 @@ fn skip_or_run(
                 ));
             }
             Some(Refusal::NoToken(_)) => say.line(format_args!("{outcome}; not recorded{flaky}")),
-            None => say.line(format_args!(
-                "{check} {ended} in {}, but it couldn't be recorded ({err:#}){flaky}",
-                took(duration_ms)
-            )),
+            None => match err.downcast_ref::<results::Delayed>() {
+                // \[ADR 0142\] Kept in the outbox: delayed, not lost, and why (C-143).
+                Some(delayed) => say.line(format_args!(
+                    "{check} {ended} in {}; its record is delayed: {} ({}){flaky}",
+                    took(duration_ms),
+                    results::Delayed::WAITS,
+                    delayed.cause(),
+                )),
+                None => say.line(format_args!(
+                    "{check} {ended} in {}, but it couldn't be recorded ({err:#}){flaky}",
+                    took(duration_ms)
+                )),
+            },
         },
     }
     ExitCode::from(exit)
