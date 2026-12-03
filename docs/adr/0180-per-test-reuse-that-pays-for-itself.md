@@ -25,7 +25,8 @@ since nothing said.
 
 1. **The build is read once a run** (C-180). The plan keeps its reading of the build, with the
    stamp (size, modification time, device and inode) of every file it went by, taken before it
-   read it: each artifact's dep-info, executable and linkable file, each build script's saved
+   read it: each artifact's dep-info, its executable and linkable file as Cargo names them with
+   their hash (not the copy Cargo makes out of `deps/` on every build), each build script's saved
    output, each file the build made or a build script watches that it read, and the workspace's
    manifests and lockfile. After COMMAND the run takes it only when it was made for the same root,
    directory, scope's files and COMMAND's environment, every stamp is unchanged, and every binary

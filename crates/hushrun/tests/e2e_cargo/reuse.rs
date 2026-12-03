@@ -831,6 +831,16 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
         "crates/steady/src/lib.rs",
         "/// ```\n/// assert_eq!(steady::one(), 1);\n/// ```\npub fn one() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() { assert_eq!(super::one(), 1); }\n}\n",
     );
+    // A binary that an integration test starts: Cargo builds it for the tests and copies it out
+    // of `deps/` again on every build, fresh or not.
+    r.write(
+        "crates/steady/src/main.rs",
+        "fn main() {\n    println!(\"{}\", steady::one());\n}\n",
+    );
+    r.write(
+        "crates/steady/tests/runs.rs",
+        "#[test]\nfn runs() {\n    let out = std::process::Command::new(env!(\"CARGO_BIN_EXE_steady\")).output().unwrap();\n    assert!(out.status.success());\n}\n",
+    );
     let path = counting_shims(&r);
     let cargo_test = [
         "run",
@@ -872,7 +882,7 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
     // The second run planned on the first one's results, and the reading it kept recorded them.
     assert_eq!(
         r.newest_result()["units"]["total"],
-        json!(4),
+        json!(6),
         "{}",
         r.newest_result()
     );
@@ -918,7 +928,7 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
     // What it read again is recorded as before.
     assert_eq!(
         r.newest_result()["units"]["total"],
-        json!(4),
+        json!(6),
         "{}",
         r.newest_result()
     );

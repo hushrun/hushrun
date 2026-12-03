@@ -437,6 +437,15 @@ fn cargo_asked_with(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> S
     )
 }
 
+/// \[ADR 0180\] Whether `file` is named as Cargo names what it builds, with its hash after the last
+/// `-` (`deps/core-1a2b3c4d5e6f7a8b`, `libcore-1a2b3c4d5e6f7a8b.rlib`), not a copy of one.
+fn hashed(file: &Path) -> bool {
+    file.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The workspace's manifests and lockfile, as `metadata` names them: what `cargo metadata` read.
 fn manifests(metadata: &Metadata) -> Vec<PathBuf> {
     let members: BTreeSet<&str> = metadata
@@ -781,9 +790,15 @@ pub fn plan_build(
 /// rewrote any of them since is another build.
 fn note_build(stamps: &Stamps, metadata: &Metadata, compiled: &Compiled) {
     for artifact in &compiled.artifacts {
-        for file in [&artifact.depinfo, &artifact.executable, &artifact.linkable]
+        if let Some(depinfo) = &artifact.depinfo {
+            stamps.note(depinfo);
+        }
+        // Cargo's own outputs, named with its hash; never the copy it makes of one out of
+        // `deps/` (a binary an integration test starts), which it makes again on every build.
+        for file in [&artifact.executable, &artifact.linkable]
             .into_iter()
             .flatten()
+            .filter(|file| hashed(file))
         {
             stamps.note(file);
         }
@@ -4052,6 +4067,22 @@ mod tests {
             testlog_truncated: false,
             left_out: Vec::new(),
         }
+    }
+
+    // covers: C-180
+    #[test]
+    fn only_what_cargo_named_with_its_hash_is_stamped() {
+        assert!(hashed(Path::new("/t/debug/deps/core_lib-1a2b3c4d5e6f7a8b")));
+        assert!(hashed(Path::new(
+            "/t/debug/deps/libcore_lib-1a2b3c4d5e6f7a8b.rlib"
+        )));
+        assert!(hashed(Path::new("/t/debug/deps/app-0123456789abcdef.exe")));
+        // The copy Cargo makes out of `deps/` again on every build.
+        assert!(!hashed(Path::new("/t/debug/app")));
+        assert!(!hashed(Path::new(
+            "/t/debug/build/core-1a2b/build-script-build"
+        )));
+        assert!(!hashed(Path::new("/t/debug/my-app")));
     }
 
     // covers: C-180
