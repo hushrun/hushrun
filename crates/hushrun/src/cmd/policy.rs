@@ -36,7 +36,8 @@ fn validate(app: &App<'_>, rev: Option<&str>) -> CmdResult {
             let path = root.join(POLICY_FILE);
             let bytes = std::fs::read(&path)
                 .map_err(|e| Failure::usage(anyhow!("reading {}: {e}", path.display())))?;
-            let policy = Policy::parse(POLICY_FILE, &bytes)?;
+            // \[ADR 0177\] As `Content::open` reads it for the other branch (C-2).
+            let policy = crate::context::parse_policy(POLICY_FILE, &bytes, &root)?;
             // \[ADR 0062\] What an older file says that this release reads past: valid, and
             // named, as `Content::open` names it for the other branch.
             for retired in &policy.retired {

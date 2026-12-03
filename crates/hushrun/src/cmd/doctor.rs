@@ -176,14 +176,15 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
                 "hushrun.yaml",
                 Level::Ok,
                 format!(
-                    "{} scope(s), {}, repository {}",
+                    "{} scope(s), {}, repository {}{}",
                     content.scopes.len(),
                     match policy.deploy.as_ref().map(|d| d.branch.as_deref()) {
                         Some(Some(branch)) => format!("deploys from {branch}"),
                         Some(None) => "deploys".to_string(),
                         None => "no deploy".to_string(),
                     },
-                    policy.repository
+                    policy.repository,
+                    policy.repository_from.note()
                 ),
             );
             // \[ADR 0062\] What an older file says that this release reads past.

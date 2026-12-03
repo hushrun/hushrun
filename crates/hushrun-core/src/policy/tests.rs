@@ -169,6 +169,86 @@ fn repository_must_be_canonical() {
     }
 }
 
+// covers: C-2
+#[test]
+fn a_file_that_records_no_events_takes_its_repository_from_elsewhere() {
+    let checks = "version: 1\nchecks:\n  unit: {run: \"true\"}\n";
+    let origin = || {
+        Some(NamedRepository {
+            id: "github.com/acme/shop".into(),
+            from: RepositoryFrom::Origin,
+        })
+    };
+    let policy = Policy::parse_with("hushrun.yaml", checks.as_bytes(), origin).unwrap();
+    assert_eq!(policy.repository, "github.com/acme/shop");
+    assert_eq!(policy.repository_from, RepositoryFrom::Origin);
+    assert!(!policy.records_events());
+    // The file's own wins, and nothing else is asked.
+    let own = format!("{HEAD}checks:\n  unit: {{run: \"true\"}}\n");
+    let policy = Policy::parse_with("hushrun.yaml", own.as_bytes(), || {
+        panic!("asked although the file names it")
+    })
+    .unwrap();
+    assert_eq!(
+        (policy.repository.as_str(), policy.repository_from),
+        ("github.com/acme/app", RepositoryFrom::File)
+    );
+    // Nothing names one.
+    let err = Policy::parse_with("hushrun.yaml", checks.as_bytes(), || None).unwrap_err();
+    assert_eq!(err.0.len(), 1, "{err}");
+    assert_eq!(err.0[0].message, NO_REPOSITORY);
+    // The strict reading looks nowhere else, and doesn't say there is no remote.
+    let strict = errors(checks);
+    assert_eq!(
+        strict,
+        ["hushrun.yaml:1:1: hushrun.yaml names no repository: add repository: <host/owner/name>"]
+    );
+}
+
+// covers: C-2
+#[test]
+fn a_file_that_records_events_must_name_its_repository() {
+    let origin = || {
+        Some(NamedRepository {
+            id: "github.com/acme/shop".into(),
+            from: RepositoryFrom::Origin,
+        })
+    };
+    let key = format!("ed25519:{}", "A".repeat(43) + "=");
+    let log = format!(
+        "version: 1\ntransparency_log:\n  origin: hushrun.example/l/acme/shop\n  key: \"{key}\"\n"
+    );
+    // At the key, or at its block's first line.
+    for (yaml, line) in [
+        (
+            "version: 1\nrepository_url: https://hushrun.example/l/acme/shop\n",
+            2,
+        ),
+        (
+            "version: 1\nchecks:\n  unit: {run: \"true\"}\ndeploy:\n  require: [unit]\n",
+            5,
+        ),
+        (
+            "version: 1\nartifacts:\n  image: {type: oci, location: ghcr.io/acme/shop}\n",
+            3,
+        ),
+        (log.as_str(), 3),
+    ] {
+        let err = Policy::parse_with("hushrun.yaml", yaml.as_bytes(), origin).unwrap_err();
+        assert!(
+            err.0.iter().any(|e| e.pos.line == line
+                && e.message
+                    == "`repository` is required here: add `repository: <host/owner/name>`"),
+            "{yaml}: {err}"
+        );
+        // With the line, each of them records events.
+        let named = yaml.replacen("version: 1\n", HEAD, 1);
+        let policy = Policy::parse("hushrun.yaml", named.as_bytes())
+            .unwrap_or_else(|e| panic!("{named}: {e}"));
+        assert!(policy.records_events(), "{named}");
+    }
+}
+
 // covers: C-3, L-1
 #[test]
 fn repository_url_must_be_an_https_url() {

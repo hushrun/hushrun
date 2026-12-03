@@ -311,6 +311,73 @@ fn a_run_that_changes_the_files_isnt_recorded() {
     );
 }
 
+/// A hushrun.yaml with `version` and `checks` alone, as a person or an agent writes one by hand.
+const CHECKS_ONLY: &str = "version: 1\nchecks:\n  unit: {run: \"git --version\"}\n";
+
+// covers: C-2, C-10
+#[test]
+fn a_hushrun_yaml_that_names_no_repository_takes_the_origin_remotes() {
+    let r = Repo::new();
+    git::run(
+        &r.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/shop.git",
+        ],
+        None,
+    );
+    r.write("hushrun.yaml", CHECKS_ONLY);
+    git::commit_all(&r.repo, "checks");
+    let first = r.version();
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert!(first.ran(), "{}", first.stderr);
+    assert!(
+        !first.stderr.contains("without skipping"),
+        "{}",
+        first.stderr
+    );
+    let second = r.version();
+    assert!(!second.ran(), "it ran again: {}", second.stderr);
+    assert!(
+        second
+            .stderr
+            .contains("unit skipped: this exact code passed"),
+        "{}",
+        second.stderr
+    );
+    // doctor says where the id came from.
+    let doctor = ran(r.hushrun(), &["doctor"]);
+    assert!(
+        doctor
+            .stdout
+            .contains("repository github.com/acme/shop (from the origin remote)"),
+        "{}",
+        doctor.stdout
+    );
+}
+
+// covers: C-2, C-14
+#[test]
+fn a_hushrun_yaml_that_names_no_repository_in_a_clone_without_origin_says_the_line_to_add() {
+    let r = Repo::new();
+    r.write("hushrun.yaml", CHECKS_ONLY);
+    git::commit_all(&r.repo, "checks");
+    for _ in 0..2 {
+        let run = r.version();
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(run.ran(), "{}", run.stderr);
+        assert!(
+            run.stderr.contains(
+                "hushrun: unit running without skipping: hushrun.yaml names no repository and this clone has no origin remote; add repository: <host/owner/name>\n"
+            ),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
 // covers: C-14
 #[test]
 fn outside_a_repository_it_just_runs() {

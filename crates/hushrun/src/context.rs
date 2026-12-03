@@ -8,8 +8,9 @@ use anyhow::{Context as _, anyhow};
 use hushrun_core::digest::Digest;
 use hushrun_core::event::SourceInfo;
 use hushrun_core::names::ScopeName;
-use hushrun_core::policy::{POLICY_FILE, Policy};
+use hushrun_core::policy::{NamedRepository, POLICY_FILE, Policy, RepositoryFrom};
 use hushrun_core::scope::{External, Scope, Scopes};
+use hushrun_core::yaml::ConfigErrors;
 use hushrun_vcs::{Detected, Listing, Snapshot, Vcs, digest_scopes};
 
 use crate::cli::{GlobalOpts, ScopeOpts};
@@ -33,10 +34,34 @@ fn policy_at(vcs: &dyn Vcs, reference: &str) -> Result<Policy, Failure> {
             "reading {POLICY_FILE} at {reference} (--config-ref): {e}. In a shallow checkout, fetch the base branch first, such as `git fetch --depth=1 origin main`"
         ))
     })?;
-    Ok(Policy::parse(
+    Ok(parse_policy(
         &format!("{POLICY_FILE}@{reference}"),
         &bytes,
+        vcs.root(),
     )?)
+}
+
+/// \[ADR 0177\] The repository's id for a `hushrun.yaml` that names none (C-2): the CI provider's,
+/// else the `origin` remote's of the clone at `root`, as a run with no file takes it (C-10).
+pub fn repository_elsewhere(root: &Path) -> Option<NamedRepository> {
+    let ci = hushrun_ci::context(&hushrun_ci::Env::from_process()).repository;
+    match ci {
+        Some(id) => Some(NamedRepository {
+            id,
+            from: RepositoryFrom::Ci,
+        }),
+        None => crate::cmd::init::origin_repository(root).map(|id| NamedRepository {
+            id,
+            from: RepositoryFrom::Origin,
+        }),
+    }
+}
+
+/// \[ADR 0177\] `hushrun.yaml`'s bytes, as every command that reads the file of the clone at `root`
+/// takes them (C-2): a file that records no events may name no repository, which
+/// [`repository_elsewhere`] then gives.
+pub fn parse_policy(file: &str, bytes: &[u8], root: &Path) -> Result<Policy, ConfigErrors> {
+    Policy::parse_with(file, bytes, || repository_elsewhere(root))
 }
 
 /// The directory hushrun runs in: `-C`, or the current directory.
@@ -136,12 +161,16 @@ impl Content {
                 let bytes = std::fs::read(&path)
                     .with_context(|| format!("reading {}", path.display()))
                     .map_err(Failure::usage)?;
-                Some(Policy::parse(&path.display().to_string(), &bytes)?)
+                Some(parse_policy(
+                    &path.display().to_string(),
+                    &bytes,
+                    vcs.root(),
+                )?)
             }
             (None, None) => match listing.find(POLICY_FILE) {
                 Some(entry) => {
                     let bytes = vcs.read_entry(entry)?;
-                    Some(Policy::parse(POLICY_FILE, &bytes)?)
+                    Some(parse_policy(POLICY_FILE, &bytes, vcs.root())?)
                 }
                 None => {
                     tracing::debug!("no {POLICY_FILE}: one scope, `default`, covering everything");
