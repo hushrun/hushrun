@@ -64,6 +64,12 @@ codes, environment variables, event formats, the ledger layout) are listed first
   hushrun.yaml names no repository and this clone has no origin remote; add repository:
   <host/owner/name>`. Such a file's `backend:` is read, and `hushrun doctor` says
   `(from the origin remote)` after the id.
+- **`hushrun doctor` no longer fails a repository that uses `hushrun run` alone** (C-17,
+  C-22): with no `hushrun.yaml` it says `ok  hushrun.yaml  none: one scope, every file` and goes
+  on; where nothing names a URL for events and the file records none, `ok  server  none: this
+  repository records no events (no repository_url); results: <where they go>`, and it asks no
+  server for its protocol, clock, signers or log. A file with `deploy`, `artifacts` or a log key
+  and no URL still fails.
 
 ## [0.23.0] - 2026-12-01
 
