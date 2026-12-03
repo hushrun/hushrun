@@ -57,8 +57,34 @@ at a valid committed file. A personal or team environment that ignores the file 
 script until someone points it there. Builds read the default branch, so the files work once they
 are merged there.
 
+Cursor's own limits, which hushrun can only work with:
+
+- **Its agent isn't root.** It runs as `ubuntu`, so `npm install -g hushrun` fails there. A
+  repository whose package.json holds hushrun gets it with its dependencies. Without one, use the
+  installer line, as `cursor-hushrun-install.sh` does in the Build, or npm into a folder of the
+  agent's own: `npm install -g --prefix "$HOME/.local" hushrun` and `export
+  PATH="$HOME/.local/bin:$PATH"`.
+- **The first agent after a change starts cold.** It starts while the Build runs, on the base
+  image, whose toolchains are old, and the next agent boots the Build's disk. Put the toolchain
+  first in the environment's install, before the dependencies and this script, such as `rustup
+  toolchain install stable && rustup default stable && npm ci && sh .cursor/hushrun-install.sh`;
+  `hushrun doctor` names a toolchain older than the repository asks for, and says when the Build
+  left no record.
+- **Drafts and freshness.** "Trigger build" makes a draft by default, which agents don't boot
+  until it is activated: turn "Draft build" off, or activate the draft. Cursor rebuilds an
+  environment by itself about once a day, and "Update stale builds", on by default, refreshes a
+  Build older than its staleness threshold, 24 hours unless changed, so the stores and results the
+  script pulled are at most about a day old. A Build clones the default branch when it runs: a push
+  after it reaches agents with the next Build.
+
 An older `.cursor/Dockerfile` with `RUN hushrun build pull` keeps a store from the day the
 Dockerfile last changed. `hushrun init` doesn't edit it: remove that line yourself.
+
+Claude Code on the web keeps the credential best in a Network secret for `api.hushrun.com`
+(`Authorization`, `Bearer`, the token `hushrun token create --bearer` prints), with the
+environment variables `HUSHRUN_AUTH=proxy` and `HUSHRUN_BACKEND`. The variable `HUSHRUN_AGENT`
+works too, but the platform shows an environment's variables to everyone who uses the
+environment, so it is the fallback, for an environment whose users may all read it.
 
 A dev container gets hushrun from its feature, `ghcr.io/hushrun/features/hushrun:1` (`features/`).
 

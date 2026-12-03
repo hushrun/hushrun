@@ -6,7 +6,9 @@ files it is about to commit, and signs what happened. CI's plan then counts that
 skips those checks. People validate locally the same way, with their own identity.
 
 To let agents skip the checks this exact code already passed, with `hushrun run -- COMMAND` and
-no `hushrun.yaml`, a sandbox needs one variable, `HUSHRUN_AGENT`: see
+no `hushrun.yaml`, a sandbox needs one variable, `HUSHRUN_AGENT`; or, where the platform adds a
+secret to requests for one host, as Claude Code on the web's Network secrets do, a bearer token
+there with `HUSHRUN_AUTH=proxy`, which keeps the token out of the sandbox: see
 [Agents in sandboxes](run.md#agents-in-sandboxes). This guide is about deploys: evidence that
 CI's plan counts toward a deploy.
 

@@ -779,18 +779,53 @@ and `--format json` gives them to a script. Without the key a sandbox records no
 
 In the environment's settings:
 
-- the environment variable:
+- a Network secret for `api.hushrun.com`: the header `Authorization`, the scheme `Bearer`, and the
+  token `hushrun token create --agent claude-code --bearer` prints. The platform adds it to
+  requests for that host only, and nothing in the sandbox can read it. Beside it, the environment
+  variables:
 
   ```bash
-  HUSHRUN_AGENT=hushrun_agent_v1_…
+  HUSHRUN_AUTH=proxy
+  HUSHRUN_BACKEND=https://api.hushrun.com/o/acme
   ```
 
+  Or, where everyone who uses the environment may read it, the environment variable
+  `HUSHRUN_AGENT=hushrun_agent_v1_…` alone. Claude Code on the web shows the environment's
+  variables to everyone who uses the environment, which is the platform's own rule, so the secret
+  comes first; `hushrun doctor` there says so when `HUSHRUN_AGENT` is set;
 - network access that reaches `api.hushrun.com`, `registry.hushrun.com` and
   `*.r2.cloudflarestorage.com`, as allowed domains or with full access, and the npm registry;
 - a setup script that installs the dependencies, which installs hushrun with them: `npm ci`.
 
 Each session's `npm test` then goes through `hushrun run`, and skips what another session, a
 teammate or CI already passed on the same files.
+
+### Cursor cloud agents
+
+`hushrun init --agent-clouds cursor` writes the environment's files
+([recipes/agent-clouds](../../recipes/agent-clouds/README.md)). What else to know there, most of
+it Cursor's own limits:
+
+- **Installing hushrun.** Cursor's agent runs as `ubuntu`, not root, so `npm install -g hushrun`
+  fails there. A repository whose `package.json` holds hushrun gets it with `npm ci`. Without
+  one, use the installer line above, or npm into a folder of the agent's own:
+
+  ```bash
+  npm install -g --prefix "$HOME/.local" hushrun
+  export PATH="$HOME/.local/bin:$PATH"
+  ```
+
+- **The toolchain first.** Cursor's base image has old toolchains, and an agent that starts before
+  the Build ends, as the first one after a change to the environment does, has only those. Put the
+  toolchain first in the environment's install, before the dependencies, such as `rustup
+  toolchain install stable && rustup default stable && …`. `hushrun doctor` names a toolchain
+  older than the repository asks for.
+- **Builds.** "Trigger build" makes a draft by default, which agents don't boot until it is
+  activated: turn "Draft build" off, or activate the draft. Cursor also rebuilds an environment
+  by itself about once a day, and "Update stale builds", on by default, refreshes a Build older
+  than its staleness threshold, 24 hours unless changed: the stores and results the install script
+  pulled are at most about a day old. A Build clones the default branch when it runs, so a push
+  after it reaches agents with the next Build.
 
 ### Hosted agent platforms
 

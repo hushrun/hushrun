@@ -88,6 +88,11 @@ codes, environment variables, event formats, the ledger layout) are listed first
 - In a Cursor agent, `hushrun doctor`'s line for a Build that left no record says first that the
   agent may have started before the Build ended, as the first one after a change to the
   environment does, and that the next agent boots its disk (C-170).
+- `hushrun guide` tells an agent how to install hushrun without root (the installer line, or
+  `npm install -g --prefix "$HOME/.local" hushrun`), and that Claude Code on the web's
+  credential may be a Network secret it can't see. The guides and the agent clouds' recipes say
+  the same, and what Cursor's own limits mean: the toolchain first in the install, drafts that
+  agents don't boot, and stores at most about a day old.
 
 ## [0.23.0] - 2026-12-01
 
