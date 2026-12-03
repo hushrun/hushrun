@@ -990,6 +990,46 @@ fn init_local_wraps_cis_lines_with_no_id_token_and_no_backend() {
     assert!(!out.stdout.contains("HUSHRUN_TOKEN"), "{}", out.stdout);
 }
 
+// covers: C-179 (ADR 0188: a hushrun.yaml that names the old id after a move on the forge gets
+// a note, and init offers the one line's edit: shown with --dry-run, made with --yes)
+#[cfg(unix)]
+#[test]
+fn init_offers_to_change_the_old_repository_line_after_a_move() {
+    let (_server, fake) = Fake::start(true);
+    let r = Repo::new(&[
+        ("package.json", PACKAGE),
+        ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        (
+            "hushrun.yaml",
+            "version: 1\nrepository: github.com/jdoe/shop  # moved since\n",
+        ),
+    ]);
+    let note = "hushrun.yaml says github.com/jdoe/shop, but the origin remote is github.com/acme/shop: it was renamed or moved. Change `repository: github.com/jdoe/shop` to `repository: github.com/acme/shop` in hushrun.yaml.";
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout.matches(note).count(), 1, "{}", out.stdout);
+    assert!(
+        out.stdout.contains(
+            "init would change hushrun.yaml's line to `repository: github.com/acme/shop`"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(r.read("hushrun.yaml").contains("github.com/jdoe/shop"));
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(note), "{}", out.stdout);
+    assert!(
+        r.read("hushrun.yaml")
+            .starts_with("version: 1\nrepository: github.com/acme/shop  # moved since\n"),
+        "{}",
+        r.read("hushrun.yaml")
+    );
+    // Changed, there is nothing more to say.
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert!(!out.stdout.contains("renamed or moved"), "{}", out.stdout);
+}
+
 // covers: C-15 (ADR 0067: --dry-run shows the local plan, as text and as JSON)
 #[test]
 fn init_local_dry_run_shows_the_local_plan() {

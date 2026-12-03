@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hushrun/hushrun/spec/schemas/repository-move.v1.schema.json",
+  "title": "hushrun.repository.move/v1",
+  "description": "Output of `hushrun repository move OLD [NEW] --format json` (C-179): the server holds the repository it held as `from` as `to` now, and `from` leads to `to` until `aliasUntil`, when the server says.",
+  "type": "object",
+  "required": ["schema", "backend", "from", "to", "aliasUntil"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "hushrun.repository.move/v1"},
+    "backend": {"type": "string", "minLength": 1},
+    "from": {"type": "string", "pattern": "^[^/\\s]+\\.[^/\\s]+(/[^/\\s]+){2,}$"},
+    "to": {"type": "string", "pattern": "^[^/\\s]+\\.[^/\\s]+(/[^/\\s]+){2,}$"},
+    "aliasUntil": {"type": ["string", "null"]}
+  }
+}

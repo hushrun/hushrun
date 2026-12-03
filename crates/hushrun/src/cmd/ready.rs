@@ -272,6 +272,9 @@ pub fn run(global: &GlobalOpts, args: &ReadyArgs) -> CmdResult {
         report
             .notes
             .extend(crate::skill::notes(&root, hushrun(), update));
+        // \[ADR 0188\] A repository that moved, or whose hushrun.yaml still names its old id: one
+        // note, the command's alone (C-179).
+        report.notes.extend(crate::moved::ready_note(global, &root));
     }
     match global.format {
         Format::Json => {

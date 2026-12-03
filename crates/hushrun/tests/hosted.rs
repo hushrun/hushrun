@@ -165,6 +165,114 @@ fn doctor_checks_the_protocol_and_the_repository() {
     assert_eq!(status(&out, "server protocol"), "error", "{out}");
 }
 
+/// `hushrun doctor --format json`'s exit code and its checks, each as `(check, status, detail)`.
+fn doctor_lines(w: &World) -> (Option<i32>, Vec<(String, String, String)>) {
+    let output = w
+        .hushrun()
+        .args(["doctor", "--format", "json"])
+        .output()
+        .unwrap();
+    let out = json(&output.stdout);
+    let lines = out["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let field = |key: &str| c[key].as_str().unwrap_or_default().to_string();
+            (field("check"), field("status"), field("detail"))
+        })
+        .collect();
+    (output.status.code(), lines)
+}
+
+/// The status and detail of `check`'s first line.
+fn line<'a>(lines: &'a [(String, String, String)], check: &str) -> (&'a str, &'a str) {
+    lines
+        .iter()
+        .find(|(name, _, _)| name == check)
+        .map(|(_, status, detail)| (status.as_str(), detail.as_str()))
+        .unwrap_or_else(|| panic!("no {check} in {lines:#?}"))
+}
+
+// covers: C-179, L-10
+#[test]
+fn a_repository_that_moved_is_one_failure_that_says_how_to_move_it() {
+    let w = world();
+    // hushrun.yaml and the origin remote both name github.com/Acme/api; the server holds the
+    // repository under the id it had before it moved.
+    git::run(
+        &w.repo,
+        &["remote", "set-url", "origin", "https://github.com/Acme/api"],
+        None,
+    );
+    fake(&w).set_repository("github.com/jdoe/api");
+    let (code, lines) = doctor_lines(&w);
+    assert_eq!(code, Some(2), "{lines:#?}");
+    let (status, detail) = line(&lines, "server protocol");
+    assert_eq!(status, "error", "{detail}");
+    assert!(
+        detail.ends_with(
+            "holds github.com/jdoe/api, but hushrun.yaml and the origin remote name github.com/Acme/api: it moved. An owner or admin moves it on the server with `hushrun repository move github.com/jdoe/api`"
+        ),
+        "{detail}"
+    );
+    // The signers the server answers for the old id: a warning that points at that line, not a
+    // second failure.
+    let (status, detail) = line(&lines, "signers");
+    assert_eq!(status, "warning", "{detail}");
+    assert!(detail.contains("see `server protocol`"), "{detail}");
+    let errors: Vec<&str> = lines
+        .iter()
+        .filter(|(_, status, _)| status == "error")
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    assert_eq!(errors, ["server protocol"], "{lines:#?}");
+
+    // Renamed on the forge, with hushrun.yaml and the server still on the old id: the line to
+    // change, and the move after it.
+    fake(&w).set_repository("github.com/Acme/api");
+    git::run(
+        &w.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme-new/api",
+        ],
+        None,
+    );
+    let (_, lines) = doctor_lines(&w);
+    assert_eq!(line(&lines, "server protocol").0, "ok");
+    assert_ne!(line(&lines, "signers").0, "error");
+    let (status, detail) = line(&lines, "repository");
+    assert_eq!(status, "warning", "{detail}");
+    assert!(
+        detail.contains(
+            "Change `repository: github.com/Acme/api` to `repository: github.com/acme-new/api` in hushrun.yaml; then an owner or admin moves it on the server with `hushrun repository move github.com/Acme/api`"
+        ),
+        "{detail}"
+    );
+
+    // The server followed the move by itself: nothing to move, only the file's line to change.
+    fake(&w).set_repository("github.com/acme-new/api");
+    let (_, lines) = doctor_lines(&w);
+    let (status, detail) = line(&lines, "server protocol");
+    assert_eq!(status, "error", "{detail}");
+    assert!(
+        detail.contains("the server already followed the move, so there is nothing to move there"),
+        "{detail}"
+    );
+    assert_eq!(line(&lines, "signers").0, "warning");
+
+    // A server that holds what neither names is the failure it was.
+    fake(&w).set_repository("github.com/acme/other");
+    let (_, lines) = doctor_lines(&w);
+    let (status, detail) = line(&lines, "server protocol");
+    assert_eq!(status, "error");
+    assert!(detail.ends_with("one URL holds one repository"), "{detail}");
+    assert_eq!(line(&lines, "signers").0, "error");
+}
+
 // covers: L-10, T-4
 #[test]
 fn ledger_tokens_come_from_the_environment_and_are_never_logged() {

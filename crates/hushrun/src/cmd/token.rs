@@ -422,10 +422,10 @@ fn tokens(answer: &Value, base: &str) -> Result<Vec<AgentToken>, Failure> {
 }
 
 /// The org's backend, where its tokens are managed.
-struct OrgBackend {
+pub(crate) struct OrgBackend {
     /// `https://host/o/acme`, normalized.
-    base: String,
-    org: String,
+    pub(crate) base: String,
+    pub(crate) org: String,
     origin: String,
 }
 
@@ -433,7 +433,10 @@ impl OrgBackend {
     /// `--backend`; else `HUSHRUN_BACKEND`; else the repository's backend; else the one
     /// `hushrun login` saved: `hushrun login`'s order, without the hosted default, which names
     /// no org (C-17).
-    fn find(global: &GlobalOpts, target: &TokenBackendArgs) -> Result<OrgBackend, Failure> {
+    pub(crate) fn find(
+        global: &GlobalOpts,
+        target: &TokenBackendArgs,
+    ) -> Result<OrgBackend, Failure> {
         // As every reader of hushrun's variables: \[ADR 0046\] `HUSHRUN_AGENT`'s backend in its
         // place, though `run` refuses before this when one is set.
         let env = hushrun_ci::var("HUSHRUN_BACKEND")
@@ -473,11 +476,17 @@ impl OrgBackend {
 
     /// A client with the personal token `hushrun login` saved for the backend's origin.
     fn client(&self) -> Result<HttpLedger, Failure> {
+        self.client_for("agent tokens take")
+    }
+
+    /// [`OrgBackend::client`], for a command whose refusal without a login begins with `needs`,
+    /// such as `agent tokens take`.
+    pub(crate) fn client_for(&self, needs: &str) -> Result<HttpLedger, Failure> {
         let url = LedgerUrl::parse(&self.base).map_err(|e| anyhow!("{}: {e}", self.base))?;
         let saved = Credentials::load()?;
         let Some(login) = saved.login_for(&url) else {
             return Err(Failure::usage(anyhow!(
-                "agent tokens take an org admin's login at {}: run hushrun login {}",
+                "{needs} an org admin's login at {}: run hushrun login {}",
                 self.origin,
                 self.base
             )));

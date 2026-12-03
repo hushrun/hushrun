@@ -404,3 +404,41 @@ fn a_file_without_deploy_leaves_hushrun_yaml_out() {
         "{stderr}"
     );
 }
+
+// covers: C-179
+#[test]
+fn ready_notes_once_that_the_repository_moved() {
+    let w = world("  unit: {run: \"true\"}");
+    git::run(
+        &w.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/shop",
+        ],
+        None,
+    );
+    let notes = |report: &Value| -> Vec<String> {
+        report["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_string))
+            .filter(|n| n.contains("moved") || n.contains("repository:"))
+            .collect()
+    };
+    // Everything agrees: no note.
+    let (_, report) = ready(&w, &["--branch", "develop"]);
+    assert_eq!(notes(&report), Vec::<String>::new(), "{report:#}");
+    // The server holds the repository under the id it had before it moved.
+    w.fake.set_repository("github.com/jdoe/shop");
+    let (_, report) = ready(&w, &["--branch", "develop"]);
+    assert_eq!(
+        notes(&report),
+        [
+            "The server holds this repository as github.com/jdoe/shop, but hushrun.yaml and the origin remote name github.com/acme/shop: it moved. An owner or admin moves it on the server with `hushrun repository move github.com/jdoe/shop`; until then its signers can't be read (`hushrun doctor` says more)."
+        ],
+        "{report:#}"
+    );
+}

@@ -50,6 +50,7 @@ pub(super) fn server(
     report: &mut Report,
     app: &App<'_>,
     policy: Option<&Policy>,
+    remotes: &crate::moved::Remotes,
     results: Option<&Place>,
     off: Option<&str>,
 ) -> Option<(LedgerUrl, Box<dyn Ledger>)> {
@@ -79,7 +80,7 @@ pub(super) fn server(
         Ok(_) => {
             report.add("server", Level::Ok, format!("{url} is reachable"));
             if let Some(policy) = policy {
-                super::protocol(report, app, &url, policy);
+                super::protocol(report, app, &url, policy, remotes);
             }
             super::clock(report, &url, app);
             Some((url, ledger))

@@ -87,6 +87,8 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
     };
     // A dry run's plan as one JSON document (C-15), in place of all of its text.
     let json = args.dry_run && global.format == Format::Json;
+    // \[ADR 0188\] A repository that moved: a note, and the edit of hushrun.yaml's line (C-179).
+    crate::moved::in_init(global, &root, args.yes, args.dry_run, json)?;
     let keep = Keep {
         pre_scripts: args.keep_pre_scripts,
         docs: args.keep_docs,

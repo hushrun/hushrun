@@ -27,6 +27,7 @@ pub mod isolated;
 pub mod lifecycle;
 pub mod machine;
 pub mod measure;
+pub mod moved;
 pub mod notice;
 pub mod outbox;
 pub mod output;

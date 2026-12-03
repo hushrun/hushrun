@@ -1626,6 +1626,25 @@ pub enum RepositoryCommand {
         #[arg(long, value_name = "FILE")]
         state: Option<PathBuf>,
     },
+    /// Move the repository on its server from the id it holds it under to the one it has now,
+    /// after it moved or was renamed on its forge (an owner or admin of the org).
+    ///
+    /// The server holds the repository's results, events and signers under its id, such as
+    /// github.com/jdoe/shop. Once the repository moved to github.com/acme/shop, an owner or admin
+    /// runs `hushrun repository move github.com/jdoe/shop`, with the personal login `hushrun login`
+    /// saved; the old id still leads there for a while, as the answer says. `hushrun doctor` says
+    /// when this is needed, and when the server followed the move by itself.
+    Move {
+        /// The id the server holds the repository under, host/owner/name.
+        #[arg(value_name = "OLD")]
+        from: String,
+        /// The id it has now [default: this repository's: the CI provider's, else hushrun.yaml's,
+        /// else the origin remote's].
+        #[arg(value_name = "NEW")]
+        to: Option<String>,
+        #[command(flatten)]
+        target: TokenBackendArgs,
+    },
     /// Show the org's plan and this period's recorded checks, against what the plan includes and
     /// its limit, with this repository's share.
     ///

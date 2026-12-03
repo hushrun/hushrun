@@ -16,7 +16,11 @@
 //! has them (`PUT {base}/v0/units/hints/{sha256}`, `POST {base}/v0/units/hints/lookup`): opaque
 //! bytes at a place, the same bytes twice kept once, the newest 3 for an address and system; or,
 //! told to, answers both 404 or 405 as a server from before them does
-//! ([`FakeResults::forget_hints`]).
+//! ([`FakeResults::forget_hints`]). \[ADR 0188\] It holds repositories by id and moves one as
+//! `POST {base}/v0/repositories:move` asks, for [`FakeResults::TOKEN`] alone, an owner's or an
+//! admin's: 200 with how long the old id leads to the new one, 403 for any other caller, 404 for an
+//! id it doesn't hold, 409 for one it holds already; and the same move asked again, 200 again
+//! ([`FakeResults::hold_repository`], [`FakeResults::moves`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -103,6 +107,11 @@ struct State {
     arrived: Vec<std::time::SystemTime>,
     /// \[ADR 0174\] While set, a lookup's answer waits until the gate opens.
     held: Option<Arc<Gate>>,
+    /// \[ADR 0188\] The repositories it holds, by lowercase id.
+    repositories: std::collections::BTreeSet<String>,
+    /// \[ADR 0188\] Each move it made, old id then new, lowercase, oldest first: the old id leads
+    /// to the new one.
+    moves: Vec<(String, String)>,
 }
 
 /// What a held lookup waits on: open once the test says so.
@@ -268,6 +277,19 @@ impl FakeResults {
     pub fn forget_answers(&self) {
         self.state().injected.clear();
     }
+
+    /// \[ADR 0188\] Holds the repository `id`, which `POST {base}/v0/repositories:move` may move.
+    pub fn hold_repository(&self, id: &str) {
+        self.state().repositories.insert(id.to_ascii_lowercase());
+    }
+
+    /// \[ADR 0188\] Each move made so far, old id then new, lowercase, oldest first.
+    pub fn moves(&self) -> Vec<(String, String)> {
+        self.state().moves.clone()
+    }
+
+    /// \[ADR 0188\] How long the fake says an old id leads to the new one after a move.
+    pub const ALIAS_UNTIL: &'static str = "2027-01-02T00:00:00Z";
 
     /// \[ADR 0141\] Answers requests with no token as if the sandbox's network had added one.
     pub fn add_credentials_as_a_proxy(&self) {
@@ -530,6 +552,40 @@ fn error(status: u16, code: &str, message: &str) -> Reply {
     ))
 }
 
+/// \[ADR 0188\] `POST {base}/v0/repositories:move` `{"from", "to"}`, as hushrun cloud answers it.
+fn move_repository(state: &mut State, token: Option<&str>, body: &[u8]) -> Reply {
+    if token != Some(FakeResults::TOKEN) {
+        return error(
+            403,
+            "forbidden",
+            "only an owner or an admin of the org moves a repository",
+        );
+    }
+    let body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    let (Some(from), Some(to)) = (body["from"].as_str(), body["to"].as_str()) else {
+        return error(400, "invalid", "the body is {\"from\": <id>, \"to\": <id>}");
+    };
+    let (from, to) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
+    let moved = json!({"moved": true, "alias_until": FakeResults::ALIAS_UNTIL});
+    // The same move again, as a retry sends it: answered as the first was.
+    if state.moves.contains(&(from.clone(), to.clone())) {
+        return Reply::Send(Response::json(200, &moved));
+    }
+    if state.repositories.contains(&to) {
+        return error(
+            409,
+            "conflict",
+            &format!("{to} is a repository here already"),
+        );
+    }
+    if !state.repositories.remove(&from) {
+        return error(404, "not_found", &format!("no repository {from} here"));
+    }
+    state.repositories.insert(to.clone());
+    state.moves.push((from, to));
+    Reply::Send(Response::json(200, &moved))
+}
+
 fn handle(state: &Mutex<State>, request: Request) -> Reply {
     let base = format!("/o/{}/", FakeResults::ORG);
     let below = request.path.strip_prefix(&base).map(str::to_string);
@@ -604,6 +660,11 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
             return error(404, "not_found", "no such endpoint");
         }
         return units(&mut state, &request, &path, agent.as_ref());
+    }
+    // \[ADR 0188\] A repository's move, an owner's or an admin's alone.
+    if request.method == "POST" && path == "v0/repositories:move" {
+        let token = bearer.as_deref().and_then(|v| v.strip_prefix("Bearer "));
+        return move_repository(&mut state, token, &request.body);
     }
     if request.method == "POST" && path == "v0/sessions" {
         let body = serde_json::from_slice::<Value>(&request.body).unwrap_or(Value::Null);
