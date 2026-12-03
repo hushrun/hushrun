@@ -8,6 +8,27 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Changed
 
+- Contract: **`hushrun init` leaves the documentation nothing names out of a repository of one
+  scope** ([ADR 0181](docs/adr/0181-documentation-init-leaves-out-of-one-scope.md), amending
+  [ADR 0170](docs/adr/0170-documentation-a-person-leaves-out-of-one-scope.md), C-15), so that a
+  change to only the README skips every check. It writes scope `code` to `hushrun.yaml`, leaving
+  out by name the root's Markdown, `.txt`, `.rst` and `.adoc` files, its licence and notice files
+  and `docs/**`, unless any file git tracks names them; manifests, lockfiles, tool configurations
+  and data files always stay in. A wrapped check that runs a tool that reads every Markdown file,
+  such as dprint, Prettier or markdownlint, runs under scope `all`, of every file. Each line init
+  wraps names its scope (`--scope code`, `--scope all`). The plan says which files and how to put
+  one back; `--keep-docs` leaves every file in. The plan's JSON gives the scopes with `include`,
+  `exclude` and `leaveOut`. `hushrun doctor` says `ok  scopes  one scope, every file: …` where init
+  would do it.
+- **`hushrun init` moves a wrapped script's `pre` and `post` scripts into the check**
+  ([ADR 0179](docs/adr/0179-a-script-npm-runs-before-a-wrapped-one.md), C-15): npm ran `prelint`
+  before `lint` even when hushrun skipped `lint`. `lint:checked` gets `<prelint> && <lint's
+  commands> && <postlint>` and `lint` becomes `hushrun run lint -- npm run lint:checked`, joined by
+  `&&`, which `cmd.exe` reads too, only where the package manager runs them (npm unless
+  `ignore-scripts`, Yarn 1, Bun, pnpm with `enable-pre-post-scripts` on). `--keep-pre-scripts`
+  leaves them. The plan's JSON adds `preScripts` when there is one; `hushrun doctor` warns
+  `scripts  <X>: npm runs pre<X> before hushrun can skip it; …`.
+
 - Contract: **outside CI, a run's last line for a pass may read `…; it is recorded after this
   run, and then it won't run again on this code`**
   ([ADR 0173](docs/adr/0173-a-run-that-ends-before-its-record.md), C-173). On a person's machine,
@@ -104,6 +125,10 @@ codes, environment variables, event formats, the ledger layout) are listed first
   && hushrun ready, or hushrun -C Owner/repo ready`. It goes into none by itself.
 
 ### Fixed
+
+- **`hushrun init` reads a `hushrun.yaml` that names no repository** (ADR 0177 amendment 1, C-2):
+  it called such a file one that doesn't parse, and left it and CI's files alone. It now reads it
+  as `hushrun run` does, and adds the `repository: <id>` line it took when it writes the file.
 
 - **A `hushrun.yaml` that names no repository skips again**
   ([ADR 0177](docs/adr/0177-a-hushrun-yaml-that-names-no-repository.md), C-2, C-14). A file
