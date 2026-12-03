@@ -283,7 +283,7 @@ pub fn credential(platform: &Platform) -> Option<&'static str> {
             "in Claude Code on the web, a person adds a Network secret for api.hushrun.com (Authorization, Bearer, the token hushrun token create --bearer prints) and sets HUSHRUN_AUTH=proxy and HUSHRUN_BACKEND; or, where everyone who uses the environment may read it, the variable HUSHRUN_AGENT",
         ),
         "cursor-cloud" => Some(
-            "a Cursor cloud agent needs no secret: hushrun swaps Cursor's ID token (CURSOR_AGENT_SOCKET) for a session once an owner or admin links the Cursor team on the dashboard's Agents page, for a repository the organization connected",
+            "a Cursor cloud agent in a team needs no secret: hushrun swaps Cursor's ID token (CURSOR_AGENT_SOCKET) for a session once an owner or admin links the Cursor team on the dashboard's Agents page, for a repository the organization connected; a personal Cursor account has no team to link, so a person stores the string hushrun token create --agent cursor prints as the secret HUSHRUN_AGENT in the Cursor environment's settings",
         ),
         "copilot-cloud" => Some(
             "a Copilot cloud agent needs no secret: the job in .github/workflows/copilot-setup-steps.yml swaps its ID token for a session, for a repository the organization connected",
@@ -400,6 +400,12 @@ mod tests {
         }
         let cursor = by_id("cursor-cloud").unwrap();
         assert!(credential(cursor).unwrap().contains("Agents page"));
+        // A personal account has no team: its token names none, so the link can't be made.
+        assert!(
+            credential(cursor)
+                .unwrap()
+                .contains("a personal Cursor account")
+        );
         // The Network secret leads; the variable, which everyone on the environment reads, is
         // the fallback.
         let claude = credential(by_id("claude-code-web").unwrap()).unwrap();
