@@ -32,7 +32,7 @@ use crate::ci::Ci as Runner;
 use crate::cli::{GlobalOpts, RunArgs};
 use crate::cmd::build_session::{self, system_time};
 use crate::cmd::init::origin_repository;
-use crate::cmd::setup::{checks, variants};
+use crate::cmd::setup::{checks, docs, variants};
 use crate::context::{self, Content, Source, Subject};
 use crate::exit::Exit;
 use crate::measure::{self, Judged};
@@ -343,7 +343,11 @@ fn skip_or_run(
         }
         // \[ADR 0049\] The newest result that counts in this job, and this variant (C-10).
         let variant = code.variant.as_ref().map(|variant| variant.key.as_str());
-        if args.force {
+        if let Some(unread) = &code.unread {
+            // \[ADR 0181\] It reads documentation its scope leaves out: no pass under this key
+            // skips it, and nothing asks (C-14).
+            say.line(format_args!("{check} running: {}", unread.says()));
+        } else if args.force {
             say.line(format_args!("{check} running (--force)"));
             // One request, to know whether a pass would have skipped it.
             decided = counting(backend, &code.key, job.as_deref(), variant);
@@ -567,8 +571,11 @@ fn skip_or_run(
 
     // \[ADR 0068\] With `tests` on, an adapter records what each test file read and how it ended
     // (C-32); with it off, nothing here changes COMMAND's environment or writes a file.
+    // \[ADR 0181\] Nor one that reads documentation its scope leaves out, which reuses nothing.
     let mut session = match (code, backend) {
-        (Some(code), Some(_)) => observe_tests(say, check, code, command, dir),
+        (Some(code), Some(_)) if code.unread.is_none() => {
+            observe_tests(say, check, code, command, dir)
+        }
         _ => None,
     };
     // B-2: with reuse on, cargo in COMMAND compiles through the wrapper: one session for every
@@ -777,7 +784,7 @@ fn skip_or_run(
     let here = keep_here(global, code, check, command, verdict, duration_ms);
     // \[ADR 0060\] A failure here outranks an earlier pass here that nothing recorded (C-22),
     // whatever becomes of its own record.
-    if verdict == Verdict::Fail {
+    if verdict == Verdict::Fail && code.unread.is_none() {
         let _ = results::ran_here(&code.key, Ended::Failed);
     }
     let reused = observed
@@ -863,6 +870,15 @@ fn skip_or_run(
     // \[C-175\] Every last line from here ends with what this machine remembers of the check,
     // when it says something: that it has never passed here.
     let flaky = format!("{flaky}{}", here.unwrap_or_default());
+    // \[ADR 0181\] A check that reads documentation its scope leaves out records nothing under
+    // the scope's key: a pass there would skip it after a change to only that documentation.
+    if let Some(unread) = &code.unread {
+        say.line(format_args!(
+            "{outcome}; not recorded: {}{flaky}",
+            unread.says()
+        ));
+        return ExitCode::from(exit);
+    }
     // \[ADR 0052\] With no credential at all, as in a fork's pull request, a run only reads: that
     // is said once, last.
     if backend.reads_only() {
@@ -1919,6 +1935,9 @@ struct Code {
     build_cc_maps: bool,
     /// The repository's `build: baked: signers:` (B-67).
     build_baked: hushrun_core::policy::BakedTrust,
+    /// \[ADR 0181\] Why no pass under `key` may skip the check, nor its run be recorded: its
+    /// command reads documentation its scope leaves out (C-14).
+    unread: Option<docs::Unread>,
 }
 
 impl Code {
@@ -1930,7 +1949,7 @@ impl Code {
         dir: &Path,
         invoked_by: Option<String>,
     ) -> anyhow::Result<Code> {
-        let current = current(global, args)?;
+        let current = current(global, args, command)?;
         let cwd = relative(&current.root, dir)?;
         let (key, rule) = results::run_key(
             current.policy.as_ref(),
@@ -1991,6 +2010,7 @@ impl Code {
             build_env,
             build_cc_maps,
             build_baked,
+            unread: current.unread,
         })
     }
 
@@ -2540,13 +2560,27 @@ struct Current {
     /// `hushrun.yaml` as this content reads it: the file at `--rev`, `--config`'s or
     /// `--config-ref`'s. It alone says the rule, so a key and what a run must meet can't differ.
     policy: Option<Policy>,
+    /// \[ADR 0181\] The run's guard, for its command.
+    unread: Option<docs::Unread>,
 }
 
 /// The worktree as `git add -A && git commit` would record it (D-10), or `--rev`; `--digest`
-/// as given.
-fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
+/// as given; and whether `command` reads documentation the scope leaves out.
+fn current(global: &GlobalOpts, args: &RunArgs, command: &[String]) -> anyhow::Result<Current> {
     let (content, subject) = content_now(global, args)?;
     let repository = repository_of(&content);
+    // \[ADR 0181\] The run's guard (C-14).
+    let unread = docs::unread(
+        &command.join(" "),
+        &content.scopes,
+        subject.scope.as_str(),
+        content
+            .listing
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str()),
+        content.vcs.root(),
+    );
     let external = content.external(&subject.scope)?;
     // `--digest` names code by its digest alone: no commit's.
     let committed = args
@@ -2572,6 +2606,7 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
             .flatten(),
         repository,
         policy: content.policy,
+        unread,
     })
 }
 

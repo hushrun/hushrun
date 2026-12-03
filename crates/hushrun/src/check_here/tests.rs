@@ -292,45 +292,124 @@ fn two_runs_at_once_keep_both() {
 // covers: C-176
 #[test]
 fn why_says_what_changed_since_the_last_pass_and_what_a_scope_could_leave_out() {
+    // Not a repository: what its files would say of readers is unknown, so every reader counts.
+    let dir = tempfile::tempdir().expect("a folder");
+    let root = dir.path();
     let command = vec!["cargo".to_string(), "test".to_string()];
     let readme = vec!["README.md".to_string()];
     assert_eq!(
-        why_line("test", Tense::Ran, &command, Some(&readme), "2 min ago"),
+        why_line(
+            "test",
+            Tense::Ran,
+            &command,
+            Some(&readme),
+            "2 min ago",
+            root
+        ),
         "test ran: only README.md changed since it last passed here. Nothing hushrun can read says test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves documentation out"
     );
     let docs = vec!["CHANGELOG.md".to_string(), "docs/guide.md".to_string()];
     assert_eq!(
-        why_line("test", Tense::Runs, &command, Some(&docs), "2 min ago"),
+        why_line(
+            "test",
+            Tense::Runs,
+            &command,
+            Some(&docs),
+            "2 min ago",
+            root
+        ),
         "test runs: only CHANGELOG.md and docs/guide.md changed since it last passed here. Nothing hushrun can read says test reads them; a scope that leaves them out would skip it: hushrun init leaves documentation out"
     );
     // A tool that reads prose, or a file the command names, reads it.
     let dprint = vec!["dprint".to_string(), "check".to_string()];
     assert_eq!(
-        why_line("fmt", Tense::Ran, &dprint, Some(&readme), "2 min ago"),
+        why_line("fmt", Tense::Ran, &dprint, Some(&readme), "2 min ago", root),
         "fmt ran: only README.md changed since it last passed here"
     );
     let named = vec!["./check-links".to_string(), "README.md".to_string()];
-    assert!(!why_line("links", Tense::Ran, &named, Some(&readme), "now").contains("Nothing"));
+    assert!(!why_line("links", Tense::Ran, &named, Some(&readme), "now", root).contains("Nothing"));
     // Code changed: no word of a scope.
     let code = vec!["README.md".to_string(), "src/lib.rs".to_string()];
     assert_eq!(
-        why_line("test", Tense::Ran, &command, Some(&code), "2 min ago"),
+        why_line("test", Tense::Ran, &command, Some(&code), "2 min ago", root),
         "test ran: only README.md and src/lib.rs changed since it last passed here"
     );
     let many: Vec<String> = (0..5).map(|i| format!("src/{i}.rs")).collect();
     assert_eq!(
-        why_line("test", Tense::Runs, &command, Some(&many), "2 min ago"),
+        why_line(
+            "test",
+            Tense::Runs,
+            &command,
+            Some(&many),
+            "2 min ago",
+            root
+        ),
         "test runs: 5 of its files changed since it last passed here, src/0.rs, src/1.rs and src/2.rs among them"
     );
     // When git can't say, as when the old tree was pruned: less, and nothing wrong.
     assert_eq!(
-        why_line("test", Tense::Ran, &command, None, "2 h ago"),
+        why_line("test", Tense::Ran, &command, None, "2 h ago", root),
         "test ran: its files changed since it last passed here, 2 h ago"
     );
-    assert!(documentation("LICENSE"));
-    assert!(documentation("COPYING.txt"));
-    assert!(documentation("docs/adr/0001.md"));
-    assert!(!documentation("crates/x/README.md"));
-    assert!(!documentation("src/lib.rs"));
-    assert!(!documentation("package.json"));
+}
+
+/// \[ADR 0176\] \[ADR 0181\] `why`'s documentation and its readers are init's, by the same
+/// functions: what init leaves out, and only that, is what the sentence says a scope could leave
+/// out, and a command init would run under a scope of every file reads it.
+// covers: C-176
+#[test]
+fn why_takes_inits_documentation_and_readers() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let root = dir.path();
+    let command = vec!["cargo".to_string(), "test".to_string()];
+    let says = |changed: &str, command: &[String]| {
+        why_line(
+            "test",
+            Tense::Ran,
+            command,
+            Some(&[changed.to_string()]),
+            "now",
+            root,
+        )
+    };
+    // Documentation init leaves out.
+    for changed in [
+        "AUTHORS",
+        "CONTRIBUTORS.md",
+        "notes.txt",
+        "PATENTS",
+        "LICENSE-APACHE",
+        "guide.rst",
+        "docs/adr/0001.md",
+    ] {
+        assert!(
+            says(changed, &command).contains("Nothing hushrun can read says test reads it"),
+            "{changed}: {}",
+            says(changed, &command)
+        );
+    }
+    // What init leaves in: the file it writes for agents, a text file a build reads by its
+    // place, a crate's own README, code and data.
+    for changed in [
+        "AGENTS.md",
+        "requirements.txt",
+        "CMakeLists.txt",
+        "crates/x/README.md",
+        "src/lib.rs",
+        "package.json",
+    ] {
+        assert!(
+            !says(changed, &command).contains("Nothing"),
+            "{changed}: {}",
+            says(changed, &command)
+        );
+    }
+    // A tool init runs under a scope of every file reads it.
+    for reader in ["rumdl check", "proselint .", "npx markdown-link-check"] {
+        let reader: Vec<String> = reader.split(' ').map(str::to_string).collect();
+        assert!(
+            !says("README.md", &reader).contains("Nothing"),
+            "{reader:?}"
+        );
+    }
 }

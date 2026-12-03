@@ -66,7 +66,7 @@ impl Repo {
         std::fs::create_dir_all(repo.join("checks")).expect("mkdir");
         std::fs::write(repo.join("package.json"), PACKAGE).expect("write");
         std::fs::write(repo.join("checks/test.sh"), "exit 0\n").expect("write");
-        std::fs::write(repo.join("lib.txt"), "one\n").expect("write");
+        std::fs::write(repo.join("lib.rs"), "one\n").expect("write");
         std::fs::write(repo.join("README.md"), "# shop\n").expect("write");
         git::init(&repo, "sha1");
         git::run(
@@ -155,7 +155,7 @@ fn three_fails_over_two_versions_say_so_once_and_a_pass_clears_it() {
         assert!(!said.contains(NEVER), "{said}");
     }
     // Another version fails too: the run's last line says it, once.
-    r.write("lib.txt", "two\n");
+    r.write("lib.rs", "two\n");
     let (code, said) = r.unit(&[]);
     assert_eq!(code, 1, "{said}");
     assert!(
@@ -179,7 +179,7 @@ fn three_fails_over_two_versions_say_so_once_and_a_pass_clears_it() {
     let (code, said) = r.unit(&[]);
     assert_eq!(code, 0, "{said}");
     r.write("checks/test.sh", "exit 1\n");
-    r.write("lib.txt", "three\n");
+    r.write("lib.rs", "three\n");
     let (code, said) = r.unit(&[]);
     assert_eq!(code, 1, "{said}");
     assert!(!said.contains(NEVER), "{said}");
@@ -192,7 +192,7 @@ fn three_fails_over_two_versions_say_so_once_and_a_pass_clears_it() {
         ("HUSHRUN_CACHE_DIR", ci_cache.to_str().expect("utf-8")),
     ];
     for text in ["four\n", "five\n", "six\n"] {
-        r.write("lib.txt", text);
+        r.write("lib.rs", text);
         let (code, said) = r.unit(&in_ci);
         assert_eq!(code, 1, "{said}");
         assert!(!said.contains(NEVER), "{said}");
@@ -266,7 +266,7 @@ fn a_checks_time_kept_by_an_older_hushrun_is_still_read() {
     // The server answers no lookup until the test says so: the run waits what its budget
     // says, and the line says which budget that was.
     fake.hold_lookups();
-    r.write("lib.txt", "two\n");
+    r.write("lib.rs", "two\n");
     let (code, said) = r.unit(&[THE_RULE]);
     assert_eq!(code, 0, "{said}");
     assert!(
@@ -276,7 +276,7 @@ fn a_checks_time_kept_by_an_older_hushrun_is_still_read() {
     // With neither, the check is one this machine never ran.
     std::fs::remove_dir_all(&checks).expect("rm");
     std::fs::remove_dir_all(r.cache().join("durations")).expect("rm");
-    r.write("lib.txt", "three\n");
+    r.write("lib.rs", "three\n");
     let (_, said) = r.unit(&[THE_RULE]);
     assert!(
         said.contains(", as long as a check this machine never ran waits"),
@@ -343,13 +343,13 @@ fn why_names_the_files_that_changed_since_the_check_last_passed_here() {
         "{said}"
     );
     // Code changed too: no word of a scope.
-    r.write("lib.txt", "two\n");
+    r.write("lib.rs", "two\n");
     let said = why(&r);
     assert!(
-        said.starts_with("unit runs: only lib.txt changed since it last passed here\n"),
+        said.starts_with("unit runs: only lib.rs changed since it last passed here\n"),
         "{said}"
     );
-    r.write("lib.txt", "one\n");
+    r.write("lib.rs", "one\n");
     // Back to the code of an older pass here: it skips.
     r.write("README.md", "# shop\n");
     let said = why(&r);
@@ -374,4 +374,170 @@ fn why_names_the_files_that_changed_since_the_check_last_passed_here() {
         said.starts_with("unit runs: its files changed since it last passed here, just now\n"),
         "{said}"
     );
+}
+
+/// The scopes `hushrun init` writes for a repository of one scope (ADR 0181): `code` leaves the
+/// README out, `all` holds every file.
+const SCOPES: &str = r#"version: 1
+repository: github.com/acme/shop
+scopes:
+  code:
+    include:
+      - "**"
+    exclude:
+      - "README.md"
+  all:
+    include:
+      - "**"
+"#;
+
+/// package.json with a reader, `fmt`, a person wrapped by hand under `--scope code`, and `unit`.
+const SCOPED_PACKAGE: &str = r#"{
+  "name": "shop",
+  "scripts": {
+    "fmt": "hushrun run --scope code fmt -- sh checks/dprint.sh",
+    "test": "hushrun run --scope code unit -- test -f lib.rs"
+  }
+}
+"#;
+
+/// The line a reader run under `code` says, as it starts and as it ends.
+const UNREAD: &str = "dprint reads Markdown, which scope code leaves out; run it with --scope all";
+
+/// \[ADR 0181\] item 6, the run's guard: a check whose command reads Markdown, run by hand under a
+/// scope that leaves the README out, never skips after a change to only the README, and records
+/// nothing under that scope; a check that reads nothing still skips, and so does the reader under
+/// a scope of every file. `hushrun ready` and `hushrun why` say what the run does.
+// covers: C-14, C-15, C-176
+#[test]
+fn a_reader_under_a_scope_that_leaves_the_readme_out_runs_and_records_nothing() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.write("hushrun.yaml", SCOPES);
+    r.write("package.json", SCOPED_PACKAGE);
+    r.write("checks/dprint.sh", "exit 0\n");
+    git::commit_all(&r.repo, "scopes");
+    let fmt: &[&str] = &[
+        "run",
+        "--scope",
+        "code",
+        "fmt",
+        "--",
+        "sh",
+        "checks/dprint.sh",
+    ];
+    // package.json names dprint, so a shell, which may start it, would read Markdown too: a
+    // check that reads nothing starts a program of its own.
+    let unit: &[&str] = &[
+        "run", "--scope", "code", "unit", "--", "test", "-f", "lib.rs",
+    ];
+    let run = |args: &[&str]| {
+        let out = r.hushrun(args, &[]);
+        (out.status.code().unwrap_or(-1), stderr(&out))
+    };
+    // What the server holds of `check` under `scope`: every result, or its passes.
+    let recorded = |check: &str, scope: &str, pass: bool| {
+        fake.recorded()
+            .into_iter()
+            .filter(|result| result["check"] == check && result["scope"] == scope)
+            .filter(|result| !pass || result["result"] == "pass")
+            .count()
+    };
+    for (code, said) in [run(fmt), run(unit)] {
+        assert_eq!(code, 0, "{said}");
+    }
+    // Only the README changes.
+    r.write("README.md", "# shop\n\nA shop.\n");
+    let (code, said) = run(fmt);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains(&format!("hushrun: fmt running: {UNREAD}\n")),
+        "{said}"
+    );
+    assert!(
+        last(&said).starts_with("hushrun: fmt passed in ")
+            && last(&said).ends_with(&format!("; not recorded: {UNREAD}")),
+        "{said}"
+    );
+    assert!(!said.contains("skipped"), "{said}");
+    assert_eq!(recorded("fmt", "code", false), 0, "{:?}", fake.recorded());
+    // A check that reads nothing skips on its pass under the same scope.
+    let (code, said) = run(unit);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("hushrun: unit skipped: this exact code passed"),
+        "{said}"
+    );
+    assert_eq!(recorded("unit", "code", true), 1, "{:?}", fake.recorded());
+    // The reader under a scope of every file is recorded, and skips on its pass.
+    let all: &[&str] = &[
+        "run",
+        "--scope",
+        "all",
+        "fmt",
+        "--",
+        "sh",
+        "checks/dprint.sh",
+    ];
+    let (code, said) = run(all);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains(UNREAD), "{said}");
+    assert_eq!(recorded("fmt", "all", true), 1, "{:?}", fake.recorded());
+    let (_, said) = run(all);
+    assert!(
+        said.contains("hushrun: fmt skipped: this exact code passed"),
+        "{said}"
+    );
+    // ready doesn't ask for a run that would record nothing, and says why.
+    git::commit_all(&r.repo, "docs");
+    let ready = stdout(&r.hushrun(&["ready"], &[]));
+    let line = ready
+        .lines()
+        .find(|line| line.contains(" code/fmt "))
+        .unwrap_or_else(|| panic!("{ready}"));
+    assert!(
+        line.trim_start().starts_with("ci ")
+            && line.ends_with(&format!(
+                "it runs every time, and nothing is recorded: {UNREAD}"
+            )),
+        "{ready}"
+    );
+    // why says it of a run under `code`, when that is the check's newest here.
+    std::fs::remove_dir_all(r.cache().join("checks")).expect("rm");
+    let (code, said) = run(fmt);
+    assert_eq!(code, 0, "{said}");
+    let out = r.hushrun(&["why", "fmt"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with(&format!("fmt ran: {UNREAD}\n")),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// \[ADR 0176\] \[ADR 0181\] `hushrun why`'s documentation is init's: a change to only `AUTHORS`
+/// or a `.txt` file at the root, which init leaves out, is a change a scope could leave out.
+// covers: C-176
+#[test]
+fn why_counts_the_documentation_init_leaves_out() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.write("AUTHORS", "ana\n");
+    r.write("NOTES.txt", "notes\n");
+    git::commit_all(&r.repo, "authors");
+    let (code, said) = r.unit(&[]);
+    assert_eq!(code, 0, "{said}");
+    for (file, text) in [("AUTHORS", "ana\nbo\n"), ("NOTES.txt", "more notes\n")] {
+        r.write(file, text);
+        let out = r.hushrun(&["why", "unit"], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let said = stdout(&out);
+        assert!(
+            said.starts_with(&format!(
+                "unit runs: only {file} changed since it last passed here. Nothing hushrun can read says unit reads it; a scope that leaves it out would skip it: hushrun init leaves documentation out\n"
+            )),
+            "{said}"
+        );
+        git::run(&r.repo, &["checkout", "--", file], None);
+    }
 }

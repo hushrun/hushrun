@@ -709,6 +709,24 @@ fn runs(
             true => format!("{}/{}", code.scope, run.check),
             false => run.check.clone(),
         };
+        // \[ADR 0181\] A check that reads the documentation, under a scope that leaves it out:
+        // a run never skips there and records nothing, so asking for one would never end (C-14).
+        if let Some(unread) = setup::docs::unread(
+            &parts.command.join(" "),
+            &content.scopes,
+            code.scope.as_str(),
+            content
+                .listing
+                .entries
+                .iter()
+                .map(|entry| entry.path.as_str()),
+            root,
+        ) {
+            report
+                .checks
+                .push(ci(&label, &format!("{UNREAD}: {}", unread.says())));
+            continue;
+        }
         let Ok((key, rule)) = results::run_key(
             content.policy.as_ref(),
             &parts.check,
@@ -941,18 +959,15 @@ fn only_documentation(
         .into_iter()
         .filter(|path| content.scopes.contains(selected, path))
         .collect();
-    let documentation = !changed.is_empty()
-        && changed
-            .iter()
-            .all(|path| crate::check_here::documentation(path))
-        && !crate::check_here::says_it_reads(&record.command, &changed);
-    documentation.then(|| {
+    let root = content.vcs.root();
+    crate::check_here::only_documentation(&record.command, &changed, root).then(|| {
         crate::check_here::why_line(
             label,
             crate::check_here::Tense::Runs,
             &record.command,
             Some(&changed),
             &crate::cmd::wrap::ago(now - last.at),
+            root,
         )
     })
 }
@@ -1078,6 +1093,10 @@ const NOT_RECORDED: &str = "it passed here, but the result couldn't be recorded"
 /// \[ADR 0045\] What a mark's reason follows: a run here under a rule didn't count, and it stands for
 /// this code on this machine until there is a result for it.
 const DIDNT_COUNT: &str = "a run here didn't count";
+
+/// \[ADR 0181\] What a check that reads documentation its scope leaves out is: its run never
+/// skips there, and records nothing.
+const UNREAD: &str = "it runs every time, and nothing is recorded";
 
 /// What the newest result is when it isn't a pass.
 const FAILED: &str = "it failed on this exact code last time";

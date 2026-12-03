@@ -281,6 +281,34 @@ fn whole(
     };
     let tense = if ran_now { Tense::Ran } else { Tense::Runs };
     let ago = |at: i64| crate::cmd::wrap::ago(now - at);
+    // \[ADR 0181\] A check that reads documentation its scope leaves out never skips there, as
+    // the run decides it (C-14).
+    if let Some(unread) = crate::cmd::setup::docs::unread(
+        &record.command.join(" "),
+        &content.scopes,
+        scope.as_str(),
+        content
+            .listing
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str()),
+        content.vcs.root(),
+    ) {
+        let verb = match tense {
+            Tense::Ran => "ran",
+            Tense::Runs => "runs",
+        };
+        let says = format!("{check} {verb}: {}", unread.says());
+        return whole_answer(
+            global,
+            check.as_str(),
+            &record.command,
+            "run",
+            &says,
+            &notes,
+            None,
+        );
+    }
     if let Some(pass) = before
         .iter()
         .rev()
@@ -362,6 +390,7 @@ fn whole(
         &record.command,
         changed.as_deref(),
         &ago(last.at),
+        content.vcs.root(),
     );
     whole_answer(
         global,

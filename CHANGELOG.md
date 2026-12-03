@@ -20,6 +20,18 @@ codes, environment variables, event formats, the ledger layout) are listed first
   one back; `--keep-docs` leaves every file in. The plan's JSON gives the scopes with `include`,
   `exclude` and `leaveOut`. `hushrun doctor` says `ok  scopes  one scope, every file: …` where init
   would do it.
+- **A check that reads Markdown doesn't skip under a scope that leaves it out** (ADR 0181 item 6,
+  C-14): a line a person writes, such as `hushrun run --scope code fmt -- dprint check`, skipped
+  after a change to only the README. Such a run now runs, asks the server nothing and says
+  `fmt running: dprint reads Markdown, which scope code leaves out; run it with --scope all`; it
+  records nothing under that scope, and its last line ends `; not recorded: <the same words>`.
+  `hushrun ready` asks for no such run (`ci  fmt  it runs every time, and nothing is recorded: …`),
+  and `hushrun why fmt` says the same.
+- **`hushrun why NAME` and `hushrun ready` name documentation as init does** (ADR 0176 as amended
+  by ADR 0181, C-176): the same functions decide what documentation is and which commands read
+  it, so a change to only `AUTHORS`, `CONTRIBUTORS*`, `PATENTS*` or a `.txt` file at the root is
+  one a scope could leave out, one to `AGENTS.md` isn't, and a check that runs rumdl, proselint,
+  hugo or another of init's readers is said to read it.
 - **`hushrun init` moves a wrapped script's `pre` and `post` scripts into the check**
   ([ADR 0179](docs/adr/0179-a-script-npm-runs-before-a-wrapped-one.md), C-15): npm ran `prelint`
   before `lint` even when hushrun skipped `lint`. `lint:checked` gets `<prelint> && <lint's

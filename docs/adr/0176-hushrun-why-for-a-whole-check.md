@@ -4,6 +4,8 @@
 - **Date:** 2026-12-03
 - **Rules:** C-176 new; C-37 changed (UNIT is optional); C-22 (a note of `ready`)
 - **Relies on:** [0175](0175-what-this-machine-remembers-of-a-check.md)
+- **Amended by:** [0181](0181-documentation-init-leaves-out-of-one-scope.md) (item 2: the
+  documentation and its readers are init's, by the same functions)
 
 ## Context
 
@@ -26,7 +28,9 @@ and the worktree's, one `git diff-tree` names what changed.
    licence and its notices, `docs/**`) and nothing in the command says it reads it (a word that
    starts a tool that reads prose, or the file's name), it adds: `Nothing hushrun can read says
    test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves
-   documentation out`.
+   documentation out`. Since ADR 0181, the documentation is what init leaves out, and its readers
+   are what init runs under a scope of every file: both are `cmd/setup/docs.rs`'s functions, which
+   init, the run, `why` and `ready` call; there is no second list.
 3. **One `git diff-tree`, in `why` and `ready` only.** A run never starts it: it would cost every
    run a git start to say something nobody asked. `hushrun ready` says the same line, as a note,
    for a check it would run when only documentation changed since its last pass here.

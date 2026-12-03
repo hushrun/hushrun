@@ -1,8 +1,9 @@
 # 0181. Documentation init leaves out of one scope
 
-- **Status:** accepted; built, but for item 6, the run's guard, which waits on the run's code
+- **Status:** accepted; built
 - **Date:** 2026-12-03
-- **Rules:** C-15 changed (**Documentation in one scope**, rewritten; doctor's `scopes` line)
+- **Rules:** C-15 changed (**Documentation in one scope**, rewritten; doctor's `scopes` line), C-14
+  (the run's guard), C-176 (the documentation `why` and `ready` name)
 - **Amends:** [0170](0170-documentation-a-person-leaves-out-of-one-scope.md) (items 1, 2, 3, 5
   and 6)
 
@@ -71,7 +72,18 @@ doubt, a file stays in.
    only those runs every check.`
 6. **The run's guard.** A run of a check that reads the documentation, under a scope that leaves
    Markdown out, runs without skipping: `<NAME> running: dprint reads Markdown, which scope code
-   leaves out; run it with --scope all`. Not built yet: it goes in the run with its next change.
+   leaves out; run it with --scope all`. It records nothing under that scope's key, where a pass
+   would skip the next run after a change to only the documentation, and asks the server nothing;
+   its last line is `<NAME> passed in <time>; not recorded: <the same words>`. A scope leaves the
+   documentation out when its own `exclude` takes out a file of item 2's that its `include` holds
+   (and `digest.exclude` doesn't take out); the check reads it as item 3 says, with what the
+   repository's files say read only when that could change the answer. `--scope <scope>` names
+   `all`, else the first other scope that holds every such file; with none, `run it under a scope
+   that holds it`. `documentation` stands for `Markdown` when no file left out is Markdown. One
+   function decides it (`cmd/setup/docs.rs`'s `unread`), and the run, `hushrun ready` (`ci`, `it
+   runs every time, and nothing is recorded: …`, since asking for a run would never end) and
+   `hushrun why NAME` (`<NAME> runs: …`) each call it. This machine's record of the check
+   (ADR 0175), which is never a verdict, still keeps the run, so that `why` can say it.
 7. **The plan says exactly which files, and how to put one back:** `init leaves README.md and docs/
    out of scope code, which the wrapped checks run under: nothing in the repository names them, so
    a change to only those skips the checks.`, with `A check that runs dprint runs under scope all,
@@ -94,5 +106,9 @@ doubt, a file stays in.
   `--keep-docs`.
 - Each check runs once more, under its new scope's key.
 - Once `hushrun.yaml` declares scopes, a second init leaves them as they are.
-- Until item 6 is built, a person who runs a reader by hand under `--scope code` can skip it after
-  a change to the documentation; init never writes such a line.
+- A person who runs a reader by hand under `--scope code`, a line init never writes, doesn't skip
+  it after a change to the documentation, and the run says which scope to use (item 6). Such a
+  run records nothing, so it runs every time until its line names the scope.
+- `hushrun why NAME` and `hushrun ready` take the documentation and its readers from the same
+  functions as init (C-176): a change to only `AUTHORS` or a `.txt` file at the root is one a
+  scope could leave out, and one to `AGENTS.md` isn't.

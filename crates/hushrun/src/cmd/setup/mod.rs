@@ -18,7 +18,7 @@ mod caches;
 mod cargo;
 pub(crate) mod checks;
 mod diff;
-mod docs;
+pub(crate) mod docs;
 mod expansions;
 mod json;
 mod ledger;

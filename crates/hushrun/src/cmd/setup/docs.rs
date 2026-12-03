@@ -161,6 +161,14 @@ fn is_prose(path: &str) -> bool {
         && !read_by_place
 }
 
+/// \[ADR 0181\] Whether `path`, from the root, is documentation: prose at the root, as
+/// [`is_prose`] says, or a file below `docs/`. The one answer init's exclusion, the run's guard
+/// ([`unread`]), and `hushrun why` and `hushrun ready`'s sentence of what changed take (C-15,
+/// C-176).
+pub fn documentation(path: &str) -> bool {
+    path.starts_with(&format!("{DOCS}/")) || is_prose(path)
+}
+
 /// The files at the root init writes for coding agents (C-24).
 const WRITTEN_BY_INIT: &[&str] = &["AGENTS.md"];
 
@@ -230,6 +238,12 @@ pub struct Readers {
 }
 
 impl Readers {
+    /// As if the repository named every such tool: the most commands read the documentation.
+    const ANY: Readers = Readers {
+        named: true,
+        markdown_plugin: true,
+    };
+
     /// What the files git tracks at `root` say.
     pub fn of(root: &Path) -> Readers {
         let Ok(tracked) = projects::tracked(root) else {
@@ -395,6 +409,107 @@ pub fn reads_prose(command: &str, readers: &Readers) -> Prose {
         }
     }
     Prose::No
+}
+
+/// \[ADR 0181\] [`reads_prose`] of `command`, a check's, in the repository at `root`, with what
+/// the repository's files say ([`Readers::of`]), which are read only when they could change the
+/// answer: when the command names no such tool itself and would read the documentation were
+/// every tool named. What a check run since init, `hushrun why` and `hushrun ready` take.
+pub fn reads_documentation(command: &str, root: &Path) -> Prose {
+    if let Prose::Reads(tool) = reads_prose(command, &Readers::default()) {
+        return Prose::Reads(tool);
+    }
+    if reads_prose(command, &Readers::ANY) == Prose::No {
+        return Prose::No;
+    }
+    reads_prose(command, &Readers::of(root))
+}
+
+/// \[ADR 0181\] Why a check that reads the documentation can't skip, nor be recorded, under its
+/// scope: the scope leaves the documentation out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// The tool, or what starts it, that may read the documentation.
+    pub tool: String,
+    /// The scope that leaves it out.
+    pub scope: String,
+    /// Whether a file it leaves out is Markdown.
+    pub markdown: bool,
+    /// Another scope that holds every file of the documentation this one leaves out: `all` when
+    /// it does, else the first by name.
+    pub instead: Option<String>,
+}
+
+impl Unread {
+    /// What the run says after `<NAME> running: `, and `ready` and `why` after theirs.
+    pub fn says(&self) -> String {
+        let what = if self.markdown {
+            "Markdown"
+        } else {
+            "documentation"
+        };
+        let then = match &self.instead {
+            Some(scope) => format!("run it with --scope {scope}"),
+            None => "run it under a scope that holds it".to_string(),
+        };
+        format!(
+            "{} reads {what}, which scope {} leaves out; {then}",
+            self.tool, self.scope
+        )
+    }
+}
+
+/// \[ADR 0181\] The run's guard (C-14, C-15), the one function that decides it: a check whose
+/// command is `command`, under `scope` of `scopes`, in the repository at `root` whose files are
+/// `paths`, may read documentation the scope leaves out. Then a pass under the scope's key would
+/// skip it after a change to only that documentation, so it never skips there, and records
+/// nothing there. That is when the scope's own `exclude` takes out a file of the documentation
+/// ([`documentation`]) its `include` holds and `digest.exclude` doesn't take out, and the command
+/// reads the documentation ([`reads_documentation`]). `None` otherwise, as for every scope with
+/// no `exclude`.
+pub fn unread<'a>(
+    command: &str,
+    scopes: &hushrun_core::scope::Scopes,
+    scope: &str,
+    paths: impl IntoIterator<Item = &'a str>,
+    root: &Path,
+) -> Option<Unread> {
+    let selected = scopes.get(scope)?;
+    // Cheap first: a scope that leaves nothing out, or a command that reads nothing whatever the
+    // repository names.
+    if selected.exclude.is_empty() || reads_prose(command, &Readers::ANY) == Prose::No {
+        return None;
+    }
+    let left: Vec<&str> = paths
+        .into_iter()
+        .filter(|path| documentation(path))
+        .filter(|path| {
+            let membership = scopes.membership(selected, path);
+            membership.included_by.is_some()
+                && membership.excluded_by.is_some()
+                && membership.globally_excluded_by.is_none()
+        })
+        .collect();
+    if left.is_empty() {
+        return None;
+    }
+    let Prose::Reads(tool) = reads_documentation(command, root) else {
+        return None;
+    };
+    let instead = scopes
+        .iter()
+        .filter(|other| other.name != selected.name)
+        .filter(|other| left.iter().all(|path| scopes.contains(other, path)))
+        .min_by_key(|other| (other.name.as_str() != ALL, other.name.as_str()))
+        .map(|other| other.name.to_string());
+    Some(Unread {
+        tool,
+        scope: selected.name.to_string(),
+        markdown: left
+            .iter()
+            .any(|path| path.to_ascii_lowercase().ends_with(".md")),
+        instead,
+    })
 }
 
 /// \[ADR 0181\] The documentation init leaves out, and the scopes it writes for it.
@@ -980,6 +1095,104 @@ mod tests {
             OneScope::Nothing
         );
         assert_eq!(decide(docs(), &[], &[], &readers, false), OneScope::Nothing);
+    }
+
+    /// The scopes init writes: `code`, which leaves `left_out` out, and `all`.
+    fn inits_scopes(left_out: &[&str]) -> hushrun_core::scope::Scopes {
+        use hushrun_core::glob::Pattern;
+        use hushrun_core::names::ScopeName;
+        use hushrun_core::scope::{Scope, Scopes};
+        let patterns = |list: &[&str]| -> Vec<Pattern> {
+            list.iter().map(|p| Pattern::new(p).unwrap()).collect()
+        };
+        let scope = |name: &str, exclude: &[&str]| Scope {
+            name: ScopeName::new(name).unwrap(),
+            include: patterns(&["**"]),
+            exclude: patterns(exclude),
+            external: Vec::new(),
+        };
+        Scopes::new(vec![scope(CODE, left_out), scope(ALL, &[])], Vec::new())
+    }
+
+    /// \[ADR 0181\] item 6: a check that reads the documentation never skips, nor is recorded,
+    /// under a scope that leaves it out; any other check, and any other scope, is as before.
+    // covers: C-14, C-15
+    #[test]
+    fn the_run_guards_a_reader_under_a_scope_that_leaves_the_documentation_out() {
+        // Not a repository: what its files say of readers is unknown, so every reader counts.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scopes = inits_scopes(&["README.md", "LICENSE", "docs/**"]);
+        let files = ["README.md", "LICENSE", "docs/guide.md", "src/lib.rs"];
+        let guard = |command: &str, scope: &str| unread(command, &scopes, scope, files, root);
+        assert_eq!(
+            guard("dprint check", CODE),
+            Some(Unread {
+                tool: "dprint".to_string(),
+                scope: CODE.to_string(),
+                markdown: true,
+                instead: Some(ALL.to_string()),
+            })
+        );
+        assert_eq!(
+            guard("dprint check", CODE).unwrap().says(),
+            "dprint reads Markdown, which scope code leaves out; run it with --scope all"
+        );
+        // What starts a tool, where the repository may name one.
+        assert!(guard("make lint", CODE).is_some());
+        // A check that reads nothing, and a scope of every file, are as before.
+        for plain in ["cargo test --workspace", "vitest run", "go test ./..."] {
+            assert_eq!(guard(plain, CODE), None, "{plain}");
+        }
+        assert_eq!(guard("dprint check", ALL), None);
+        // A scope that leaves out only documentation the repository doesn't have, or only code,
+        // leaves none of it out.
+        let none = unread("dprint check", &scopes, CODE, ["src/lib.rs"], root);
+        assert_eq!(none, None);
+        let code_only = inits_scopes(&["src/generated/**"]);
+        let files = ["README.md", "src/generated/a.rs"];
+        assert_eq!(unread("dprint check", &code_only, CODE, files, root), None);
+        // The licence alone is documentation, not Markdown; and with no scope that holds it,
+        // nothing names one.
+        let licence = {
+            use hushrun_core::glob::Pattern;
+            use hushrun_core::names::ScopeName;
+            use hushrun_core::scope::{Scope, Scopes};
+            Scopes::new(
+                vec![Scope {
+                    name: ScopeName::new(CODE).unwrap(),
+                    include: vec![Pattern::new("**").unwrap()],
+                    exclude: vec![Pattern::new("LICENSE").unwrap()],
+                    external: Vec::new(),
+                }],
+                Vec::new(),
+            )
+        };
+        assert_eq!(
+            unread("typos", &licence, CODE, ["LICENSE", "src/lib.rs"], root)
+                .unwrap()
+                .says(),
+            "typos reads documentation, which scope code leaves out; run it under a scope that holds it"
+        );
+    }
+
+    /// \[ADR 0181\] What a repository's files say decides what a task runner's check reads, and
+    /// they are read only when that could change the answer.
+    // covers: C-15
+    #[test]
+    fn what_a_runner_reads_is_what_the_repository_names() {
+        let quiet = repo(&with(&[("README.md", "# shop\n")]));
+        assert_eq!(reads_documentation("make lint", quiet.path()), Prose::No);
+        assert_eq!(
+            reads_documentation("dprint check", quiet.path()),
+            Prose::Reads("dprint".to_string())
+        );
+        let named = repo(&with(&[("README.md", "# shop\n"), ("typos.toml", "\n")]));
+        assert_eq!(
+            reads_documentation("make lint", named.path()),
+            Prose::Reads("make lint".to_string())
+        );
+        assert_eq!(reads_documentation("cargo test", named.path()), Prose::No);
     }
 
     // covers: C-15

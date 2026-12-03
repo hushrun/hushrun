@@ -312,6 +312,11 @@ under a second scope, `all`, of every file, with `--scope all`. To put a file ba
 `exclude`; `hushrun init --keep-docs` leaves every file in. A test that reads every file of the
 repository is the one reader init can't see: give it `--scope all` too.
 
+A check run by hand under `--scope code` whose command reads Markdown, such as `hushrun run
+--scope code fmt -- dprint check`, doesn't skip after a change to only the README: it runs, says
+`fmt running: dprint reads Markdown, which scope code leaves out; run it with --scope all`, and
+records nothing under `code`.
+
 ### A script npm runs before a check
 
 npm runs `prelint` before `lint` even when hushrun skips `lint`, so a `prelint` that generates

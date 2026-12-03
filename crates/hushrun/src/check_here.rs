@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use hushrun_core::digest::Digest;
 
+use crate::cmd::setup::docs;
 use crate::results::{RunResult, Verdict};
 
 /// The schema of a record.
@@ -470,64 +471,28 @@ pub fn changed(root: &Path, old: &str, new: &str) -> Option<Vec<String>> {
     )
 }
 
-/// \[ADR 0176\] Whether `path`, from the root, is documentation, as `hushrun init` leaves it out:
-/// prose at the root (Markdown, reStructuredText, AsciiDoc), the licence and its notices, and
-/// everything below `docs/`.
-pub fn documentation(path: &str) -> bool {
-    if path.starts_with("docs/") {
-        return true;
+/// \[ADR 0176\] Whether every one of `changed`, the files of a check's scope that changed, is
+/// documentation, as `hushrun init` leaves it out, and nothing hushrun can read says the check's
+/// `command` reads them: it reads the documentation, as init decides it for its scopes, or a word
+/// of it names one of them. The documentation and its readers are `cmd/setup/docs.rs`'s, the one
+/// answer init, the run, `hushrun why` and `hushrun ready` take; `root` is the repository's.
+pub fn only_documentation(command: &[String], changed: &[String], root: &Path) -> bool {
+    !changed.is_empty() && changed.iter().all(|path| docs::documentation(path)) && {
+        let reads = docs::reads_documentation(&command.join(" "), root) != docs::Prose::No;
+        !reads && !names_one(command, changed)
     }
-    if path.contains('/') {
-        return false;
-    }
-    let lower = path.to_ascii_lowercase();
-    let prose = [".md", ".markdown", ".rst", ".adoc"]
-        .iter()
-        .any(|ext| lower.ends_with(ext));
-    let licence = ["license", "licence", "notice", "copying"]
-        .iter()
-        .any(|start| lower.starts_with(start));
-    prose || licence
 }
 
-/// The words that start a tool that reads prose, or every file, without naming it: a formatter, a
-/// linter, a spell or link checker, a book's or a site's build, or what runs hooks.
-const READS_PROSE: &[&str] = &[
-    "dprint",
-    "prettier",
-    "markdownlint",
-    "markdownlint-cli2",
-    "mdformat",
-    "remark",
-    "textlint",
-    "vale",
-    "typos",
-    "codespell",
-    "cspell",
-    "lychee",
-    "mdbook",
-    "mkdocs",
-    "sphinx-build",
-    "docusaurus",
-    "vitepress",
-    "pre-commit",
-    "prek",
-    "lefthook",
-];
-
-/// \[ADR 0176\] What in `command` says it reads one of `files`: a word that starts a tool that
-/// reads prose, or names one of them.
-pub fn says_it_reads(command: &[String], files: &[String]) -> bool {
+/// Whether a word of `command` names one of `files`, by its path or its name.
+fn names_one(command: &[String], files: &[String]) -> bool {
     command.iter().any(|word| {
-        let name = word.rsplit('/').next().unwrap_or(word);
-        READS_PROSE.contains(&name)
-            || files.iter().any(|file| {
-                word.contains(file.as_str())
-                    || file
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|base| word.contains(base))
-            })
+        files.iter().any(|file| {
+            word.contains(file.as_str())
+                || file
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|base| word.contains(base))
+        })
     })
 }
 
@@ -542,12 +507,14 @@ pub enum Tense {
 /// \[ADR 0176\] Why `check`, whose command is `command`, ran or runs, as `hushrun why NAME` and
 /// `hushrun ready` say it, from what changed since its last pass here `ago`: `changed`, the files
 /// in its scope from one `git diff-tree`, or `None` when that can't be told, which says less.
+/// `root` is the repository's, for [`only_documentation`].
 pub fn why_line(
     check: &str,
     tense: Tense,
     command: &[String],
     changed: Option<&[String]>,
     ago: &str,
+    root: &Path,
 ) -> String {
     let verb = match tense {
         Tense::Ran => "ran",
@@ -571,7 +538,7 @@ pub fn why_line(
             listed(&changed[..3])
         ),
     };
-    if changed.iter().all(|path| documentation(path)) && !says_it_reads(command, changed) {
+    if only_documentation(command, changed, root) {
         let it = if changed.len() == 1 { "it" } else { "them" };
         let would = match tense {
             Tense::Ran => "would have skipped this run",
