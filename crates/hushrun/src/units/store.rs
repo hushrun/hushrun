@@ -824,6 +824,9 @@ pub struct Map {
     /// \[C-46\] Each JUnit 4 test task's test files and the most of their tests it leaves out by
     /// name, as the check's last run that told them said.
     pub leave_out_at_most: Vec<LeaveOutAtMost>,
+    /// \[ADR 0180\] What the check's last plan here cost beyond its build (C-180); `None` until a
+    /// run here planned and measured it.
+    pub cost: Option<hushrun_core::units::PlanCost>,
 }
 
 /// \[C-46\] A Gradle JUnit 4 task leaves out at most `most` of the tests of `units`, its test
@@ -921,6 +924,9 @@ pub struct Mapped {
     /// \[C-37\] Why it kept no result of its own when it last ran here, as the run decided it
     /// `not run` ([`hushrun_core::units::NotKept`]): what `hushrun why` says. `None` otherwise.
     pub not_kept: Option<String>,
+    /// \[ADR 0180\] How long it took the last time it ran here, which a plan predicts its saving
+    /// from (C-180); `None` when it never ran here, or ran under an older hushrun.
+    pub duration_ms: Option<u64>,
 }
 
 /// \[ADR 0080\] One test as it last ran here (C-39).

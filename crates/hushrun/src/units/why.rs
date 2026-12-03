@@ -374,6 +374,22 @@ pub fn explain(input: &WhyInput<'_>) -> Explanation {
     out.keys = keys.iter().flatten().copied().collect();
     let changes = changes(&map, &sets, input.tree, &unit, &reads);
 
+    // \[C-180\] A run that would stand down from its plan runs every test file, whatever this one
+    // read: said so, by the one function the planner asks, from the map and the files now.
+    if tests.mode == Mode::Reuse
+        && let units::PlanMode::StandDown { why } =
+            super::reuse_pays(&map, input.tree, tests, adapter.keys())
+    {
+        let noun = super::plural(adapter.test_file());
+        says(
+            &mut out,
+            Decision::Runs,
+            "stands-down",
+            format!("{why}, so the next run here plans nothing and every one of its {noun} runs"),
+        );
+        return out;
+    }
+
     let looked = match (&input.results, keys.iter().any(Option::is_some)) {
         (Ok(results), true) => {
             shared::lookup(*results, keys.iter().flatten().copied(), input.counts)

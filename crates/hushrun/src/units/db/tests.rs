@@ -49,6 +49,8 @@ struct Run<'a> {
     edges: BTreeSet<Edge>,
     disagreements: Vec<Disagreement>,
     now_ms: i64,
+    /// \[ADR 0180\] What the run's plan cost, when it planned.
+    cost: Option<hushrun_core::units::PlanCost>,
 }
 
 fn run<'a>(check: &'a str, seen: &[(&str, Mapped)], tree_paths: &[&str]) -> Run<'a> {
@@ -63,6 +65,7 @@ fn run<'a>(check: &'a str, seen: &[(&str, Mapped)], tree_paths: &[&str]) -> Run<
         edges: BTreeSet::new(),
         disagreements: Vec::new(),
         now_ms: 1_800_000_000_000,
+        cost: None,
     }
 }
 
@@ -94,6 +97,7 @@ fn write_run(path: &Path, r: &Run<'_>) -> Result<(), Unread> {
             disagreements: &r.disagreements,
             hints: &[],
             now_ms: r.now_ms,
+            cost: r.cost,
         },
     )
 }
@@ -263,6 +267,7 @@ fn hushrun_processes_writing_at_once_keep_each_others_checks() {
                     edges: BTreeSet::new(),
                     disagreements: Vec::new(),
                     now_ms: 1_800_000_000_000,
+                    cost: None,
                 };
                 write_run(&path, &r).unwrap();
             })
@@ -369,6 +374,7 @@ fn a_store_another_hushrun_holds_is_busy_and_nothing_is_written() {
         disagreements: &[],
         hints: &[],
         now_ms: r.now_ms,
+        cost: r.cost,
     };
     assert_eq!(
         write_waiting(&path, &w, Duration::from_millis(50)),
@@ -917,6 +923,107 @@ fn build_scripts_and_variables_read_are_kept_and_a_store_made_before_their_table
         // The next round starts from a store whose `unit` check has its rows again.
         write_run(&path, &runs("unit")).unwrap();
     }
+}
+
+// covers: C-36, C-180
+// \[ADR 0180\] How long each test file took when it last ran here, and what the check's last
+// plan cost, are kept; a run that didn't plan keeps the cost the store has; and a store made
+// before their tables, as 0.23 wrote it, reads as it is and gets them on its next write, every
+// row kept.
+#[test]
+fn durations_and_a_plans_cost_are_kept_and_a_store_made_before_their_tables_gets_them() {
+    use hushrun_core::units::PlanCost;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("units/store.v2.sqlite");
+    let mut binary = mapped(&[("src/lib.rs", HASH_A)]);
+    binary.outside.env = Some(Digest::of(b"A=1\0"));
+    binary.duration_ms = Some(1_234);
+    // Reused: its row keeps no duration of this run.
+    let reused = mapped(&[("tests/it.rs", HASH_B)]);
+    let mut planned = run(
+        "unit",
+        &[
+            ("src/lib.rs", binary.clone()),
+            ("tests/it.rs", reused.clone()),
+        ],
+        &["src/lib.rs", "tests/it.rs"],
+    );
+    planned.cost = Some(PlanCost {
+        plan_ms: 420,
+        read_ms: 0,
+    });
+    write_run(&path, &planned).unwrap();
+    let map = load(&path, &id("unit")).map;
+    assert_eq!(map.units["src/lib.rs"], binary);
+    assert_eq!(map.units["tests/it.rs"].duration_ms, None);
+    assert_eq!(
+        map.cost,
+        Some(PlanCost {
+            plan_ms: 420,
+            read_ms: 0
+        })
+    );
+    // A run that didn't plan keeps the cost; one that did replaces it.
+    let mut stood_down = run("unit", &[("src/lib.rs", binary.clone())], &["src/lib.rs"]);
+    stood_down.now_ms += 1000;
+    write_run(&path, &stood_down).unwrap();
+    assert_eq!(load(&path, &id("unit")).map.cost, planned.cost);
+    let mut again = run("unit", &[("src/lib.rs", binary.clone())], &["src/lib.rs"]);
+    again.now_ms += 2000;
+    again.cost = Some(PlanCost {
+        plan_ms: 10,
+        read_ms: 900,
+    });
+    write_run(&path, &again).unwrap();
+    assert_eq!(load(&path, &id("unit")).map.cost, again.cost);
+    // What can't be is refused: a negative time.
+    {
+        let conn = Connection::open(&path).unwrap();
+        assert!(
+            conn.execute_batch("UPDATE unit_duration SET duration_ms = -1")
+                .is_err()
+        );
+        assert!(
+            conn.execute_batch("UPDATE check_cost SET read_ms = -1")
+                .is_err()
+        );
+    }
+
+    // The store as 0.23 made it: without the two tables, its rows as they were.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE unit_duration; DROP TABLE check_cost;")
+            .unwrap();
+    }
+    let lacks = |table: &str| {
+        let conn = Connection::open(&path).unwrap();
+        !tables_of(&conn)
+            .unwrap()
+            .iter()
+            .any(|sql| sql.starts_with(&format!("CREATE TABLE {table} ")))
+    };
+    // Read: nothing of either, nothing set aside, and reading adds nothing.
+    let read = load(&path, &id("unit"));
+    assert!(read.unread.is_none(), "{:?}", read.unread);
+    let binary_then = Mapped {
+        duration_ms: None,
+        ..binary.clone()
+    };
+    assert_eq!(read.map.units["src/lib.rs"], binary_then);
+    assert_eq!(read.map.cost, None);
+    assert!(lacks("unit_duration") && lacks("check_cost"));
+    // Written by another check: both are made, every row of the first check stays.
+    let mut lint = run("lint", &[("src/lib.rs", binary.clone())], &["src/lib.rs"]);
+    lint.cost = planned.cost;
+    write_run(&path, &lint).unwrap();
+    assert!(!lacks("unit_duration") && !lacks("check_cost"));
+    assert!(!aside_of(&path).exists());
+    let kept = load(&path, &id("unit"));
+    assert!(kept.unread.is_none(), "{:?}", kept.unread);
+    assert_eq!(kept.map.units["src/lib.rs"], binary_then);
+    let lint = load(&path, &id("lint")).map;
+    assert_eq!(lint.units["src/lib.rs"], binary);
+    assert_eq!(lint.cost, planned.cost);
 }
 
 /// A store of schema 1 at `path`, as an older hushrun wrote it, with rows of every table: a check

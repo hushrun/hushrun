@@ -1004,6 +1004,105 @@ fn a_runs_time_holds_the_plans_build_and_says_when_reuse_cost_more_than_it_saved
 }
 
 // covers: C-180
+// \[ADR 0180\] Before its build, a run decides whether planning pays, from what this machine
+// recorded and the files now: a change that reaches every test binary predicts no saving against a
+// plan that cost a second here, so it stands down, says so, and makes no plan's build; `hushrun
+// why` says the same; and the next small change predicts a saving again and plans, with nothing
+// kept that said it stood down. The times are set in the store, as a slower machine records them.
+#[cfg(unix)]
+#[test]
+fn a_run_stands_down_from_a_plan_that_would_cost_more_than_it_saves_and_plans_again() {
+    let r = env_repo();
+    let path = counting_shims(&r);
+    let cargo_test = [
+        "run",
+        "test",
+        "--",
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+    ];
+    // The rule's own times, not the suite's (`.cargo/config.toml`).
+    let env = [("PATH", path.as_str()), ("HUSHRUN_PLAN_COST_MS", "")];
+    let first = r.run(&cargo_test, &env);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    hushrun_starts(&r);
+    // The run planned: what its plan cost is kept, and how long each test binary took.
+    assert_eq!(store::times_kept(&r.cache), (1, 4));
+
+    // Every crate changes: nothing may be reused.
+    for name in ["flavored", "scripted", "steady"] {
+        let file = format!("crates/{name}/src/lib.rs");
+        let text = std::fs::read_to_string(r.repo.join(&file)).unwrap();
+        r.write(&file, &format!("{text}// changed\n"));
+    }
+    edit_other(&r, 1);
+    store::set_times(&r.cache, 5_000, 1_000);
+    let why = r.run(&["why", "test", "crates/steady/src/lib.rs"], &env);
+    assert!(
+        why.stdout.starts_with(
+            "crates/steady/src/lib.rs runs: reuse would save less than it costs here, so the next run here plans nothing and every one of its test binaries runs"
+        ),
+        "{}\n{}",
+        why.stdout,
+        why.stderr
+    );
+    let wide = r.run(&cargo_test, &env);
+    assert_eq!(wide.code, 0, "{}\n{}", wide.stdout, wide.stderr);
+    assert!(
+        wide.stderr.contains(
+            "hushrun: test: every test binary runs: reuse would save less than it costs here\n"
+        ),
+        "{}",
+        wide.stderr
+    );
+    let starts = hushrun_starts(&r);
+    let command = starts
+        .iter()
+        .position(|s| s == "cargo test --workspace --locked")
+        .unwrap_or_else(|| panic!("{starts:#?}"));
+    // No plan's build before COMMAND; the build is read after it, as any run reads it.
+    assert_eq!(
+        count(&starts[..command], "cargo test --no-run"),
+        0,
+        "{starts:#?}"
+    );
+    assert_eq!(
+        count(&starts[command..], "cargo test --no-run"),
+        1,
+        "{starts:#?}"
+    );
+    // And what ran is recorded, for the next prediction.
+    assert_eq!(
+        r.newest_result()["units"],
+        json!({"total": 4, "ran": 4, "reused": 0})
+    );
+
+    // A small change: three binaries may be reused, which took 5 s each here; it plans again.
+    edit_other(&r, 2);
+    store::set_times(&r.cache, 5_000, 1_000);
+    let small = r.run(&cargo_test, &env);
+    assert_eq!(small.code, 0, "{}\n{}", small.stdout, small.stderr);
+    assert!(
+        small.plan_line().starts_with("hushrun: test: ")
+            && small.plan_line().contains("already passed on the files"),
+        "{}",
+        small.stderr
+    );
+    let starts = hushrun_starts(&r);
+    let command = starts
+        .iter()
+        .position(|s| s == "cargo test --workspace --locked")
+        .unwrap_or_else(|| panic!("{starts:#?}"));
+    assert_eq!(
+        count(&starts[..command], "cargo test --no-run"),
+        1,
+        "{starts:#?}"
+    );
+}
+
+// covers: C-180
 // \[ADR 0180\] Under `-v`, a run with reuse says how long each of its own phases took, in the
 // order they happen: the plan's build, `cargo metadata`, the dep-info read, the lookup, then after
 // COMMAND the reading and the store's write. Names and order only: never how long.

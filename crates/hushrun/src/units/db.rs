@@ -114,6 +114,35 @@ macro_rules! test_trusted {
     };
 }
 
+/// \[ADR 0180\] How long a test file took the last time it ran here, in milliseconds: one row a
+/// test file that ran, none for one that was reused (its row keeps the duration of the run it
+/// stands on) or a row an older hushrun wrote. What a plan predicts its saving from (C-180).
+/// Added in place as `unit_env` is.
+macro_rules! unit_duration {
+    () => {
+        "CREATE TABLE unit_duration (
+    unit_ref    INTEGER PRIMARY KEY REFERENCES unit (id) ON DELETE CASCADE,
+    duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0)
+) STRICT;"
+    };
+}
+
+/// \[ADR 0180\] What the check's last plan here cost beyond the build it made for COMMAND (C-180):
+/// its own time and the build read again after COMMAND, in milliseconds, and when, by this
+/// machine's clock. One row a check whose run planned, replaced by each that does; a run that
+/// stood down leaves it. A fact measured, never a verdict: whether planning pays is decided when
+/// a plan is about to be made, from it and the files then. Added in place as `unit_env` is.
+macro_rules! check_cost {
+    () => {
+        "CREATE TABLE check_cost (
+    check_ref INTEGER PRIMARY KEY REFERENCES checks (id) ON DELETE CASCADE,
+    plan_ms   INTEGER NOT NULL CHECK (plan_ms >= 0),
+    read_ms   INTEGER NOT NULL CHECK (read_ms >= 0),
+    at        INTEGER NOT NULL
+) STRICT;"
+    };
+}
+
 /// The tables, in a fresh store. `STRICT`: a value of another type is refused.
 const TABLES: &str = concat!(
     "
@@ -292,6 +321,10 @@ CREATE TABLE disagreement (
 ) STRICT;
 ",
     test_trusted!(),
+    "\n",
+    unit_duration!(),
+    "\n",
+    check_cost!(),
 );
 
 /// Where a repository's store is: `<cache dir>/units/<id>.v2.sqlite`, the id the SHA-256 of the
@@ -472,6 +505,8 @@ const ADDED: &[(&str, &str)] = &[
     ("unit_scripts", unit_scripts!()),
     ("unit_getenv", unit_getenv!()),
     ("test_trusted", test_trusted!()),
+    ("unit_duration", unit_duration!()),
+    ("check_cost", check_cost!()),
 ];
 
 /// \[ADR 0095, 0096\] `conn`, a store of this schema opened to write, with every table of
@@ -958,6 +993,34 @@ fn read_map(conn: &Connection, check_id: &Digest) -> rusqlite::Result<Map> {
             }
         }
     }
+    // \[ADR 0180\] How long each took when it last ran here, and what the check's last plan cost.
+    if has_table(conn, "unit_duration")? {
+        let mut rows = conn.prepare(
+            "SELECT d.unit_ref, d.duration_ms FROM unit_duration d JOIN unit u ON u.id = d.unit_ref
+             WHERE u.check_ref = ?1",
+        )?;
+        for row in rows.query_map([check], |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (unit, ms): (i64, i64) = row?;
+            if let Some(mapped) = names.get(&unit).and_then(|n| map.units.get_mut(n)) {
+                mapped.duration_ms = u64::try_from(ms).ok();
+            }
+        }
+    }
+    if has_table(conn, "check_cost")? {
+        map.cost = conn
+            .query_row(
+                "SELECT plan_ms, read_ms FROM check_cost WHERE check_ref = ?1",
+                [check],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .and_then(|(plan, read)| {
+                Some(hushrun_core::units::PlanCost {
+                    plan_ms: u64::try_from(plan).ok()?,
+                    read_ms: u64::try_from(read).ok()?,
+                })
+            });
+    }
     if has_table(conn, "unit_getenv")? {
         let mut rows = conn.prepare(
             "SELECT g.unit_ref, g.names FROM unit_getenv g JOIN unit u ON u.id = g.unit_ref
@@ -1174,6 +1237,9 @@ pub struct Write<'a> {
     pub hints: &'a [HintKnown],
     /// This run's clock, in milliseconds since 1970.
     pub now_ms: i64,
+    /// \[ADR 0180\] What this run's plan cost, when it planned: it replaces the check's; `None`
+    /// keeps what the store has.
+    pub cost: Option<hushrun_core::units::PlanCost>,
 }
 
 /// \[C-38\] A hint this machine sent or received, where it is: its content id.
@@ -1351,6 +1417,16 @@ fn write_in(tx: &Transaction<'_>, w: &Write<'_>) -> rusqlite::Result<()> {
         ],
         |row| row.get(0),
     )?;
+    // \[ADR 0180\] What this run's plan cost replaces what the last one's did.
+    if let Some(cost) = w.cost {
+        let ms = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO check_cost (check_ref, plan_ms, read_ms, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (check_ref) DO UPDATE SET plan_ms = excluded.plan_ms,
+                 read_ms = excluded.read_ms, at = excluded.at",
+            params![check, ms(cost.plan_ms), ms(cost.read_ms), w.now_ms],
+        )?;
+    }
     let mut ids = Ids {
         tx,
         paths: HashMap::new(),
@@ -1388,6 +1464,12 @@ fn write_in(tx: &Transaction<'_>, w: &Write<'_>) -> rusqlite::Result<()> {
             ],
         )?;
         let unit = tx.last_insert_rowid();
+        if let Some(ms) = mapped.duration_ms {
+            tx.execute(
+                "INSERT INTO unit_duration (unit_ref, duration_ms) VALUES (?1, ?2)",
+                params![unit, i64::try_from(ms).unwrap_or(i64::MAX)],
+            )?;
+        }
         for (read, entry) in &mapped.reads {
             let version = ids.version(read, entry)?;
             tx.execute(

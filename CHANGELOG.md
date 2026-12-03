@@ -62,6 +62,13 @@ codes, environment variables, event formats, the ledger layout) are listed first
   they mean the same with reuse as without; they left it out, and reuse looked faster than it
   was. A run whose reuse cost more than it saved says so at the end of its last line: `; reuse
   saved about 0s and cost about 1.4s`.
+- **A run with reuse decides before its build whether planning pays**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180, C-36): from how
+  long each test binary took here and what the check's last plan cost, when the binaries whose
+  files didn't change would save less than that, it makes no plan and says `<NAME>: every test
+  binary runs: reuse would save less than it costs here`; `hushrun why` says the same. Nothing
+  is kept that says so: the next small change plans by itself. `HUSHRUN_PLAN_COST_MS` sets the
+  cost; 0 always plans. The store gets `unit_duration` and `check_cost`, added in place.
 - **`tests` sees through a launcher before the test runner**
   ([ADR 0178](docs/adr/0178-a-launcher-before-the-test-runner.md), C-32). `env -u NAME cargo
   test`, `nice -n 10 cargo test`, `timeout 30m go test ./...` and the like got no adapter and

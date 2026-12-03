@@ -48,6 +48,18 @@ since nothing said.
    COMMAND when the plan's reading couldn't be kept; when that is more than the run's reuse saved,
    by a tenth of a second or more, the last line says `; reuse saved about 0s and cost about
    1.4s`.
+5. **A run decides before the build whether planning pays.** Each run that plans records its cost
+   beside `whole_ms`, and each test file its time when it ran (`check_cost`, `unit_duration`, two
+   tables added in place). Before the plan's build, one pure function,
+   `units::plan_mode(predicted_saving_ms, cost) -> Plan | StandDown { why }`, decides: the saving
+   is what the test files whose read files all have the content they had took when they last ran
+   here, less the audit's share; it stands down only when both are known and the saving is less.
+   The planner and `hushrun why` call it, and the run's line says its `why`: `every test binary
+   runs: reuse would save less than it costs here`. Nothing is stored that says a check stood
+   down: the decision is made again from the recorded facts and the files each time, so a small
+   change after a wide one plans by itself, and a stood-down run still reads and records its test
+   files, so the next prediction has their times. `HUSHRUN_PLAN_COST_MS` sets the cost for a test
+   suite, whose tiny fixtures would otherwise stand down by the speed of the machine.
 
 ## What is given up
 
@@ -55,7 +67,17 @@ A stamp is not a hash: a build that rewrote a file to the same size, at the same
 time and inode, would go unseen. rustc and Cargo write a new file for each artifact they make, so
 that is a file rewritten in place within the clock's resolution, which no build does.
 
+A store this hushrun writes has two more tables, which an older hushrun of the same schema sets
+aside, as it does the tables ADR 0095 and 0096 added: a machine that goes back to 0.23 starts its
+map again. Only Cargo's adapter stands down; the others plan as before, since their plans make no
+build and cost little.
+
 ## Alternatives considered
+
+- **A flag stored when a run stands down:** a verdict frozen at write time, which nothing would
+  clear when the next change is small, and a second home for what the facts already say.
+- **Predicting from `whole_ms` and the share of test files unchanged:** no time per test file, so
+  a slow binary that changed and a fast one that didn't predict alike.
 
 - **Hashing every file the reading read:** as slow as reading it again, the cost this removes.
 - **Trusting the plan's reading without stamps:** a COMMAND whose build differs from the plan's,

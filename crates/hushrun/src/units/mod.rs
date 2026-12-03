@@ -1058,6 +1058,12 @@ impl Observer {
         if let Some(unread) = &loaded.unread {
             return Err(Planned::Everything(unread.why()));
         }
+        // \[C-180\] Before the plan's build: whether planning pays here.
+        if let units::PlanMode::StandDown { why } =
+            reuse_pays(&loaded.map, input.tree, &self.tests, self.profile.keys)
+        {
+            return Err(Planned::Everything(why));
+        }
         Ok(PlanContext {
             map: loaded.map,
             asker: self.asker(input.store, check_id, &input.base),
@@ -2504,6 +2510,7 @@ impl Observed {
             disagreements: &found,
             hints: &self.received,
             now_ms: now.millis(),
+            cost: self.cost,
         };
         let writing = std::time::Instant::now();
         let written = db::write(&at.path, &write);
@@ -3579,6 +3586,12 @@ fn decide(
                     tests: tests_rows,
                     // \[C-37\] Why it kept no result of its own, as the one function decided it.
                     not_kept: file_why,
+                    // \[ADR 0180\] How long it took, when it ran; else its row's.
+                    duration_ms: if ran {
+                        Some(seen.duration_ms)
+                    } else {
+                        map.units.get(unit).and_then(|b| b.duration_ms)
+                    },
                 },
             );
         } else if state == State::Reused
@@ -3774,7 +3787,66 @@ fn shared_row(
         origin: Origin::Shared(os),
         tests: BTreeMap::new(),
         not_kept: None,
+        duration_ms: None,
     }
+}
+
+/// \[C-180, ADR 0180\] What a plan of the check whose map is `map` is predicted to save on the
+/// files `tree` holds now: what each test file that ran here and whose files read are all as they
+/// were (so it may be reused) took when it last ran here, added up, less the audit's share, and
+/// never more than the longest a run of the check that reused nothing took here. A test file
+/// `tests.always` names, or one not followed, can't be reused and saves nothing. `None` when one
+/// that may be reused has no time kept here: then the saving can't be told.
+pub fn predicted_saving(map: &store::Map, tree: &Tree, tests: &Tests) -> Option<u64> {
+    let mut saving: u64 = 0;
+    for (unit, mapped) in &map.units {
+        if mapped.origin != Origin::SeenHere
+            || !mapped.not_followed.is_empty()
+            || tests.always_runs(unit)
+        {
+            continue;
+        }
+        let unchanged = mapped.reads.iter().all(|(path, entry)| {
+            tree.entry(path)
+                .is_some_and(|(kind, hash)| *entry == format!("{kind} {hash}"))
+        });
+        if unchanged {
+            saving = saving.saturating_add(mapped.duration_ms?);
+        }
+    }
+    let saving = saving - saving / 50;
+    Some(map.whole_ms.map_or(saving, |whole| saving.min(whole)))
+}
+
+/// \[C-180\] What the check's last plan here cost beyond its build, as its map keeps it; or what
+/// `HUSHRUN_PLAN_COST_MS` says a plan costs, in milliseconds, whatever was kept. Any other value of
+/// it, or none, is no value.
+pub fn plan_cost(map: &store::Map) -> Option<units::PlanCost> {
+    match std::env::var("HUSHRUN_PLAN_COST_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+    {
+        Some(plan_ms) => Some(units::PlanCost {
+            plan_ms,
+            read_ms: 0,
+        }),
+        None => map.cost,
+    }
+}
+
+/// \[C-180, ADR 0180\] Whether a plan pays here, for an adapter whose plan makes COMMAND's build
+/// (Cargo's), by the one function that decides it ([`units::plan_mode`]), from the map and the
+/// files now; every other adapter plans. The planner and `hushrun why` both ask it.
+pub fn reuse_pays(
+    map: &store::Map,
+    tree: &Tree,
+    tests: &Tests,
+    keys: adapter::KeysOutside,
+) -> units::PlanMode {
+    if keys != adapter::KeysOutside::Build {
+        return units::PlanMode::Plan;
+    }
+    units::plan_mode(predicted_saving(map, tree, tests), plan_cost(map))
 }
 
 /// A word an adapter wrote for what it couldn't follow, for people.

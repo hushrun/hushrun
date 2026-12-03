@@ -15,6 +15,12 @@ HUSHRUN_DETACH = "off"
 # deadline. The tests of the deadline set `HUSHRUN_LOOKUP_WAIT_MS` themselves, empty for the rule
 # (crates/hushrun/tests/never_slower.rs).
 HUSHRUN_LOOKUP_WAIT_MS = "0"
+# [ADR 0180] Whether a plan pays is decided from how long the check's test files and its last plan
+# took here: a test's tiny fixtures would make most runs stand down, and how fast the machine is
+# would decide which. A run a test starts takes a plan to cost nothing, so it always plans, as
+# before. The tests of the rule set `HUSHRUN_PLAN_COST_MS` empty, and the times in the store
+# (crates/hushrun/tests/e2e_cargo/reuse.rs).
+HUSHRUN_PLAN_COST_MS = "0"
 
 # [ADR 0076] mimalloc's C code writes the compiler's __DATE__ and __TIME__ into its library
 # (libmimalloc-sys, options.c), so that library differed in every build, and nothing that links
