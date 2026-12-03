@@ -277,8 +277,10 @@ pub fn credential(platform: &Platform) -> Option<&'static str> {
         "antigravity-remote" => Some(
             "in Antigravity Remote Agents, a person sets HUSHRUN_AGENT in the project's secret store, to the string `hushrun token create` prints",
         ),
+        // \[ADR 0141\] A Network secret first: the platform adds it to requests for that host
+        // only, and nobody who uses the environment can read it, as they can its variables.
         "claude-code-web" => Some(
-            "in Claude Code on the web, a person sets the environment variable HUSHRUN_AGENT in the environment's settings, to the string `hushrun token create` prints",
+            "in Claude Code on the web, a person adds a Network secret for api.hushrun.com (Authorization, Bearer, the token hushrun token create --bearer prints) and sets HUSHRUN_AUTH=proxy and HUSHRUN_BACKEND; or, where everyone who uses the environment may read it, the variable HUSHRUN_AGENT",
         ),
         "cursor-cloud" => Some(
             "a Cursor cloud agent needs no secret: hushrun swaps Cursor's ID token (CURSOR_AGENT_SOCKET) for a session once an owner or admin links the Cursor team on the dashboard's Agents page, for a repository the organization connected",
@@ -398,10 +400,19 @@ mod tests {
         }
         let cursor = by_id("cursor-cloud").unwrap();
         assert!(credential(cursor).unwrap().contains("Agents page"));
+        // The Network secret leads; the variable, which everyone on the environment reads, is
+        // the fallback.
+        let claude = credential(by_id("claude-code-web").unwrap()).unwrap();
         assert!(
-            credential(by_id("claude-code-web").unwrap())
-                .unwrap()
-                .contains("HUSHRUN_AGENT")
+            claude.starts_with(
+                "in Claude Code on the web, a person adds a Network secret for api.hushrun.com"
+            ),
+            "{claude}"
+        );
+        assert!(claude.contains("HUSHRUN_AUTH=proxy"), "{claude}");
+        assert!(
+            claude.find("Network secret") < claude.find("HUSHRUN_AGENT"),
+            "{claude}"
         );
     }
 

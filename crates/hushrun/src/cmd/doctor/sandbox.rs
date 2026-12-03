@@ -104,6 +104,9 @@ pub(super) fn check(
     }
     let (level, line) = credential_check(env, place, shared, off);
     report.add("credential", level, line);
+    if let Some(note) = readable_agent(platform, env) {
+        report.add("credential", Level::Ok, note);
+    }
     let backend = match place {
         Some(Place::Server { base, .. }) => Some(base.as_str()),
         Some(Place::Directory {
@@ -202,6 +205,16 @@ fn credential_check(
         ),
         _ => (Level::Ok, credential_line(env, place, off)),
     }
+}
+
+/// \[ADR 0141\] In Claude Code on the web, a note when `HUSHRUN_AGENT` is set: there it is one of
+/// the environment's variables, which everyone who uses the environment can read, and a Network
+/// secret, which the platform adds to requests for one host, keeps the token out of the sandbox
+/// (C-141). The variable is still a credential that works: a note, never a warning.
+fn readable_agent(platform: Option<&Platform>, env: &hushrun_ci::Env) -> Option<&'static str> {
+    (platform.is_some_and(|p| p.id == "claude-code-web") && env.agent_set()).then_some(
+        "HUSHRUN_AGENT is one of this environment's variables, which everyone who uses the environment can read: a Network secret for api.hushrun.com (Authorization, Bearer, the token hushrun token create --bearer prints) with HUSHRUN_AUTH=proxy keeps the token out of the sandbox",
+    )
 }
 
 /// What the `allowlist` line says: the hosts, and where the platform allows them.
@@ -451,6 +464,25 @@ mod tests {
             credential_line(&env, Some(&server), None),
             "HUSHRUN_AGENT (the agent token and its key)"
         );
+    }
+
+    // covers: C-141
+    #[test]
+    fn hushrun_agent_as_claude_code_on_the_webs_variable_gets_a_note() {
+        let claude = hushrun_ci::platforms::by_id("claude-code-web");
+        let set = hushrun_ci::Env::from_pairs([
+            ("CLAUDE_CODE_REMOTE", "true"),
+            ("HUSHRUN_AGENT", "not read here"),
+        ]);
+        let note = readable_agent(claude, &set).unwrap();
+        assert!(note.starts_with("HUSHRUN_AGENT is one of this environment's variables, which everyone who uses the environment can read: a Network secret for api.hushrun.com"), "{note}");
+        assert!(note.contains("HUSHRUN_AUTH=proxy"), "{note}");
+        let unset = hushrun_ci::Env::from_pairs([("CLAUDE_CODE_REMOTE", "true")]);
+        assert_eq!(readable_agent(claude, &unset), None);
+        // Elsewhere the platform's own words say where the agent string goes.
+        let cursor = hushrun_ci::platforms::by_id("cursor-cloud");
+        assert_eq!(readable_agent(cursor, &set), None);
+        assert_eq!(readable_agent(None, &set), None);
     }
 
     // covers: C-140
