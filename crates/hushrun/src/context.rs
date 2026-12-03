@@ -83,6 +83,105 @@ pub fn cache_dir() -> Option<PathBuf> {
     }
 }
 
+/// How many checkouts below the start a line names at most (C-177).
+const BELOW_CAP: usize = 20;
+
+/// \[ADR 0186\] The git checkouts one and two levels below `start`, as paths from it with `/`, in
+/// name order, at most [`BELOW_CAP`], and whether there are more: a folder holding `.git` (a
+/// folder, or a file, as a worktree's) is one, and isn't looked into. Only folder listings and
+/// whether `.git` is there are read; folders whose names start with `.`, and links, are passed
+/// by (C-177).
+pub fn checkouts_below(start: &Path) -> (Vec<String>, bool) {
+    let folders = |dir: &Path| -> Vec<(String, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut folders: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (!name.starts_with('.')).then(|| (name, entry.path()))
+            })
+            .collect();
+        folders.sort();
+        folders
+    };
+    let is_checkout = |dir: &Path| std::fs::symlink_metadata(dir.join(".git")).is_ok();
+    let mut found = Vec::new();
+    for (name, dir) in folders(start) {
+        let below = match is_checkout(&dir) {
+            true => vec![name],
+            false => folders(&dir)
+                .into_iter()
+                .filter(|(_, inner)| is_checkout(inner))
+                .map(|(inner, _)| format!("{name}/{inner}"))
+                .collect(),
+        };
+        for path in below {
+            if found.len() == BELOW_CAP {
+                return (found, true);
+            }
+            found.push(path);
+        }
+    }
+    (found, false)
+}
+
+/// \[ADR 0186\] What a command started where no git repository is at or above says (C-177): as
+/// before, unless checkouts lie one or two levels below, when it names them and how to run this
+/// same command in one, such as a hosted workspace whose repositories are cloned below `$HOME`.
+/// It never goes into one by itself.
+fn no_repository(global: &GlobalOpts, start: PathBuf) -> Failure {
+    let (below, more) = checkouts_below(&start);
+    let Some(first) = below.first() else {
+        return Failure::usage(hushrun_vcs::Error::NoVcs { start });
+    };
+    // As the person would name them from where they are: below `-C`'s folder when given.
+    let shown = |path: &str| match &global.repo {
+        Some(dir) => dir.join(path).display().to_string(),
+        None => path.to_string(),
+    };
+    let mut names = below
+        .iter()
+        .map(|p| shown(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more {
+        names.push_str(" and more");
+    }
+    let hushrun = crate::cmd::ready::hushrun();
+    let words = this_command();
+    let first = crate::output::shell_quote(&shown(first));
+    Failure::usage(anyhow!(
+        "no git repository at or above {}. Repositories below: {names}. Run it in one: cd {first} && {hushrun}{words}, or {hushrun} -C {first}{words}",
+        start.display()
+    ))
+}
+
+/// This command's words after the program's, quoted for a shell, with a space before each, less
+/// `-C`/`--repo` and its folder.
+fn this_command() -> String {
+    let mut words = String::new();
+    let mut args = std::env::args().skip(1);
+    let mut after_dashes = false;
+    while let Some(arg) = args.next() {
+        if !after_dashes {
+            if arg == "--" {
+                after_dashes = true;
+            } else if arg == "-C" || arg == "--repo" {
+                args.next();
+                continue;
+            } else if arg.starts_with("--repo=") || (arg.starts_with("-C") && arg.len() > 2) {
+                continue;
+            }
+        }
+        words.push(' ');
+        words.push_str(&crate::output::shell_quote(&arg));
+    }
+    words
+}
+
 /// Where a command reads content from.
 pub enum Source<'a> {
     /// The repository at or above the start directory, at a snapshot.
@@ -148,9 +247,7 @@ impl Content {
                     Box::new(hushrun_vcs::git::Git::open(&root, options.clone())?),
                     snapshot,
                 ),
-                Detected::None => {
-                    return Err(Failure::usage(hushrun_vcs::Error::NoVcs { start }));
-                }
+                Detected::None => return Err(no_repository(global, start)),
             },
         };
         let listing = vcs.list(&snapshot)?;
@@ -355,5 +452,58 @@ impl Content {
             digest,
             source: self.source_info(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // covers: C-177
+    #[test]
+    fn checkouts_one_and_two_levels_below_are_named_in_order_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mkdir = |path: &str| std::fs::create_dir_all(root.join(path)).unwrap();
+        mkdir("Owner/repo-b/.git");
+        mkdir("Owner/repo-a/.git");
+        mkdir("solo/.git");
+        // A checkout isn't looked into, nor a hidden folder; three levels down is too deep.
+        mkdir("solo/vendor/inner/.git");
+        mkdir(".cache/tool/.git");
+        mkdir("deep/er/still/.git");
+        std::fs::create_dir_all(root.join("worktree")).unwrap();
+        std::fs::write(
+            root.join("worktree/.git"),
+            "gitdir: /elsewhere
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("notes.txt"),
+            "a file
+",
+        )
+        .unwrap();
+        assert_eq!(
+            checkouts_below(root),
+            (
+                vec![
+                    "Owner/repo-a".to_string(),
+                    "Owner/repo-b".to_string(),
+                    "solo".to_string(),
+                    "worktree".to_string()
+                ],
+                false
+            )
+        );
+        for i in 0..25 {
+            mkdir(&format!("many/r{i:02}/.git"));
+        }
+        let (found, more) = checkouts_below(root);
+        assert_eq!(found.len(), BELOW_CAP);
+        assert!(more);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(checkouts_below(empty.path()), (Vec::new(), false));
     }
 }

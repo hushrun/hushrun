@@ -440,6 +440,50 @@ fn a_hushrun_yaml_that_names_no_repository_in_a_clone_without_origin_says_the_li
     }
 }
 
+// covers: C-177
+#[test]
+fn above_the_repositories_ready_names_those_below_and_goes_into_none() {
+    let r = Repo::new();
+    // As a hosted workspace has them: `repo` one level below, `Owner/shop` two.
+    let shop = r.root.join("Owner/shop");
+    std::fs::create_dir_all(&shop).expect("mkdir");
+    git::init(&shop, "sha1");
+    let ready = ran(r.hushrun_in(&r.root), &["ready"]);
+    assert_eq!(ready.code, 2, "{}{}", ready.stdout, ready.stderr);
+    assert!(
+        ready.stderr.contains(&format!(
+            "no git repository at or above {}. Repositories below: Owner/shop, repo. Run it in one: cd Owner/shop && hushrun ready, or hushrun -C Owner/shop ready",
+            // The folder as the system names it: on macOS, /var is /private/var.
+            std::fs::canonicalize(&r.root).expect("root").display()
+        )),
+        "{}",
+        ready.stderr
+    );
+    // With -C, from where the person is.
+    let elsewhere = r.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("mkdir");
+    let ready = ran(r.hushrun_in(&elsewhere), &["-C", "..", "ready"]);
+    assert_eq!(ready.code, 2, "{}", ready.stderr);
+    assert!(
+        ready.stderr.contains(
+            "Run it in one: cd ../Owner/shop && hushrun ready, or hushrun -C ../Owner/shop ready"
+        ),
+        "{}",
+        ready.stderr
+    );
+    // A folder with none below says what it always said.
+    let plain = r.root.join("plain");
+    std::fs::create_dir_all(&plain).expect("mkdir");
+    let ready = ran(r.hushrun_in(&plain), &["ready"]);
+    assert_eq!(ready.code, 2, "{}", ready.stderr);
+    assert!(
+        ready.stderr.contains("no git repository at or above")
+            && !ready.stderr.contains("Repositories below"),
+        "{}",
+        ready.stderr
+    );
+}
+
 // covers: C-14
 #[test]
 fn outside_a_repository_it_just_runs() {
