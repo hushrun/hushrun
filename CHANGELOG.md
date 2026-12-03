@@ -52,6 +52,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
   COMMAND takes the plan's while no file it went by changed and every binary that started is one
   the plan bound: one `cargo metadata` and one `cargo test --no-run` a run, where there were two
   of each. A COMMAND whose build differs from the plan's gets the build read again, as before.
+  The toolchain's host and sysroot are asked once a process: one `rustc -vV` and one
+  `rustc --print sysroot` a run, where there were up to three and two.
 - **`tests` sees through a launcher before the test runner**
   ([ADR 0178](docs/adr/0178-a-launcher-before-the-test-runner.md), C-32). `env -u NAME cargo
   test`, `nice -n 10 cargo test`, `timeout 30m go test ./...` and the like got no adapter and

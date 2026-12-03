@@ -31,6 +31,11 @@ since nothing said.
    directory, scope's files and COMMAND's environment, every stamp is unchanged, and every binary
    the target runner started is one the plan bound. Anything else, a rebuild by COMMAND above all,
    reads the build again in full, as before: any doubt costs time, never a wrong record.
+2. **The toolchain is asked once a process.** The host triple and the sysroot don't change while
+   hushrun runs: each is asked once, by what decides it (`RUSTC`, the `+toolchain`, the directory,
+   COMMAND's environment's changes), whoever asks (the runner's variables, the plan's metadata,
+   the keys' roots). `cargo metadata` is asked once while the manifests and lockfile it read keep
+   their stamps. A run asks one `rustc -vV` and one `rustc --print sysroot`.
 
 ## What is given up
 

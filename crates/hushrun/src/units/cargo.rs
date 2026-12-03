@@ -356,6 +356,24 @@ fn host(
     env: &dyn Fn(&str) -> Option<String>,
     assigned: &[Edit],
 ) -> Result<String, String> {
+    // \[ADR 0180\] Asked once a process.
+    let with = rustc_asked_with(recognized, cwd, env, assigned);
+    let mut asked = asked();
+    if let Some(host) = asked.hosts.get(&with) {
+        return host.clone();
+    }
+    let host = ask_host(recognized, cwd, env, assigned);
+    asked.hosts.insert(with, host.clone());
+    host
+}
+
+/// [`host`], asked of the toolchain.
+fn ask_host(
+    recognized: &Recognized,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    assigned: &[Edit],
+) -> Result<String, String> {
     let (mut command, rustc) = rustc(recognized, cwd, env, assigned);
     let output = command
         .arg("-vV")
@@ -368,6 +386,76 @@ fn host(
         .find_map(|line| line.strip_prefix("host: "))
         .map(|host| host.trim().to_string())
         .ok_or_else(|| format!("{rustc} -vV names no host"))
+}
+
+/// \[ADR 0180\] What this process asked of COMMAND's toolchain, each answer by what it was asked
+/// with ([`rustc_asked_with`], [`cargo_asked_with`]): the host triple and the sysroot, which don't
+/// change while it runs, once a process; `cargo metadata` once while the workspace's manifests and
+/// lockfile it read keep their stamps. A process is one run, or one `hushrun why`.
+#[derive(Default)]
+struct Asked {
+    hosts: BTreeMap<String, Result<String, String>>,
+    sysroots: BTreeMap<String, Option<String>>,
+    metadata: BTreeMap<String, (Metadata, BTreeMap<PathBuf, Option<Stamp>>)>,
+}
+
+/// [`Asked`], this process's, held while one question is asked and answered.
+fn asked() -> std::sync::MutexGuard<'static, Asked> {
+    static ASKED: std::sync::OnceLock<Mutex<Asked>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// \[ADR 0180\] What decides `rustc`'s answers for COMMAND: the `rustc` [`rustc`] starts, its
+/// toolchain, where, and COMMAND's environment's changes over this process's, which doesn't change.
+fn rustc_asked_with(
+    recognized: &Recognized,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    assigned: &[Edit],
+) -> String {
+    format!(
+        "{:?}\0{:?}\0{}\0{assigned:?}",
+        env("RUSTC").filter(|r| !r.is_empty()),
+        recognized.toolchain,
+        cwd.display()
+    )
+}
+
+/// \[ADR 0180\] What decides `cargo metadata`'s answer for COMMAND, besides the files it reads:
+/// the `cargo` COMMAND starts, its toolchain, its build options, where, and COMMAND's environment's
+/// changes.
+fn cargo_asked_with(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> String {
+    format!(
+        "{}\0{:?}\0{:?}\0{}\0{assigned:?}",
+        recognized.cargo,
+        recognized.toolchain,
+        recognized.build,
+        cwd.display()
+    )
+}
+
+/// The workspace's manifests and lockfile, as `metadata` names them: what `cargo metadata` read.
+fn manifests(metadata: &Metadata) -> Vec<PathBuf> {
+    let members: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut files = vec![
+        metadata.workspace_root.join("Cargo.toml"),
+        metadata.workspace_root.join("Cargo.lock"),
+    ];
+    files.extend(
+        metadata
+            .packages
+            .iter()
+            .filter(|p| members.contains(p.id.as_str()))
+            .map(|p| p.manifest_path.clone()),
+    );
+    files
 }
 
 /// A Cargo configuration file that sets a runner, from `cwd` up and in Cargo's home.
@@ -696,19 +784,8 @@ fn note_build(stamps: &Stamps, metadata: &Metadata, compiled: &Compiled) {
             None => stamps.note(&run.out_dir),
         }
     }
-    stamps.note(&metadata.workspace_root.join("Cargo.toml"));
-    stamps.note(&metadata.workspace_root.join("Cargo.lock"));
-    let members: BTreeSet<&str> = metadata
-        .workspace_members
-        .iter()
-        .map(String::as_str)
-        .collect();
-    for package in metadata
-        .packages
-        .iter()
-        .filter(|p| members.contains(p.id.as_str()))
-    {
-        stamps.note(&package.manifest_path);
+    for file in manifests(metadata) {
+        stamps.note(&file);
     }
 }
 
@@ -844,7 +921,7 @@ fn replace_folder(text: &str, folder: &str, with: &str) -> String {
     out
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
     /// \[ADR 0095\] Cargo's target folder, absolute.
@@ -862,26 +939,26 @@ struct Metadata {
 }
 
 /// \[ADR 0095\] `cargo metadata`'s dependency graph, by package id.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Resolve {
     nodes: Vec<Node>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Node {
     id: String,
     #[serde(default)]
     deps: Vec<NodeDep>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct NodeDep {
     pkg: String,
     #[serde(default)]
     dep_kinds: Vec<DepKind>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DepKind {
     #[serde(default)]
     kind: Option<String>,
@@ -917,7 +994,7 @@ impl Resolve {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Package {
     id: String,
     /// \[C-146\] Its name and version, as rust-analyzer's symbols name its crates.
@@ -935,7 +1012,7 @@ struct Package {
     targets: Vec<Target>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Dependency {
     #[serde(default)]
     path: Option<PathBuf>,
@@ -2022,13 +2099,32 @@ fn ended(
 /// fetched is all it reads. When that fails, at once, `--no-deps` resolves nothing and reads no
 /// network either, and every library outside the workspace counts for every binary.
 fn metadata(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Result<Metadata, String> {
+    // \[ADR 0180\] Asked once a process, while the files it read are as they were.
+    let with = cargo_asked_with(recognized, cwd, assigned);
+    if let Some((metadata, stamps)) = asked().metadata.get(&with)
+        && stamps.iter().all(|(file, was)| stamp(file) == *was)
+    {
+        return Ok(metadata.clone());
+    }
     // \[ADR 0095\] With the dependency graph, resolved with COMMAND's features, so that each
     // binary's crates outside the workspace are known; without it when that fails, and then every
     // such crate of the build counts for every binary.
     let var = |name: &str| super::command::variable(assigned, name);
-    triples(recognized, cwd, &var, assigned)
-        .and_then(|triples| metadata_of(recognized, cwd, assigned, Some(&triples)))
-        .or_else(|_| metadata_of(recognized, cwd, assigned, None))
+    let stamps = Stamps::default();
+    let asked_now = |metadata: Result<Metadata, String>| {
+        let metadata = metadata?;
+        for file in manifests(&metadata) {
+            stamps.note(&file);
+        }
+        Ok::<_, String>(metadata)
+    };
+    let metadata = triples(recognized, cwd, &var, assigned)
+        .and_then(|triples| asked_now(metadata_of(recognized, cwd, assigned, Some(&triples))))
+        .or_else(|_| asked_now(metadata_of(recognized, cwd, assigned, None)))?;
+    asked()
+        .metadata
+        .insert(with, (metadata.clone(), stamps.into_inner()));
+    Ok(metadata)
 }
 
 /// `cargo metadata` with the graph for `platforms`, or with `--no-deps` for `None`.
@@ -2354,6 +2450,24 @@ fn checkout_folders(
 /// \[ADR 0095\] The sysroot of the `rustc` Cargo runs for COMMAND ([`rustc`]): the toolchain's
 /// folder. `None` when it can't be asked, and then there is no toolchain root, silently.
 fn sysroot(
+    recognized: &Recognized,
+    cwd: &Path,
+    var: &dyn Fn(&str) -> Option<String>,
+    assigned: &[Edit],
+) -> Option<String> {
+    // \[ADR 0180\] Asked once a process.
+    let with = rustc_asked_with(recognized, cwd, var, assigned);
+    let mut asked = asked();
+    if let Some(sysroot) = asked.sysroots.get(&with) {
+        return sysroot.clone();
+    }
+    let sysroot = ask_sysroot(recognized, cwd, var, assigned);
+    asked.sysroots.insert(with, sysroot.clone());
+    sysroot
+}
+
+/// [`sysroot`], asked of the toolchain.
+fn ask_sysroot(
     recognized: &Recognized,
     cwd: &Path,
     var: &dyn Fn(&str) -> Option<String>,

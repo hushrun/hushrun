@@ -829,6 +829,14 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
         let starts = hushrun_starts(&r);
         assert_eq!(count(&starts, "cargo metadata"), 1, "{n}: {starts:#?}");
         assert_eq!(count(&starts, "cargo test --no-run"), 1, "{n}: {starts:#?}");
+        // \[ADR 0180\] And the toolchain once a process: its host for the runner's variables,
+        // which the plan's `cargo metadata` needs too, and its sysroot for the keys' roots.
+        assert_eq!(count(&starts, "rustc -vV"), 1, "{n}: {starts:#?}");
+        assert_eq!(
+            count(&starts, "rustc --print sysroot"),
+            1,
+            "{n}: {starts:#?}"
+        );
         // COMMAND is the last: nothing of the toolchain is asked after it.
         assert_eq!(
             starts.last().map(String::as_str),
@@ -874,8 +882,12 @@ fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
         .position(|s| s == "cargo test --workspace --locked")
         .unwrap_or_else(|| panic!("{starts:#?}"));
     let after = &starts[command + 1..];
-    assert_eq!(count(after, "cargo metadata"), 1, "{starts:#?}");
     assert_eq!(count(after, "cargo test --no-run"), 1, "{starts:#?}");
+    // \[ADR 0180\] `cargo metadata` isn't asked again while the manifests and lockfile it read
+    // are as they were, and the toolchain's answers don't change in a process.
+    assert_eq!(count(&starts, "cargo metadata"), 1, "{starts:#?}");
+    assert_eq!(count(&starts, "rustc -vV"), 1, "{starts:#?}");
+    assert_eq!(count(&starts, "rustc --print sysroot"), 1, "{starts:#?}");
     assert!(
         ran.stderr.contains("phase: read after COMMAND: ")
             && ran.stderr.contains("(read again: ")
