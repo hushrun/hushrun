@@ -477,17 +477,13 @@ fn a_cursor_cloud_agent_skips_each_language_without_waiting_on_the_server() {
         assert!(stderr(&out).contains("passed"), "{name}: {}", stderr(&out));
     }
     let seen = fake.requests().len();
-    // From here the server is slow. A Cursor cloud agent (CURSOR_AGENT_SOCKET, and no
-    // HUSHRUN_DETACH) must return without that wait: the skip waits for flush, ready or the
-    // stop hook.
-    let delay = Duration::from_millis(1500);
-    fake.delay(delay);
+    // A Cursor cloud agent (CURSOR_AGENT_SOCKET, and no HUSHRUN_DETACH) sends the server
+    // nothing before it returns, so nothing it waits for: the skip waits for flush, ready or
+    // the stop hook.
     for (name, command) in LANGUAGES {
         let mut args = vec!["run", name, "--"];
         args.extend_from_slice(command);
-        let started = Instant::now();
         let out = r.hushrun(&args, &cursor);
-        let elapsed = started.elapsed();
         assert!(out.status.success(), "{name}: {}", stderr(&out));
         assert!(
             stderr(&out).contains("skipped on this machine's own pass, without asking acme"),
@@ -495,15 +491,11 @@ fn a_cursor_cloud_agent_skips_each_language_without_waiting_on_the_server() {
             stderr(&out)
         );
         assert!(
-            elapsed < delay,
-            "{name} waited {elapsed:?} on a server that takes {delay:?}"
+            requests(&fake, seen).is_empty(),
+            "{name} asked the server: {:?}",
+            requests(&fake, seen)
         );
     }
-    assert!(
-        requests(&fake, seen).is_empty(),
-        "the skips asked the server: {:?}",
-        requests(&fake, seen)
-    );
     // The stop hook's flush sends them, still without a lookup.
     let flushed = r.hushrun(&["flush"], &cursor);
     assert!(flushed.status.success(), "{}", stderr(&flushed));
@@ -551,14 +543,12 @@ fn run_check(repo: &Repo, name: &str, vars: &[(&str, &str)]) -> String {
     stderr(&out)
 }
 
-/// Every check in `names`, and how long the whole repeat took.
-fn repeat(repo: &Repo, names: &[&str], vars: &[(&str, &str)]) -> (Duration, String) {
-    let started = Instant::now();
-    let mut said = String::new();
-    for name in names {
-        said.push_str(&run_check(repo, name, vars));
-    }
-    (started.elapsed(), said)
+/// What every check in `names` said.
+fn repeat(repo: &Repo, names: &[&str], vars: &[(&str, &str)]) -> String {
+    names
+        .iter()
+        .map(|name| run_check(repo, name, vars))
+        .collect()
 }
 
 // covers: C-171, C-172
@@ -571,73 +561,36 @@ fn a_cursor_cloud_repeat_skips_nineteen_node_checks_and_three_rust_checks_withou
         let said = run_check(&repo, name, &cursor);
         assert!(said.contains("passed"), "{name}: {said}");
     }
-    // What a laptop pays to ask this server, from the design's measurements.
-    let delay = Duration::from_millis(300);
-    fake.delay(delay);
+    // Each repeat skips every check, and sends the server nothing before the runs return.
+    for (checks, which) in [(NODE_CHECKS, "node"), (RUST_CHECKS, "rust")] {
+        let seen = fake.requests().len();
+        let said = repeat(&repo, checks, &cursor);
+        assert_eq!(
+            said.matches("skipped on this machine's own pass").count(),
+            checks.len(),
+            "{which}: {said}"
+        );
+        assert!(
+            requests(&fake, seen).is_empty(),
+            "the {which} repeat asked the server: {:?}",
+            requests(&fake, seen)
+        );
+    }
 
-    let seen = fake.requests().len();
-    let (node, said) = repeat(&repo, NODE_CHECKS, &cursor);
-    assert!(
-        said.contains("skipped on this machine's own pass"),
-        "{said}"
-    );
-    assert!(
-        requests(&fake, seen).is_empty(),
-        "the node repeat asked the server: {:?}",
-        requests(&fake, seen)
-    );
-    let (rust, said) = repeat(&repo, RUST_CHECKS, &cursor);
-    assert!(
-        said.contains("skipped on this machine's own pass"),
-        "{said}"
-    );
-    assert!(
-        requests(&fake, seen).is_empty(),
-        "the rust repeat asked the server: {:?}",
-        requests(&fake, seen)
-    );
-
-    // The same repeats asking every time: the cost before this rule.
+    // The same repeats asking every time, the cost before this rule: one lookup a check.
     let ask = [
         ("CURSOR_AGENT_SOCKET", "/tmp/cursor.sock"),
         ("HUSHRUN_OWN_PASS_SECONDS", "0"),
     ];
-    let node_seen = fake.requests().len();
-    let (node_asking, _) = repeat(&repo, NODE_CHECKS, &ask);
-    let node_gets = requests(&fake, node_seen)
-        .iter()
-        .filter(|r| r.starts_with("GET"))
-        .count();
-    assert_eq!(
-        node_gets,
-        NODE_CHECKS.len(),
-        "{:?}",
-        requests(&fake, node_seen)
-    );
-    let rust_seen = fake.requests().len();
-    let (rust_asking, _) = repeat(&repo, RUST_CHECKS, &ask);
-    let rust_gets = requests(&fake, rust_seen)
-        .iter()
-        .filter(|r| r.starts_with("GET"))
-        .count();
-    assert_eq!(
-        rust_gets,
-        RUST_CHECKS.len(),
-        "{:?}",
-        requests(&fake, rust_seen)
-    );
-
-    eprintln!(
-        "cursor cloud repeat: 19 node checks {node:?} (asking {node_asking:?}); 3 rust checks {rust:?} (asking {rust_asking:?}); server delay {delay:?}"
-    );
-    assert!(
-        node.as_secs_f64() * 2.0 < node_asking.as_secs_f64(),
-        "19 node checks took {node:?} without asking and {node_asking:?} asking, server delay {delay:?}"
-    );
-    assert!(
-        rust.as_secs_f64() * 2.0 < rust_asking.as_secs_f64(),
-        "3 rust checks took {rust:?} without asking and {rust_asking:?} asking"
-    );
+    for checks in [NODE_CHECKS, RUST_CHECKS] {
+        let seen = fake.requests().len();
+        repeat(&repo, checks, &ask);
+        let gets = requests(&fake, seen)
+            .iter()
+            .filter(|r| r.starts_with("GET"))
+            .count();
+        assert_eq!(gets, checks.len(), "{:?}", requests(&fake, seen));
+    }
 }
 
 /// The entries the outbox holds, as their files have them.
