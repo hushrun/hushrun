@@ -38,7 +38,7 @@
             "required": ["by", "state"],
             "additionalProperties": false,
             "properties": {
-              "by": {"enum": ["session-start", "cursor-build", "antigravity-setup"]},
+              "by": {"enum": ["session-start", "cursor-build", "antigravity-setup", "claude-setup"]},
               "state": {"enum": ["current", "stale", "never"]},
               "stale": {"enum": ["another-repository", "another-commit", "older-than-24h", "ahead-of-this-clock"]},
               "at": {"type": "string", "description": "When its steps ended (RFC 3339), by this machine's clock."},

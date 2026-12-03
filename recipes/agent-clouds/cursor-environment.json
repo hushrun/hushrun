@@ -1,3 +1,4 @@
 {
-  "install": "sh .cursor/hushrun-install.sh"
+  "install": "sh .cursor/hushrun-install.sh",
+  "start": "hushrun hook install -q || true"
 }

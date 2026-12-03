@@ -1,6 +1,7 @@
 //! \[ADR 0167\] What each of a sandbox's setups did (C-170): `<cache dir>/setup.json`,
 //! `hushrun.setup/v1`, with one run for each setup that leaves one: `hushrun hook session-start`,
-//! the script Cursor's Build runs, and Antigravity's Environment setup script. `hushrun doctor`
+//! the script Cursor's Build runs, Antigravity's Environment setup script, and \[ADR 0187\] Claude
+//! Code on the web's setup script (C-178). `hushrun doctor`
 //! reads it to say whether the platform ran hushrun's setup here, and session-start reads its own
 //! run to skip the steps a start just ran on the same commit.
 //!
@@ -51,22 +52,33 @@ pub enum By {
     CursorBuild,
     /// Antigravity's Environment setup script, `recipes/agent-clouds/antigravity-env-setup.sh`.
     AntigravitySetup,
+    /// \[ADR 0187\] Claude Code on the web's setup script,
+    /// `recipes/agent-clouds/claude-code-setup.sh` (C-178): it runs once, and the environment's
+    /// sessions start from the disk it leaves.
+    ClaudeSetup,
 }
 
 impl By {
+    /// Every setup this hushrun knows.
+    pub const ALL: [By; 4] = [
+        By::SessionStart,
+        By::CursorBuild,
+        By::AntigravitySetup,
+        By::ClaudeSetup,
+    ];
+
     /// Its key in the file, and its word for `hushrun hook record`.
     pub fn word(self) -> &'static str {
         match self {
             By::SessionStart => "session-start",
             By::CursorBuild => "cursor-build",
             By::AntigravitySetup => "antigravity-setup",
+            By::ClaudeSetup => "claude-setup",
         }
     }
 
     fn of_word(word: &str) -> Option<By> {
-        [By::SessionStart, By::CursorBuild, By::AntigravitySetup]
-            .into_iter()
-            .find(|by| by.word() == word)
+        By::ALL.into_iter().find(|by| by.word() == word)
     }
 
     /// What ran, as a line says it: `<this> ran 2 h ago`.
@@ -75,7 +87,15 @@ impl By {
             By::SessionStart => "the session-start hook ran",
             By::CursorBuild => "Cursor's Build ran .cursor/hushrun-install.sh",
             By::AntigravitySetup => "Antigravity's Environment setup script ran",
+            By::ClaudeSetup => "Claude Code on the web's setup script ran",
         }
+    }
+
+    /// \[ADR 0187\] Whether its run is a disk the platform saves and starts each session from,
+    /// for days and across commits: its age and commit then say how old that disk is, and are no
+    /// fault, since the session-start hook brings each session what is newer (C-178).
+    pub fn snapshot(self) -> bool {
+        self == By::ClaudeSetup
     }
 
     /// What a line says when there is no run: that it never ran here, and the one thing to check.
@@ -96,6 +116,7 @@ impl By {
             }
             By::CursorBuild => "Cursor's Build never ran .cursor/hushrun-install.sh here, or this agent started before the Build ended, as the first one after a change to the environment does: the next agent boots its disk. Otherwise, check that the environment's environment.json location points at the committed .cursor/environment.json, whose install runs the script; that both are on the default branch, the only one Builds read; and that the Build runs as root or with passwordless sudo, which installing hushrun needs. A script from hushrun 0.22 or older, or a hushrun that old on a disk an earlier Build prepared, leaves no record: `hushrun init --agent-clouds cursor` updates the script".to_string(),
             By::AntigravitySetup => "Antigravity's Environment setup script never ran here: check that the remote project's Environment setup holds recipes/agent-clouds/antigravity-env-setup.sh whole, from hushrun 0.23 or newer, which leaves this record".to_string(),
+            By::ClaudeSetup => "Claude Code on the web's setup script never ran hushrun here: check that the environment's Setup script holds recipes/agent-clouds/claude-code-setup.sh whole, from hushrun 0.24 or newer, which leaves this record. Without it the session-start hook pulls the stores in every session, after the setup script's install already ran without them".to_string(),
         }
     }
 
@@ -105,6 +126,7 @@ impl By {
             By::SessionStart => "session-start.log in hushrun's cache directory says why",
             By::CursorBuild => "the Build's log says why",
             By::AntigravitySetup => "the setup script's output says why",
+            By::ClaudeSetup => "the environment's setup output says why",
         }
     }
 }
@@ -112,7 +134,7 @@ impl By {
 /// The setups that leave a run in the sandbox of the platform C-140's table names `platform`.
 pub fn expected(platform: &str) -> &'static [By] {
     match platform {
-        "claude-code-web" => &[By::SessionStart],
+        "claude-code-web" => &[By::ClaudeSetup, By::SessionStart],
         "cursor-cloud" => &[By::CursorBuild],
         "antigravity-remote" => &[By::AntigravitySetup, By::SessionStart],
         _ => &[],
@@ -622,7 +644,80 @@ mod tests {
         }
     }
 
-    // covers: C-170
+    /// Claude Code on the web's setup script, run by `bash` in an empty folder with `hushrun` and
+    /// `curl` faked first on `PATH`: what hushrun was asked, a line each, and the exit code.
+    #[cfg(unix)]
+    fn run_claude_setup(pulls: &str, lockfile: bool) -> (String, i32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        if lockfile {
+            std::fs::write(work.join("package-lock.json"), "{}").unwrap();
+        }
+        let log = dir.path().join("log");
+        let fake = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake(
+            "hushrun",
+            &format!(
+                "echo \"hushrun $*\" >> \"$LOG\"\ncase \"$1 $2\" in \"build pull\"|\"packages pull\") exit {pulls};; esac\nexit 0"
+            ),
+        );
+        // Never the installer.
+        fake("curl", "echo curl >> \"$LOG\"; exit 1");
+        let script = dir.path().join("setup.sh");
+        std::fs::write(
+            &script,
+            include_str!("../../../recipes/agent-clouds/claude-code-setup.sh"),
+        )
+        .unwrap();
+        let status = Command::new("bash")
+            .arg(&script)
+            .current_dir(&work)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", dir.path())
+            .env("LOG", &log)
+            .status()
+            .unwrap();
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        (said, status.code().unwrap_or(-1))
+    }
+
+    // covers: C-178
+    #[cfg(unix)]
+    #[test]
+    fn claudes_setup_script_pulls_installs_through_the_store_and_records_what_it_did() {
+        for (pulls, lockfile) in [("0", true), ("12", false), ("1", true)] {
+            let (said, code) = run_claude_setup(pulls, lockfile);
+            assert_eq!(code, 0, "{said}");
+            let lines: Vec<&str> = said.lines().collect();
+            let mut expected = vec!["hushrun build pull", "hushrun packages pull"];
+            if lockfile {
+                expected.push("hushrun packages exec -- npm ci");
+            }
+            expected.push("hushrun fetch");
+            let record = format!(
+                "hushrun hook record claude-setup build-pull={pulls} packages-pull={pulls} fetch=0"
+            );
+            expected.push(&record);
+            assert_eq!(lines, expected, "{said}");
+        }
+        // No token, and no variable a token would be in.
+        let script = include_str!("../../../recipes/agent-clouds/claude-code-setup.sh");
+        for never in ["HUSHRUN_TOKEN=", "HUSHRUN_AGENT=", "Bearer", "hru_", "hra_"] {
+            assert!(!script.contains(never), "{never}");
+        }
+        assert!(script.trim_end().ends_with("exit 0"), "{script}");
+    }
+
+    // covers: C-170, C-178
     #[test]
     fn a_step_is_written_by_its_word_and_the_code_it_ended_with() {
         assert_eq!(parse_step("build-pull=0"), Ok((Step::BuildPull, 0)));
@@ -632,6 +727,15 @@ mod tests {
             assert!(parse_step(bad).is_err(), "{bad}");
         }
         assert_eq!(By::of_word("cursor-build"), Some(By::CursorBuild));
+        // Each setup reads back by the word it is written with.
+        for by in By::ALL {
+            assert_eq!(By::of_word(by.word()), Some(by));
+            assert_eq!(by.snapshot(), by == By::ClaudeSetup);
+        }
+        assert_eq!(
+            expected("claude-code-web"),
+            [By::ClaudeSetup, By::SessionStart]
+        );
         assert_eq!(expected("cursor-cloud"), [By::CursorBuild]);
         assert_eq!(
             expected("antigravity-remote"),

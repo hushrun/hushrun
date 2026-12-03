@@ -325,7 +325,9 @@ impl Sandbox {
 /// table's.
 fn setup_step(cloud: Cloud) -> String {
     match cloud {
-        Cloud::ClaudeCode => "one in the environment's settings that installs the dependencies, such as npm ci, which installs hushrun; the SessionStart hook pulls the stores once the session has its variables".into(),
+        Cloud::ClaudeCode => format!(
+            "paste recipes/agent-clouds/claude-code-setup.sh into the environment's Setup script, with your install command: it installs hushrun, pulls a public repository's stores into the disk sessions start from, installs through them and records what it did; a private repository's stores come with the SessionStart hook, since setup sees no variable and no Network secret, so never put a token in the script: {CLAUDE_SETUP_URL}"
+        ),
         Cloud::Cursor => "point the environment's environment.json location at the committed .cursor/environment.json, whose install runs .cursor/hushrun-install.sh, once it is merged to the default branch, which Builds read".into(),
         Cloud::Copilot => "merge .github/workflows/copilot-setup-steps.yml to the default branch, where Copilot reads it".into(),
         Cloud::Codex => "the environment's setup script installs the dependencies, swaps HUSHRUN_BEARER for a session and fetches results while there is a network, as recipes/agent-clouds/codex-setup.sh does".into(),
@@ -403,6 +405,9 @@ pub fn chosen(
             parse_clouds(words).map_err(|e| crate::exit::Failure::usage(anyhow::anyhow!(e)))?;
         if clouds.contains(&Cloud::Antigravity) && !json {
             eprintln!("{ANTIGRAVITY_SETUP_LINE}");
+        }
+        if clouds.contains(&Cloud::ClaudeCode) && !json {
+            eprintln!("{CLAUDE_SETUP_LINE}");
         }
         return Ok(clouds);
     }
@@ -564,8 +569,16 @@ fn cloud_files(root: &Path, clouds: &[Cloud], npm: bool) -> Vec<File> {
                 ));
                 files.extend(json_hook(
                     ".cursor/environment.json",
-                    &with_cursor_install,
-                    "Cursor's environment: run that install script when Cursor builds the environment, after the install command already there",
+                    &|value| {
+                        // \[ADR 0187\] An `install` init can't read leaves the whole file alone.
+                        if value.get("install").is_some_and(|v| !v.is_string()) {
+                            return false;
+                        }
+                        let install = with_cursor_install(value);
+                        let start = with_cursor_start(value);
+                        install || start
+                    },
+                    "Cursor's environment: run that install script when Cursor builds the environment, after the install command already there, and put the pre-push hook in each agent's clone when it starts",
                 ));
             }
             Cloud::Copilot => {
@@ -633,6 +646,12 @@ const ANTIGRAVITY_STOP_TIMEOUT_SECONDS: u64 = 30;
 /// \[ADR 0165\] What init says when `antigravity` is named: the Environment setup recipe lives in
 /// the remote project's settings, so init can't write it.
 const ANTIGRAVITY_SETUP_LINE: &str = "hushrun: Antigravity's Environment setup is in the remote project's settings, so init can't write it: paste recipes/agent-clouds/antigravity-env-setup.sh there, which installs hushrun and pulls the baked and package stores: https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/antigravity-env-setup.sh";
+/// \[ADR 0187\] What init says when `claude-code` is named: the environment's Setup script is in
+/// Claude Code on the web's settings, so init can't write it (C-178).
+const CLAUDE_SETUP_LINE: &str = "hushrun: Claude Code on the web's Setup script is in the environment's settings, so init can't write it: paste recipes/agent-clouds/claude-code-setup.sh there, which installs hushrun and pulls a public repository's stores into the disk its sessions start from (a private one's come with the SessionStart hook; never put a token in the script): https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/claude-code-setup.sh";
+/// \[ADR 0187\] Claude Code on the web's setup recipe, on GitHub's `main`.
+const CLAUDE_SETUP_URL: &str =
+    "https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/claude-code-setup.sh";
 /// \[ADR 0168\] The Environment setup recipe, on GitHub's `main`.
 const ANTIGRAVITY_SETUP_URL: &str =
     "https://github.com/hushrun/hushrun/blob/main/recipes/agent-clouds/antigravity-env-setup.sh";
@@ -728,6 +747,35 @@ fn with_cursor_install(value: &mut serde_json::Value) -> bool {
         Some(_) => return false,
     };
     value["install"] = serde_json::Value::String(install);
+    true
+}
+
+/// \[ADR 0187\] What `.cursor/environment.json`'s `start` runs when each agent's machine starts:
+/// the pre-push hook, into the folder Cursor names in `core.hooksPath` (C-145). The Build's disk
+/// has no hook there, since Cursor makes that folder as the agent starts, and without this the
+/// hook is there only from the agent's first `hushrun run` or `ready`. `hook install` makes a
+/// folder that is missing, and `|| true` leaves a start whose hushrun is missing, or fails, as it
+/// would be without it. From `PATH`, as the install script puts hushrun there.
+const CURSOR_START: &str = "hushrun hook install -q || true";
+
+/// \[ADR 0187\] Adds [`CURSOR_START`] to `.cursor/environment.json`'s `start`, after a command
+/// already there, joined with `;` so that a failing one doesn't keep the hook out. A `start` that
+/// already installs hushrun's hook, or isn't a string, stays. Whether it changed.
+fn with_cursor_start(value: &mut serde_json::Value) -> bool {
+    let start = match value.get("start") {
+        None => CURSOR_START.to_string(),
+        Some(serde_json::Value::String(text)) if text.contains("hook install") => return false,
+        Some(serde_json::Value::String(text)) => {
+            let text = text.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+            if text.trim().is_empty() {
+                CURSOR_START.to_string()
+            } else {
+                format!("{text}; {CURSOR_START}")
+            }
+        }
+        Some(_) => return false,
+    };
+    value["start"] = serde_json::Value::String(start);
     true
 }
 
@@ -1164,7 +1212,10 @@ mod tests {
         let environment: serde_json::Value = serde_json::from_str(&files[3].text).unwrap();
         assert_eq!(
             environment,
-            serde_json::json!({"install": "sh .cursor/hushrun-install.sh"})
+            serde_json::json!({
+                "install": "sh .cursor/hushrun-install.sh",
+                "start": "hushrun hook install -q || true",
+            })
         );
         let copilot: serde_json::Value = serde_json::from_str(&files[4].text).unwrap();
         assert_eq!(
@@ -1304,7 +1355,10 @@ mod tests {
             value["install"],
             "pnpm install && ./custom_script.sh && sh .cursor/hushrun-install.sh"
         );
-        assert_eq!(value["start"], "sudo service docker start");
+        assert_eq!(
+            value["start"],
+            "sudo service docker start; hushrun hook install -q || true"
+        );
         assert_eq!(value["terminals"][0]["command"], "pnpm dev");
         let keys: Vec<&String> = value.as_object().unwrap().keys().collect();
         assert_eq!(
@@ -1340,15 +1394,19 @@ mod tests {
             let value = planned_install(&files).unwrap();
             assert_eq!(value["install"], "sh .cursor/hushrun-install.sh", "{text}");
         }
-        // Already there, however it starts the script: nothing to add.
+        // Already there, however it starts the script: nothing to add to it.
         for install in [
             "pnpm install && sh .cursor/hushrun-install.sh",
             "bash .cursor/hushrun-install.sh",
         ] {
-            let (_dir, files) =
-                cursor_plan(Some(&serde_json::json!({ "install": install }).to_string()));
+            let (_dir, files) = cursor_plan(Some(
+                &serde_json::json!({ "install": install, "start": CURSOR_START }).to_string(),
+            ));
             assert!(planned_install(&files).is_none(), "{install}");
             assert!(files.iter().any(|f| f.path == ".cursor/hushrun-install.sh"));
+            let (_dir, files) =
+                cursor_plan(Some(&serde_json::json!({ "install": install }).to_string()));
+            assert_eq!(planned_install(&files).unwrap()["install"], install);
         }
         // Not a string, or not JSON: the file stays, and the script is still written.
         for text in [r#"{"install": ["pnpm install"]}"#, "{not json", "[]"] {
@@ -1360,6 +1418,50 @@ mod tests {
                 [".cursor/hooks.json", ".cursor/hushrun-install.sh"],
                 "{text}"
             );
+        }
+    }
+
+    // covers: C-145 (ADR 0187: `start` puts the pre-push hook in each agent's clone, after the
+    // command already there, once)
+    #[test]
+    fn cursors_start_puts_the_pre_push_hook_in_each_agents_clone_once() {
+        let start = |text: Option<&str>| {
+            let (dir, files) = cursor_plan(text);
+            (
+                dir,
+                planned_install(&files).map(|value| value["start"].clone()),
+            )
+        };
+        // None there: the hook alone, as the recipe has it.
+        assert_eq!(start(None).1.unwrap(), "hushrun hook install -q || true");
+        assert_eq!(
+            start(Some(r#"{"start": "  ;\n"}"#)).1.unwrap(),
+            "hushrun hook install -q || true"
+        );
+        // After a command there, with `;`, so that one that fails keeps the hook in.
+        assert_eq!(
+            start(Some(r#"{"start": "sudo service docker start;"}"#))
+                .1
+                .unwrap(),
+            "sudo service docker start; hushrun hook install -q || true"
+        );
+        // Written, init has nothing more to add, whichever runner.
+        for npm in [false, true] {
+            let (dir, _) = start(None);
+            let files = cloud_files(dir.path(), &[Cloud::Cursor], npm);
+            for file in &files {
+                let path = dir.path().join(&file.path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &file.text).unwrap();
+            }
+            assert!(cloud_files(dir.path(), &[Cloud::Cursor], npm).is_empty());
+        }
+        // One that installs the hook already, or isn't a string, stays.
+        for text in [
+            r#"{"install": "sh .cursor/hushrun-install.sh", "start": "npx hushrun hook install"}"#,
+            r#"{"install": "sh .cursor/hushrun-install.sh", "start": ["x"]}"#,
+        ] {
+            assert_eq!(start(Some(text)).1, None, "{text}");
         }
     }
 
