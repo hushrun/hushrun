@@ -80,6 +80,14 @@ codes, environment variables, event formats, the ledger layout) are listed first
   repository records no events (no repository_url); results: <where they go>`, and it asks no
   server for its protocol, clock, signers or log. A file with `deploy`, `artifacts` or a log key
   and no URL still fails.
+- In Claude Code on the web, the credential hushrun names leads with a Network secret for
+  `api.hushrun.com` (a bearer token from `hushrun token create --bearer`, with
+  `HUSHRUN_AUTH=proxy` and `HUSHRUN_BACKEND`), and keeps the variable `HUSHRUN_AGENT`, which
+  everyone who uses the environment can read, as the fallback (C-141); `hushrun doctor` notes it
+  when `HUSHRUN_AGENT` is set there.
+- In a Cursor agent, `hushrun doctor`'s line for a Build that left no record says first that the
+  agent may have started before the Build ended, as the first one after a change to the
+  environment does, and that the next agent boots its disk (C-170).
 
 ## [0.23.0] - 2026-12-01
 
