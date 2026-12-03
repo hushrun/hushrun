@@ -272,6 +272,33 @@ impl Content {
         }
     }
 
+    /// \[ADR 0174\] The commit whose files of `scope` (D-7) these are, when they are a commit's:
+    /// at a revision, that commit; in the worktree, HEAD, when every file of the scope is as HEAD
+    /// holds it, whatever changed outside it. `None` outside git, before the first commit, and
+    /// when HEAD's files can't be read.
+    pub fn committed(&self, scope: &ScopeName) -> Option<String> {
+        let revision = &self.listing.revision;
+        let commit = revision.revision.clone()?;
+        let Some(head_tree) = &revision.head_tree else {
+            // At a revision the listing is the commit's.
+            return Some(commit);
+        };
+        if revision.tree.as_ref() == Some(head_tree) {
+            return Some(commit);
+        }
+        let selected = self.scopes.get(scope.as_str())?;
+        let head = self.vcs.list(&Snapshot::Rev(commit.clone())).ok()?;
+        // Both listings are sorted by path (D-4): the same entries in scope, in the same order.
+        let in_scope = |entry: &&hushrun_digest::Entry| self.scopes.contains(selected, &entry.path);
+        let same = self
+            .listing
+            .entries
+            .iter()
+            .filter(in_scope)
+            .eq(head.entries.iter().filter(in_scope));
+        same.then_some(commit)
+    }
+
     /// The one selected scope and its digest: `--digest` if given (no recomputation), else
     /// computed.
     pub fn subject(&self, opts: &ScopeOpts, digest: Option<Digest>) -> Result<Subject, Failure> {

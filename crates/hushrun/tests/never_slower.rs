@@ -1023,15 +1023,17 @@ fn command_starts_before_a_slow_servers_answer_and_the_run_says_why() {
     // What was left of its second, after the digest.
     assert!(
         said.contains("unit running: acme didn't answer within ")
-            && said.contains(" ms, as long as this check waits"),
+            && said.contains(" ms, as long as a check this machine never ran waits"),
         "{said}"
     );
     assert!(said.contains("unit passed in "), "{said}");
-    // The check ran here now: its next lookup waits 100 ms and a twentieth of its time.
+    // The check ran here now, and the code isn't pushed: its next lookup waits 100 ms and a
+    // twentieth of its time.
     std::fs::write(r.repo.join("lib.txt"), "two\n").expect("write");
     let said = r.unit(&[DETACHED]);
     assert!(
-        said.contains("unit running: acme didn't answer within ") && said.contains(" ms, as long"),
+        said.contains("unit running: acme didn't answer within ")
+            && said.contains(" ms, as long as this check waits on code that isn't pushed"),
         "{said}"
     );
     // A person who would rather wait says how long; in CI a run waits as it always did.
@@ -1065,8 +1067,127 @@ fn a_slow_server_never_stands_in_for_the_window_of_this_machines_own_pass() {
         ("HUSHRUN_LOOKUP_WAIT_MS", "200"),
     ]);
     assert!(
-        said.contains("unit running: acme didn't answer within 200 ms")
-            && !said.contains("skipped"),
+        said.contains(
+            "unit running: acme didn't answer within 200 ms, as HUSHRUN_LOOKUP_WAIT_MS says"
+        ) && !said.contains("skipped"),
         "{said}"
     );
+}
+
+/// When the `from`th request on arrived, of those of `kind`, the first.
+fn arrived(fake: &FakeResults, from: usize, kind: &str) -> SystemTime {
+    let at = requests(fake, from)
+        .iter()
+        .position(|r| r == kind)
+        .unwrap_or_else(|| panic!("no {kind}: {:?}", requests(fake, from)));
+    fake.arrivals()[from + at]
+}
+
+/// Says the checkout's HEAD is on its remote, as a push or a fetch would.
+fn push(r: &Repo) {
+    git::run(
+        &r.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        None,
+    );
+}
+
+// covers: C-174
+#[test]
+fn pushed_code_waits_for_a_slow_servers_pass_and_code_only_this_machine_has_does_not() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // docs/ is outside every scope. The check says when it started, and takes 200 ms.
+    std::fs::write(
+        r.repo.join("hushrun.yaml"),
+        "version: 1\nrepository: github.com/acme/shop\ndigest:\n  exclude: [\"docs/**\"]\n",
+    )
+    .expect("write");
+    let stamp = r.root.join("started");
+    std::fs::write(
+        r.repo.join("checks/test.sh"),
+        format!(
+            "python3 -c 'import time; print(int(time.time() * 1000))' > '{}'\nsleep 0.2\nexit 0\n",
+            stamp.display()
+        ),
+    )
+    .expect("write");
+    git::commit_all(&r.repo, "times");
+    // This machine has run the check: it knows the check takes about 200 ms here.
+    let first = r.unit(&[IN_THE_RUN]);
+    assert!(first.contains("unit passed"), "{first}");
+    // Another machine, with a cache of its own, passes the next commit, which was pushed.
+    std::fs::write(r.repo.join("lib.txt"), "two\n").expect("write");
+    git::commit_all(&r.repo, "two");
+    push(&r);
+    let elsewhere = r.root.join("elsewhere");
+    let elsewhere = elsewhere.to_str().expect("utf-8");
+    let other = [IN_THE_RUN, ("HUSHRUN_CACHE_DIR", elsewhere)];
+    assert!(r.unit(&other).contains("unit passed"));
+
+    // From here the server answers after 400 ms, more than 100 ms and a twentieth of 200 ms.
+    let delay = Duration::from_millis(400);
+    fake.delay(delay);
+    // Pushed code may have passed elsewhere: the run waits for the answer, and skips on it.
+    let seen = fake.requests().len();
+    let said = r.unit(&[IN_THE_RUN]);
+    assert!(
+        said.contains("unit skipped: this exact code passed") && !said.contains("own pass"),
+        "{said}"
+    );
+    assert_eq!(requests(&fake, seen)[0], "GET v0/results", "{said}");
+    // An edit outside the scope leaves the scope's files a pushed commit's: it waits too.
+    std::fs::create_dir_all(r.repo.join("docs")).expect("mkdir");
+    std::fs::write(r.repo.join("docs/notes.md"), "notes\n").expect("write");
+    let seen = fake.requests().len();
+    let said = r.unit(&[IN_THE_RUN]);
+    assert!(
+        said.contains("unit skipped: this exact code passed"),
+        "{said}"
+    );
+    assert_eq!(requests(&fake, seen)[0], "GET v0/results", "{said}");
+
+    // An edit in the scope is code only this machine has, though the other passed the same
+    // files: COMMAND starts before the answer could have left the server.
+    std::fs::write(r.repo.join("lib.txt"), "three\n").expect("write");
+    let said = r.unit(&other);
+    assert!(said.contains("unit passed"), "{said}");
+    let seen = fake.requests().len();
+    let said = r.unit(&[IN_THE_RUN]);
+    let asked = arrived(&fake, seen, "GET v0/results");
+    assert!(
+        started(&r) < asked + delay,
+        "COMMAND started {:?} after the lookup arrived",
+        started(&r).duration_since(asked)
+    );
+    assert!(
+        said.contains("unit running: acme didn't answer within ")
+            && said.contains(", as long as this check waits on code that isn't pushed")
+            && said.contains("unit passed"),
+        "{said}"
+    );
+
+    // Committed and not pushed, it is still only here; once pushed, it waits, and skips.
+    git::commit_all(&r.repo, "three");
+    let ask = [IN_THE_RUN, ("HUSHRUN_OWN_PASS_SECONDS", "0")];
+    let seen = fake.requests().len();
+    let said = r.unit(&ask);
+    let asked = arrived(&fake, seen, "GET v0/results");
+    assert!(
+        started(&r) < asked + delay,
+        "COMMAND started {:?} after the lookup arrived",
+        started(&r).duration_since(asked)
+    );
+    assert!(
+        said.contains(", as long as this check waits on code that isn't pushed"),
+        "{said}"
+    );
+    push(&r);
+    let seen = fake.requests().len();
+    let said = r.unit(&ask);
+    assert!(
+        said.contains("unit skipped: this exact code passed"),
+        "{said}"
+    );
+    assert_eq!(requests(&fake, seen)[0], "GET v0/results", "{said}");
 }

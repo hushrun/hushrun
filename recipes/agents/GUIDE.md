@@ -47,6 +47,9 @@ them.
   `…; it is recorded after this run, and then it won't run again on this code`: the same, a
   moment later, by a process the run left behind so that you don't wait for the backend. There
   is nothing to wait for or to do: `hushrun ready` and `hushrun flush` finish it if it isn't done.
+- `hushrun: test running: acme didn't answer within 70 ms, as long as this check waits on code
+  that isn't pushed`: hushrun didn't wait for the backend and ran the check, as it would have
+  without hushrun. Nothing to do. Code that was pushed waits up to a second for a pass from CI.
 - `hushrun: test failed in 2s (exit 1)` is a real failure, with the check's own output above it.
 - `… files changed while it ran, so it wasn't recorded …`, or, before a check's next run, `test:
   its last run here passed, but files changed while it ran or right after, so it wasn't

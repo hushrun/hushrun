@@ -365,18 +365,23 @@ fn skip_or_run(
                 None => {
                     // \[ADR 0174\] A run waits for its answer only as long as its budget:
                     // past that it runs COMMAND, and the answer isn't acted on (C-174).
+                    // Code that was pushed may have passed elsewhere, and then the answer is
+                    // what skips it: it waits longer.
                     let like = like(code, check, command, global);
-                    let wait = results::lookup_wait(
+                    let elsewhere = match &code.committed {
+                        Some(commit) if on_a_remote(&code.root, commit) => {
+                            results::Elsewhere::Possible
+                        }
+                        _ => results::Elsewhere::Unlikely,
+                    };
+                    backend.wait_for_lookup(
+                        elsewhere,
                         results::known_duration(&like),
-                        hushrun_ci::var(results::LOOKUP_WAIT_VARIABLE)
-                            .ok()
-                            .as_deref(),
                         invoked.elapsed(),
                     );
-                    backend.wait_at_most(wait);
                     let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
                     gave_up = latest.is_err().then(|| backend.gave_up_after()).flatten();
-                    backend.wait_at_most(None);
+                    backend.end_lookup_wait();
                     latest
                 }
             };
@@ -520,15 +525,18 @@ fn skip_or_run(
                         backend.org().unwrap_or_default(),
                         backend.credential().map_or("the token", |c| c.named()),
                     )),
-                    // \[ADR 0174\] Not out of reach: slower than this check waits.
-                    _ if gave_up.is_some() => say.line(format_args!(
-                        "{check} running: {} didn't answer within {}, as long as this check waits",
-                        backend.org().unwrap_or_default(),
-                        took_ms(gave_up.unwrap_or_default()),
-                    )),
-                    _ => say.line(format_args!(
-                        "{check} running: can't read earlier results ({err})"
-                    )),
+                    _ => match gave_up {
+                        // \[ADR 0174\] Not out of reach: slower than this run waits, and why.
+                        Some((wait, why)) => say.line(format_args!(
+                            "{check} running: {} didn't answer within {}, {}",
+                            backend.org().unwrap_or_default(),
+                            took_ms(wait),
+                            why.says(),
+                        )),
+                        None => say.line(format_args!(
+                            "{check} running: can't read earlier results ({err})"
+                        )),
+                    },
                 },
             }
         }
@@ -1261,6 +1269,50 @@ fn tracked_files_are(root: &Path, commit: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// \[ADR 0174\] Whether a remote-tracking ref of the checkout at `root` reaches `commit`: it was
+/// pushed, or came from a remote, so CI or another machine may have run checks on it (C-174).
+/// A commit found so is kept in `<cache dir>/pushed`, written whole, and the next run of the
+/// same commit asks git nothing; one not found is asked again, since a push may come between.
+fn on_a_remote(root: &Path, commit: &str) -> bool {
+    let kept = crate::context::cache_dir().map(|dir| dir.join("pushed"));
+    if kept
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|text| text.trim() == commit)
+    {
+        return true;
+    }
+    let found = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            commit,
+            "refs/remotes/",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty());
+    if found && let Some(path) = kept {
+        let written = path.parent().map_or(Ok(()), |dir| {
+            std::fs::create_dir_all(dir)?;
+            let temp = crate::outbox::temp_in(dir, "pushed");
+            std::fs::write(&temp, format!("{commit}\n"))?;
+            std::fs::rename(&temp, &path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp);
+            })
+        });
+        if let Err(err) = written {
+            tracing::debug!("that the commit is on a remote wasn't kept: {err}");
+        }
+    }
+    found
+}
+
 /// B-2, B-20: a run's build session, begun once before COMMAND first starts. Every start of
 /// COMMAND gets its environment, and it is finished once, after the last: by [`BuildRun::finish`]
 /// where the run's lines go, else when the run returns before there, whatever COMMAND's exit
@@ -1791,6 +1843,9 @@ struct Code {
     root: PathBuf,
     cwd: String,
     revision: Option<String>,
+    /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's: where
+    /// another machine may have run the check on them (C-174).
+    committed: Option<String>,
     /// `host/owner/name`, when hushrun.yaml or the `origin` remote says.
     repository: Option<String>,
     /// Whether the files can change under the command: they can in the worktree, not at a
@@ -1874,6 +1929,7 @@ impl Code {
             root: current.root,
             cwd,
             revision: current.revision,
+            committed: current.committed,
             repository: current.repository,
             live: args.content.rev.is_none() && args.content.digest.is_none(),
             invoked_by,
@@ -2386,6 +2442,8 @@ struct Current {
     external: Vec<ExternalInput>,
     root: PathBuf,
     revision: Option<String>,
+    /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's.
+    committed: Option<String>,
     repository: Option<String>,
     /// `hushrun.yaml` as this content reads it: the file at `--rev`, `--config`'s or
     /// `--config-ref`'s. It alone says the rule, so a key and what a run must meet can't differ.
@@ -2398,6 +2456,13 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
     let (content, subject) = content_now(global, args)?;
     let repository = repository_of(&content);
     let external = content.external(&subject.scope)?;
+    // `--digest` names code by its digest alone: no commit's.
+    let committed = args
+        .content
+        .digest
+        .is_none()
+        .then(|| content.committed(&subject.scope))
+        .flatten();
     Ok(Current {
         scope: subject.scope,
         scopes: content.scopes.clone(),
@@ -2405,6 +2470,7 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
         external,
         root: content.vcs.root().to_path_buf(),
         revision: subject.source.revision,
+        committed,
         repository,
         policy: content.policy,
     })

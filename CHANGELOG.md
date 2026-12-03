@@ -26,13 +26,15 @@ codes, environment variables, event formats, the ledger layout) are listed first
   which always asks, as CI, `--force`, the pre-push hook, `hushrun why` and `hushrun fetch` do.
   `HUSHRUN_OWN_PASS_SECONDS` sets the window, 3,600 at most; 0 turns it off.
   `<cache dir>/passes/` holds the entries (`hushrun.own-pass/v1`).
-- Contract: **outside CI, a run waits for its lookup only within the check's budget**
-  ([ADR 0174](docs/adr/0174-a-run-waits-for-its-lookup-only-within-its-budget.md), C-174): 100 ms
-  and a twentieth of the check's last time here, 1 s for a check never run here, less what the
-  run already spent; then COMMAND runs, after `<NAME> running: <org> didn't answer within <the
-  wait>, as long as this check waits`. So a pass from CI or another machine skips a check here
-  only when the server answers in time. `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as
-  before. `<cache dir>/durations/` holds each check's last time.
+- Contract: **outside CI, a run waits for its lookup only as long as a skip from elsewhere can
+  be worth it** ([ADR 0174](docs/adr/0174-a-run-waits-for-its-lookup-only-within-its-budget.md),
+  C-174): for code only this machine has (changes in the scope no commit holds, or a commit no
+  remote-tracking branch has), 100 ms and a twentieth of the check's last time here; for pushed
+  code, which CI or another machine may have passed, and for a check never run here, 1 s, or that
+  budget when it is longer; less what the run already spent. Then COMMAND runs, after `<NAME>
+  running: <org> didn't answer within <the wait>, <why it waited that long>`.
+  `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as before. `<cache dir>/durations/` holds each check's last time, and
+  `<cache dir>/pushed` the last commit found on a remote.
 - Contract: **the outbox** ([ADR 0172](docs/adr/0172-what-a-run-leaves-for-after-it.md), C-143,
   C-172): entries have two more states, `ran` and `dropped`, and `files` and `untold`; a flush
   holds `outbox/flush.lock`; a pass or a skip the server took is removed at once, and a lookup

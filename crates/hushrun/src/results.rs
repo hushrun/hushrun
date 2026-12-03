@@ -585,8 +585,9 @@ struct Server {
     /// \[C-38\] It answered 404 or 405 to a request about hints: a server from before them, which
     /// this run asks nothing more of them, and says so once.
     keeps_no_hints: Cell<bool>,
-    /// \[ADR 0174\] The most a lookup waits for its answer now, when a run set it (C-174).
-    wait: Cell<Option<Duration>>,
+    /// \[ADR 0174\] The most a lookup waits for its answer now, and why, when a run set it
+    /// (C-174).
+    wait: Cell<Option<(Duration, WaitFor)>>,
     /// \[ADR 0174\] The last lookup was given up for that wait.
     gave_up: Cell<bool>,
 }
@@ -1508,7 +1509,7 @@ impl Backend {
                         let gave_up = server
                             .wait
                             .get()
-                            .is_some_and(|wait| asked.elapsed() >= wait);
+                            .is_some_and(|(wait, _)| asked.elapsed() >= wait);
                         server.gave_up.set(gave_up);
                         let kept = kept_here(key, &server.base, counts, !gave_up);
                         match kept {
@@ -1836,23 +1837,37 @@ impl Backend {
         self.flush_matching(false, None, check)
     }
 
-    /// \[ADR 0174\] From now on a lookup waits `wait` at most for its answer, and is given up
-    /// then, with no retry (C-174); `None` waits as long as the budget allows again. Never in
-    /// CI, where a run waits for its answer as it always did. Whether a wait was set.
-    pub fn wait_at_most(&self, wait: Option<Duration>) -> bool {
+    /// \[ADR 0174\] From now on a lookup waits for its answer as long as [`lookup_wait`] says, for
+    /// code another machine may or may not have run the check on (`elsewhere`), a check that
+    /// took `known` ms when it last ran here and a run that has spent `spent`, and is given up
+    /// then, with no retry (C-174). Called when the lookup starts: what decides the wait is read
+    /// then. [`Self::end_lookup_wait`] undoes it.
+    pub fn wait_for_lookup(&self, elsewhere: Elsewhere, known: Option<u64>, spent: Duration) {
         let Store::Server(server) = &self.store else {
-            return false;
+            return;
         };
-        if server.in_ci && wait.is_some() {
-            return false;
-        }
+        let wait = lookup_wait(
+            server.in_ci,
+            elsewhere,
+            known,
+            hushrun_ci::var(LOOKUP_WAIT_VARIABLE).ok().as_deref(),
+            spent,
+        );
         server.wait.set(wait);
-        server.ledger.wait_at_most(wait);
-        wait.is_some()
+        server.ledger.wait_at_most(wait.map(|(wait, _)| wait));
     }
 
-    /// \[ADR 0174\] How long the last lookup waited before it was given up, when it was.
-    pub fn gave_up_after(&self) -> Option<Duration> {
+    /// \[ADR 0174\] The lookup is over: requests wait as long as the budget allows again.
+    pub fn end_lookup_wait(&self) {
+        if let Store::Server(server) = &self.store {
+            server.wait.set(None);
+            server.ledger.wait_at_most(None);
+        }
+    }
+
+    /// \[ADR 0174\] How long the last lookup waited before it was given up, and why it waited
+    /// that long, when it was given up.
+    pub fn gave_up_after(&self) -> Option<(Duration, WaitFor)> {
         match &self.store {
             Store::Server(server) if server.gave_up.get() => server.wait.get(),
             _ => None,
@@ -2069,34 +2084,99 @@ pub const AFTER_THE_LOOKUP: Duration = Duration::from_millis(30);
 /// \[ADR 0174\] The least a lookup waits, however much of its budget the run has spent.
 pub const LEAST_LOOKUP_WAIT: Duration = Duration::from_millis(10);
 
-/// \[ADR 0174\] How long a run waits for its lookup's answer before it runs COMMAND (C-174):
-/// what is left, after the `spent` since the run began and [`AFTER_THE_LOOKUP`], of 100 ms and a twentieth of how long
-/// the check took when it last ran here, `known`, or of 1 s for a check this machine never ran;
-/// [`LEAST_LOOKUP_WAIT`] at least. `variable`, what [`LOOKUP_WAIT_VARIABLE`] holds, sets another
-/// length, whatever was spent; `None` is no wait of its own, only the budget's.
+/// \[ADR 0174\] The budget of a check this machine never ran, and the least a lookup waits for
+/// code another machine may have run the check on.
+pub const FIRST_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
+
+/// \[ADR 0174\] Whether another machine may hold a pass of the code a run looks up (C-174).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// The scope's files are as a commit holds them, and a remote-tracking ref reaches that
+    /// commit: it was pushed, so CI or another machine may have run the check on it.
+    Possible,
+    /// The scope holds changes no commit has, or a commit no remote has: only this machine has
+    /// the code, and a pass of it is this machine's own or none.
+    Unlikely,
+}
+
+/// \[ADR 0174\] Why a lookup waits as long as it does: what its line says when the answer
+/// doesn't come in time (C-174).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitFor {
+    /// [`LOOKUP_WAIT_VARIABLE`] says how long.
+    Variable,
+    /// This machine never ran the check: nothing says what its 5% is.
+    NeverRanHere,
+    /// The code was pushed: another machine may have passed it.
+    Pushed,
+    /// What is left of the check's budget: 100 ms and a twentieth of its time here.
+    Budget,
+}
+
+impl WaitFor {
+    /// What the line says after the wait, when the answer didn't come within it.
+    pub fn says(self) -> &'static str {
+        match self {
+            WaitFor::Variable => "as HUSHRUN_LOOKUP_WAIT_MS says",
+            WaitFor::NeverRanHere => "as long as a check this machine never ran waits",
+            WaitFor::Pushed => "as long as a check waits on pushed code",
+            WaitFor::Budget => "as long as this check waits on code that isn't pushed",
+        }
+    }
+}
+
+/// \[ADR 0174\] How long a run waits for its lookup's answer before it runs COMMAND (C-174),
+/// and why: the one function that decides it, given what holds when the lookup starts. `None`
+/// is the budget alone (L-4):
+///
+/// - `in_ci`: `None`, whatever else is said;
+/// - `variable`, what [`LOOKUP_WAIT_VARIABLE`] holds, when it is a whole number: that length,
+///   whatever was spent, and 0 is `None`; anything else is no value;
+/// - else what is left, after the `spent` since the run began and [`AFTER_THE_LOOKUP`], of
+///   100 ms and a twentieth of `known`, how long the check took when it last ran here, or of
+///   [`FIRST_LOOKUP_BUDGET`] with no `known`, or of the more of the two when another machine
+///   may have run the check on this code (`elsewhere`); [`LEAST_LOOKUP_WAIT`] at least.
+///
+/// Never more than the run's budget for its requests (L-4).
 pub fn lookup_wait(
+    in_ci: bool,
+    elsewhere: Elsewhere,
     known: Option<u64>,
     variable: Option<&str>,
     spent: Duration,
-) -> Option<Duration> {
+) -> Option<(Duration, WaitFor)> {
+    if in_ci {
+        return None;
+    }
     if let Some(text) = variable.map(str::trim).filter(|v| !v.is_empty()) {
         match text.parse::<u64>() {
             Ok(0) => return None,
-            Ok(ms) => return Some(Duration::from_millis(ms).min(SERVER_BUDGET)),
+            Ok(ms) => {
+                return Some((
+                    Duration::from_millis(ms).min(SERVER_BUDGET),
+                    WaitFor::Variable,
+                ));
+            }
             Err(_) => {}
         }
     }
-    let whole = match known {
-        Some(ms) => Duration::from_millis(100) + Duration::from_millis(ms / 20),
-        None => Duration::from_secs(1),
+    let (whole, why) = match (known, elsewhere) {
+        (None, _) => (FIRST_LOOKUP_BUDGET, WaitFor::NeverRanHere),
+        (Some(ms), Elsewhere::Possible) => (
+            (Duration::from_millis(100) + Duration::from_millis(ms / 20)).max(FIRST_LOOKUP_BUDGET),
+            WaitFor::Pushed,
+        ),
+        (Some(ms), Elsewhere::Unlikely) => (
+            Duration::from_millis(100) + Duration::from_millis(ms / 20),
+            WaitFor::Budget,
+        ),
     };
-    Some(
-        whole
-            .saturating_sub(spent)
-            .saturating_sub(AFTER_THE_LOOKUP)
-            .max(LEAST_LOOKUP_WAIT)
-            .min(SERVER_BUDGET),
-    )
+    let wait = whole
+        .saturating_sub(spent)
+        .saturating_sub(AFTER_THE_LOOKUP)
+        .max(LEAST_LOOKUP_WAIT)
+        .min(SERVER_BUDGET);
+    Some((wait, why))
 }
 
 /// \[ADR 0174\] Where this machine keeps how long a check took when it last ran here: one small
@@ -3268,26 +3348,106 @@ mod tests {
     // covers: C-174
     #[test]
     fn a_lookup_waits_for_what_is_left_of_the_checks_budget() {
+        use Elsewhere::{Possible, Unlikely};
         let ms = Duration::from_millis;
-        // A check never run here: a second. One that took 5 s: 100 ms and a twentieth.
-        // Less 30 ms for what follows the lookup.
-        assert_eq!(lookup_wait(None, None, ms(0)), Some(ms(970)));
-        assert_eq!(lookup_wait(Some(5000), None, ms(0)), Some(ms(320)));
-        assert_eq!(lookup_wait(Some(0), None, ms(0)), Some(ms(70)));
+        let wait = |elsewhere, known, variable, spent| {
+            lookup_wait(false, elsewhere, known, variable, spent)
+        };
+        // Code only this machine has, of a check that took 5 s here: 100 ms and a twentieth,
+        // less 30 ms for what follows the lookup.
+        assert_eq!(
+            wait(Unlikely, Some(5000), None, ms(0)),
+            Some((ms(320), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), None, ms(0)),
+            Some((ms(70), WaitFor::Budget))
+        );
         // Less what the run already spent, the digest for one, and never under 10 ms.
-        assert_eq!(lookup_wait(Some(5000), None, ms(80)), Some(ms(240)));
-        assert_eq!(lookup_wait(Some(0), None, ms(65)), Some(ms(10)));
-        assert_eq!(lookup_wait(Some(0), None, ms(500)), Some(ms(10)));
+        assert_eq!(
+            wait(Unlikely, Some(5000), None, ms(80)),
+            Some((ms(240), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), None, ms(65)),
+            Some((ms(10), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), None, ms(500)),
+            Some((ms(10), WaitFor::Budget))
+        );
         // Never past the run's budget for its requests (L-4).
         assert_eq!(
-            lookup_wait(Some(3_600_000), None, ms(0)),
-            Some(SERVER_BUDGET)
+            wait(Unlikely, Some(3_600_000), None, ms(0)),
+            Some((SERVER_BUDGET, WaitFor::Budget))
         );
-        // The variable says another length, whatever was spent; 0 is the budget alone.
-        assert_eq!(lookup_wait(Some(0), Some("400"), ms(300)), Some(ms(400)));
-        assert_eq!(lookup_wait(None, Some("0"), ms(0)), None);
-        assert_eq!(lookup_wait(Some(0), Some("soon"), ms(0)), Some(ms(70)));
-        assert_eq!(lookup_wait(Some(0), Some(""), ms(0)), Some(ms(70)));
+        // A check this machine never ran: a second, wherever the code may have passed.
+        for elsewhere in [Possible, Unlikely] {
+            assert_eq!(
+                wait(elsewhere, None, None, ms(0)),
+                Some((ms(970), WaitFor::NeverRanHere))
+            );
+            assert_eq!(
+                wait(elsewhere, None, None, ms(200)),
+                Some((ms(770), WaitFor::NeverRanHere))
+            );
+        }
+        // Pushed code, which CI or another machine may have passed: a second at least, however
+        // fast the check was here; a long check's budget when that is more.
+        assert_eq!(
+            wait(Possible, Some(200), None, ms(0)),
+            Some((ms(970), WaitFor::Pushed))
+        );
+        assert_eq!(
+            wait(Possible, Some(200), None, ms(100)),
+            Some((ms(870), WaitFor::Pushed))
+        );
+        assert_eq!(
+            wait(Possible, Some(60_000), None, ms(0)),
+            Some((ms(3070), WaitFor::Pushed))
+        );
+        assert_eq!(
+            wait(Possible, Some(0), None, ms(5000)),
+            Some((ms(10), WaitFor::Pushed))
+        );
+        // The variable says another length, whatever was spent and wherever the code may have
+        // passed; 0 is the budget alone; anything else is no value.
+        for elsewhere in [Possible, Unlikely] {
+            assert_eq!(
+                wait(elsewhere, Some(0), Some("400"), ms(300)),
+                Some((ms(400), WaitFor::Variable))
+            );
+            assert_eq!(
+                wait(elsewhere, None, Some(" 400 "), ms(0)),
+                Some((ms(400), WaitFor::Variable))
+            );
+            assert_eq!(wait(elsewhere, None, Some("0"), ms(0)), None);
+            assert_eq!(wait(elsewhere, Some(5000), Some("0"), ms(0)), None);
+            assert_eq!(
+                wait(elsewhere, Some(0), Some("60000"), ms(0)),
+                Some((SERVER_BUDGET, WaitFor::Variable))
+            );
+        }
+        assert_eq!(
+            wait(Unlikely, Some(0), Some("soon"), ms(0)),
+            Some((ms(70), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Unlikely, Some(0), Some(""), ms(0)),
+            Some((ms(70), WaitFor::Budget))
+        );
+        assert_eq!(
+            wait(Possible, Some(0), Some("-5"), ms(0)),
+            Some((ms(970), WaitFor::Pushed))
+        );
+        // In CI a run waits for its answer as L-4 says, whatever else holds.
+        for elsewhere in [Possible, Unlikely] {
+            for known in [None, Some(0), Some(5000)] {
+                for variable in [None, Some("400"), Some("0")] {
+                    assert_eq!(lookup_wait(true, elsewhere, known, variable, ms(0)), None);
+                }
+            }
+        }
     }
 
     fn pass(provider: Provider, job: Option<&str>) -> RunResult {

@@ -456,18 +456,24 @@ hushrun: unit skipped: this exact code passed 2 min ago (saves 41s); skipped on 
 A process the run leaves behind then asks the backend, so a fail someone else recorded on the
 same code runs the check here next time. `hushrun ready` always asks.
 
-For code this machine hasn't passed, the run asks the backend and waits for the answer only as
-long as the check's budget: 100 ms and a twentieth of how long the check took last time here,
-or a second for a check it never ran. A backend that answers later doesn't hold the command up:
+For code this machine hasn't passed, the run asks the backend, and how long it waits for the
+answer depends on whether anyone else can have passed that code. When the scope's files are a
+commit that was pushed (a remote-tracking branch has it), CI or a teammate may have, and the
+answer is what skips the check: the run waits up to a second, or the check's budget when that is
+longer. A check this machine never ran gets a second too. For code only this machine has,
+uncommitted changes in the scope or a commit not pushed yet, a pass is this machine's own or none,
+so the run waits only as long as the check's budget: 100 ms and a twentieth of how long the check
+took last time here. A backend that answers later doesn't hold the command up, and the line says
+why the run waited as long as it did:
 
 ```
-hushrun: unit running: acme didn't answer within 180 ms, as long as this check waits
+hushrun: unit running: acme didn't answer within 180 ms, as long as this check waits on code that isn't pushed
 ```
 
-So a pass from CI or a teammate skips a check here when the backend answers in time, which for
-a check of a second or two across the internet it often doesn't; `HUSHRUN_LOOKUP_WAIT_MS=1000`
-waits a second whatever the check, and `0` as long as hushrun used to. In a sandbox, `hushrun
-fetch` in the setup script keeps CI's answers on the machine, where they cost nothing.
+Changes outside the scope, such as a doc the check doesn't read, don't count.
+`HUSHRUN_LOOKUP_WAIT_MS=1000` waits a second whatever the code and the check, and `0` as long as
+hushrun used to; CI always waits as long as that. In a sandbox, `hushrun fetch` in the setup
+script keeps CI's answers on the machine, where they cost nothing.
 
 When the command exits, the run keeps its result in one file and ends:
 
