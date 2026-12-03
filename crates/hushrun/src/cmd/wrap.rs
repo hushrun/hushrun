@@ -388,6 +388,7 @@ fn skip_or_run(
                         _ => results::Elsewhere::Unlikely,
                     };
                     backend.wait_for_lookup(
+                        &code.key,
                         elsewhere,
                         results::known_duration(&like, now(global).millis()),
                         invoked.elapsed(),

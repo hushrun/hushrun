@@ -1083,11 +1083,20 @@ fn pushed_code_waits_for_a_slow_servers_pass_and_code_only_this_machine_has_does
     );
 
     // Committed and not pushed, it is still only here; once pushed, it waits, and skips.
+    // \[ADR 0174, amended\] This machine passed it a moment ago, and a pass the server took is
+    // one a lookup finds there: with that pass gone from this machine, it is only here.
     git::commit_all(&r.repo, "three");
     let ask = [IN_THE_RUN, THE_RULE, ("HUSHRUN_OWN_PASS_SECONDS", "0")];
+    std::fs::remove_dir_all(r.cache().join("passes")).expect("rm");
     let said = r.unit(&ask);
     assert!(
         said.contains(", as long as this check waits on code that isn't pushed")
+            && said.contains("unit passed"),
+        "{said}"
+    );
+    let said = r.unit(&ask);
+    assert!(
+        said.contains(", as long as a check waits on code this machine passed")
             && said.contains("unit passed"),
         "{said}"
     );
@@ -1100,4 +1109,78 @@ fn pushed_code_waits_for_a_slow_servers_pass_and_code_only_this_machine_has_does
         "{said}"
     );
     assert_eq!(requests(&fake, seen)[0], "GET v0/results", "{said}");
+}
+
+// covers: C-174, C-171
+#[test]
+fn a_pass_this_machine_recorded_past_its_window_waits_for_the_servers_answer() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // COMMAND leaves a line outside the repository each time it runs.
+    std::fs::write(
+        r.repo.join("checks/test.sh"),
+        "echo ran >> ../ran.txt\nexit 0\n",
+    )
+    .expect("write");
+    git::commit_all(&r.repo, "counts its runs");
+    let runs = || {
+        std::fs::read_to_string(r.root.join("ran.txt"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // This machine passes the code, which is committed and not pushed, and the server takes the
+    // pass: it is this machine's own.
+    let first = r.unit(&[IN_THE_RUN]);
+    assert!(first.contains("unit passed"), "{first}");
+    assert_eq!(runs(), 1);
+    let key = key_of_the_pass(&fake);
+    let window_ended = |r: &Repo| {
+        let before = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as i64
+            - 11 * 60 * 1000;
+        r.edit_own_pass(&key, |entry| {
+            entry["checked_at"] = json!(before);
+            entry["recorded_at"] = json!(before);
+        });
+    };
+    // The server was last asked 11 minutes ago, past the window: the run asks. The server
+    // answers after 150 ms, past this check's budget for code only this machine has (100 ms and
+    // a twentieth of its time, less what the run spent) and within the second it waits for code
+    // whose pass the server holds.
+    window_ended(&r);
+    fake.delay(Duration::from_millis(150));
+    let seen = fake.requests().len();
+    let said = r.unit(&[IN_THE_RUN, THE_RULE]);
+    assert!(
+        said.contains("unit skipped: this exact code passed") && !said.contains("own pass"),
+        "{said}"
+    );
+    // One lookup, answered and acted on, then the skip's record; COMMAND didn't run.
+    let asked = requests(&fake, seen);
+    assert_eq!(
+        asked.iter().filter(|r| *r == "GET v0/results").count(),
+        1,
+        "{asked:?}"
+    );
+    assert_eq!(asked.first().map(String::as_str), Some("GET v0/results"));
+    assert_eq!(asked.last().map(String::as_str), Some("POST v0/results"));
+    assert_eq!(runs(), 1);
+
+    // With the lookup held, the run says why it waited as long as it did, then runs COMMAND.
+    window_ended(&r);
+    fake.hold_lookups();
+    let seen = fake.requests().len();
+    let said = r.unit(&[IN_THE_RUN, THE_RULE]);
+    assert_eq!(requests(&fake, seen)[0], "GET v0/results", "{said}");
+    assert!(
+        said.contains("unit running: acme didn't answer within ")
+            && said.contains(", as long as a check waits on code this machine passed")
+            && said.contains("unit passed"),
+        "{said}"
+    );
+    assert_eq!(runs(), 2);
+    fake.answer_lookups();
 }

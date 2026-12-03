@@ -1797,6 +1797,26 @@ impl Backend {
         Some(entry.result)
     }
 
+    /// \[ADR 0174\] Whether this machine holds a `trusted` pass of its own of `key`, recorded on
+    /// this server with this credential, whatever its window (C-171): the server took it and has
+    /// said nothing against it, so a lookup finds it there, though it no longer skips unasked.
+    /// Never in CI, nor for a backend that only reads or carries no credential.
+    pub fn passed_here(&self, key: &Digest) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
+            return false;
+        }
+        crate::passes::directory()
+            .and_then(|dir| crate::passes::read(&dir, &key.hex(), &server.base))
+            .is_some_and(|entry| {
+                entry.state == crate::passes::State::Trusted
+                    && entry.result.result == Verdict::Pass
+                    && entry.credential == server.outbox_credential()
+            })
+    }
+
     /// \[ADR 0171\] Asks the server about `key` when this machine has a pass of its own for it
     /// that isn't contested, so that the answer checks it again or contests it (C-171): what the
     /// process a skip leaves behind does.
@@ -1840,15 +1860,23 @@ impl Backend {
     /// \[ADR 0174\] From now on a lookup waits for its answer as long as [`lookup_wait`] says, for
     /// code another machine may or may not have run the check on (`elsewhere`), a check that
     /// took `known` ms when it last ran here and a run that has spent `spent`, and is given up
-    /// then, with no retry (C-174). Called when the lookup starts: what decides the wait is read
-    /// then. [`Self::end_lookup_wait`] undoes it.
-    pub fn wait_for_lookup(&self, elsewhere: Elsewhere, known: Option<u64>, spent: Duration) {
+    /// then, with no retry (C-174); \[ADR 0174\] and whether this machine holds a pass of its own
+    /// of `key` the server took ([`Self::passed_here`]). Called when the lookup starts: what
+    /// decides the wait is read then. [`Self::end_lookup_wait`] undoes it.
+    pub fn wait_for_lookup(
+        &self,
+        key: &Digest,
+        elsewhere: Elsewhere,
+        known: Option<u64>,
+        spent: Duration,
+    ) {
         let Store::Server(server) = &self.store else {
             return;
         };
         let wait = lookup_wait(
             server.in_ci,
             elsewhere,
+            self.passed_here(key),
             known,
             hushrun_ci::var(LOOKUP_WAIT_VARIABLE).ok().as_deref(),
             spent,
@@ -2142,6 +2170,9 @@ pub enum WaitFor {
     NeverRanHere,
     /// The code was pushed: another machine may have passed it.
     Pushed,
+    /// \[ADR 0174\] This machine passed the code, and the server took the pass, past the window
+    /// in which that skips without asking (C-171): the server holds it.
+    PassedHere,
     /// What is left of the check's budget: 100 ms and a twentieth of its time here.
     Budget,
 }
@@ -2153,6 +2184,7 @@ impl WaitFor {
             WaitFor::Variable => "as HUSHRUN_LOOKUP_WAIT_MS says",
             WaitFor::NeverRanHere => "as long as a check this machine never ran waits",
             WaitFor::Pushed => "as long as a check waits on pushed code",
+            WaitFor::PassedHere => "as long as a check waits on code this machine passed",
             WaitFor::Budget => "as long as this check waits on code that isn't pushed",
         }
     }
@@ -2168,12 +2200,15 @@ impl WaitFor {
 /// - else what is left, after the `spent` since the run began and [`AFTER_THE_LOOKUP`], of
 ///   100 ms and a twentieth of `known`, how long the check took when it last ran here, or of
 ///   [`FIRST_LOOKUP_BUDGET`] with no `known`, or of the more of the two when another machine
-///   may have run the check on this code (`elsewhere`); [`LEAST_LOOKUP_WAIT`] at least.
+///   may have run the check on this code (`elsewhere`), or, \[ADR 0174\] as may be,
+///   `passed_here`: this machine holds a trusted pass of its own of the key, past the window in
+///   which it skips without asking (C-171), which the server has; [`LEAST_LOOKUP_WAIT`] at least.
 ///
 /// Never more than the run's budget for its requests (L-4).
 pub fn lookup_wait(
     in_ci: bool,
     elsewhere: Elsewhere,
+    passed_here: bool,
     known: Option<u64>,
     variable: Option<&str>,
     spent: Duration,
@@ -2193,13 +2228,18 @@ pub fn lookup_wait(
             Err(_) => {}
         }
     }
-    let (whole, why) = match (known, elsewhere) {
+    let possible = match (elsewhere, passed_here) {
+        (Elsewhere::Possible, _) => Some(WaitFor::Pushed),
+        (Elsewhere::Unlikely, true) => Some(WaitFor::PassedHere),
+        (Elsewhere::Unlikely, false) => None,
+    };
+    let (whole, why) = match (known, possible) {
         (None, _) => (FIRST_LOOKUP_BUDGET, WaitFor::NeverRanHere),
-        (Some(ms), Elsewhere::Possible) => (
+        (Some(ms), Some(why)) => (
             (Duration::from_millis(100) + Duration::from_millis(ms / 20)).max(FIRST_LOOKUP_BUDGET),
-            WaitFor::Pushed,
+            why,
         ),
-        (Some(ms), Elsewhere::Unlikely) => (
+        (Some(ms), None) => (
             Duration::from_millis(100) + Duration::from_millis(ms / 20),
             WaitFor::Budget,
         ),
@@ -3358,7 +3398,7 @@ mod tests {
         use Elsewhere::{Possible, Unlikely};
         let ms = Duration::from_millis;
         let wait = |elsewhere, known, variable, spent| {
-            lookup_wait(false, elsewhere, known, variable, spent)
+            lookup_wait(false, elsewhere, false, known, variable, spent)
         };
         // Code only this machine has, of a check that took 5 s here: 100 ms and a twentieth,
         // less 30 ms for what follows the lookup.
@@ -3417,6 +3457,24 @@ mod tests {
             wait(Possible, Some(0), None, ms(5000)),
             Some((ms(10), WaitFor::Pushed))
         );
+        // \[ADR 0174\] Code this machine passed, whose pass the server took, past the window in
+        // which that skips unasked: the server holds a pass, as for pushed code.
+        assert_eq!(
+            lookup_wait(false, Unlikely, true, Some(200), None, ms(0)),
+            Some((ms(970), WaitFor::PassedHere))
+        );
+        assert_eq!(
+            lookup_wait(false, Unlikely, true, Some(60_000), None, ms(100)),
+            Some((ms(2970), WaitFor::PassedHere))
+        );
+        assert_eq!(
+            lookup_wait(false, Possible, true, Some(200), None, ms(0)),
+            Some((ms(970), WaitFor::Pushed))
+        );
+        assert_eq!(
+            lookup_wait(false, Unlikely, true, None, None, ms(0)),
+            Some((ms(970), WaitFor::NeverRanHere))
+        );
         // The variable says another length, whatever was spent and wherever the code may have
         // passed; 0 is the budget alone; anything else is no value.
         for elsewhere in [Possible, Unlikely] {
@@ -3451,7 +3509,12 @@ mod tests {
         for elsewhere in [Possible, Unlikely] {
             for known in [None, Some(0), Some(5000)] {
                 for variable in [None, Some("400"), Some("0")] {
-                    assert_eq!(lookup_wait(true, elsewhere, known, variable, ms(0)), None);
+                    for passed_here in [false, true] {
+                        assert_eq!(
+                            lookup_wait(true, elsewhere, passed_here, known, variable, ms(0)),
+                            None
+                        );
+                    }
                 }
             }
         }
