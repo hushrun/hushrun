@@ -21,6 +21,7 @@ use crate::context::{Content, Source};
 use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
+mod checks;
 mod events;
 mod init_edits;
 pub(crate) mod sandbox;
@@ -171,6 +172,12 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
             return finish(app, report);
         }
     };
+    // \[ADR 0175\] A check that never passed on this machine, as this machine remembers it (C-175).
+    checks::check(
+        &mut report,
+        crate::cmd::wrap::repository_of(&content).as_deref(),
+        app.now.millis(),
+    );
     variants(&mut report, &content);
     // A repository that uses `hushrun run` alone needs neither the file nor a server (C-22).
     let policy = events::policy(&mut report, &content);

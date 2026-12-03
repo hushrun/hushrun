@@ -2179,51 +2179,25 @@ pub fn lookup_wait(
     Some((wait, why))
 }
 
-/// \[ADR 0174\] Where this machine keeps how long a check took when it last ran here: one small
-/// file a check, `<cache dir>/durations/<id>`, the id over what names the check but its code.
+/// \[ADR 0174\] Where a hushrun before ADR 0175 kept how long a check took when it last ran here:
+/// one small file a check, `<cache dir>/durations/<id>`, with the id of the check's record. Read
+/// for one release, when the record has nothing; nothing writes it any more.
 fn duration_file(like: &RunResult) -> Option<PathBuf> {
-    let name = format!(
-        "{}\n{}\n{}\n{}\n{}",
-        like.check,
-        like.cwd,
-        like.scope,
-        like.repository.as_deref().unwrap_or_default(),
-        like.command.join("\0")
-    );
     Some(
         crate::context::cache_dir()?
             .join("durations")
-            .join(&Digest::of(name.as_bytes()).hex()[..32]),
+            .join(crate::check_here::Name::of(like).id()),
     )
 }
 
 /// \[ADR 0174\] How long the check of `like` took when it last ran on this machine, in
-/// milliseconds, when it ran here (C-174).
-pub fn known_duration(like: &RunResult) -> Option<u64> {
-    let text = std::fs::read_to_string(duration_file(like)?).ok()?;
-    text.trim().parse().ok()
-}
-
-/// \[ADR 0174\] Keeps how long `ran`'s check took, whole, for its next run's wait (C-174). It
-/// is a figure to budget by, not a result: the last writer's stands, and one that isn't kept
-/// costs the next run the 1 s of a check never seen.
-pub fn remember_duration(ran: &RunResult) {
-    let Some(path) = duration_file(ran) else {
-        return;
-    };
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    let written = std::fs::create_dir_all(dir).and_then(|()| {
-        let temp = crate::outbox::temp_in(dir, "duration");
-        std::fs::write(&temp, format!("{}\n", ran.duration_ms))?;
-        std::fs::rename(&temp, &path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })
-    });
-    if let Err(err) = written {
-        tracing::debug!("how long the check took wasn't kept: {err}");
-    }
+/// milliseconds, when it ran here (C-174): \[ADR 0175\] as its record says at `now` (C-175), else
+/// as `durations/<id>` does.
+pub fn known_duration(like: &RunResult, now: i64) -> Option<u64> {
+    crate::check_here::known_duration(like, now).or_else(|| {
+        let text = std::fs::read_to_string(duration_file(like)?).ok()?;
+        text.trim().parse().ok()
+    })
 }
 
 /// \[ADR 0173\] Whether the files of an outbox entry a run left are still the ones the run

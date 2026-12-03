@@ -142,12 +142,14 @@ pub enum Command {
     /// A check's test files, with `tests: reuse` in hushrun.yaml: turn their reuse on again.
     #[command(subcommand)]
     Tests(TestsCommand),
-    /// Say what a run of a check would do with one of its test files, and why.
+    /// Say why a check ran or would run, or what it would do with one of its test files.
     ///
-    /// For the files on disk now: whether the test file runs or is reused, and why, such as a file
-    /// it read that changed, with the files between them that hushrun saw. From what this machine
-    /// knows: the check's newest run here, its results, and one lookup of the results that count.
-    /// It changes nothing.
+    /// With the check's name alone: why it ran, or would run, on the files on disk now, from what
+    /// this machine remembers of it: the files that changed since it last passed here. With a test
+    /// file, for the files on disk now: whether the test file runs or is reused, and why, such as
+    /// a file it read that changed, with the files between them that hushrun saw. From what this
+    /// machine knows: the check's newest run here, its results, and one lookup of the results that
+    /// count. It changes nothing.
     #[command(after_long_help = WHY_HELP)]
     Why(WhyArgs),
     /// Reuse compiled Rust crates and C and C++ objects between worktrees and runs on this machine.
@@ -338,9 +340,9 @@ pub struct WhyArgs {
 
     /// The test file, from here, or from the repository's root when nothing is at that path from
     /// here; for go test, a package's directory or one of its test files. With `tests.unit: test`,
-    /// one of its tests: `TEST_FILE::TEST`.
+    /// one of its tests: `TEST_FILE::TEST`. Without it, the whole check.
     #[arg(value_name = "TEST_FILE")]
-    pub unit: String,
+    pub unit: Option<String>,
 
     /// With COMMAND, the check's scope [default: the only one].
     #[command(flatten)]
@@ -352,6 +354,10 @@ pub struct WhyArgs {
 }
 
 const WHY_HELP: &str = "Examples:
+  hushrun why test
+      test ran: only README.md changed since it last passed here. Nothing hushrun can read says
+      test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves
+      documentation out
   hushrun why unit tests/test_cart.py
       tests/test_cart.py runs: it read shop/pricing.py, which changed
         tests/test_cart.py imports shop/cart.py imports shop/pricing.py

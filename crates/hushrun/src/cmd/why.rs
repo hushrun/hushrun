@@ -38,15 +38,19 @@ pub fn run(global: &GlobalOpts, args: &WhyArgs) -> CmdResult {
         )
     })?;
     let root = content.vcs.root().to_path_buf();
-    let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
-    // \[C-39\] `UNIT::TEST`: the test file's path from the root, and the test's id as given.
-    let unit = match args.unit.split_once("::") {
-        Some((file, id)) => format!("{}::{id}", from_root(&root, &here, file)),
-        None => from_root(&root, &here, &args.unit),
-    };
     let repository = hushrun_ci::context(&Env::from_process())
         .repository
         .or_else(|| repository_of(&content));
+    // \[ADR 0176\] With the check's name alone, the whole check (C-176).
+    let Some(unit) = args.unit.as_deref() else {
+        return whole(global, check, &content, repository.as_deref());
+    };
+    let here = std::env::current_dir().unwrap_or_else(|_| root.clone());
+    // \[C-39\] `UNIT::TEST`: the test file's path from the root, and the test's id as given.
+    let unit = match unit.split_once("::") {
+        Some((file, id)) => format!("{}::{id}", from_root(&root, &here, file)),
+        None => from_root(&root, &here, unit),
+    };
     let tests = content
         .policy
         .as_ref()
@@ -206,6 +210,234 @@ pub fn run(global: &GlobalOpts, args: &WhyArgs) -> CmdResult {
         &says,
         &notes,
     )
+}
+
+/// \[ADR 0176\] `hushrun why NAME`: why the check ran, or would run, on the files on disk now,
+/// from what this machine remembers of it (C-175) and one `git diff-tree` between the tree its
+/// last pass here was on and the worktree's (C-176). It reads, and writes nothing.
+fn whole(
+    global: &GlobalOpts,
+    check: &hushrun_core::names::CheckName,
+    content: &Content,
+    repository: Option<&str>,
+) -> CmdResult {
+    use crate::check_here::{self, Tense};
+    let now = crate::cmd::wrap::now(global).millis();
+    let mut notes = Vec::new();
+    let in_ci = hushrun_ci::in_ci(&Env::from_process());
+    let records: Vec<check_here::Record> = check_here::directory()
+        .filter(|_| !in_ci)
+        .map(|dir| check_here::all(&dir, repository))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.check == check.as_str() && record.newest(now).is_some())
+        .collect();
+    let newest = records
+        .iter()
+        .max_by_key(|record| record.newest(now).map(|run| run.at));
+    let Some(record) = newest else {
+        let says = if in_ci {
+            format!("{check}: hushrun keeps nothing of a check's runs in CI")
+        } else {
+            format!(
+                "{check}: this machine has no run of it in the last 30 days to say why it runs: `hushrun run {check} -- COMMAND` keeps one"
+            )
+        };
+        return whole_answer(global, check.as_str(), &[], "unknown", &says, &[], None);
+    };
+    if records.len() > 1 {
+        notes.push(format!(
+            "{check} ran here with {} commands: this is its newest, `{}`",
+            records.len(),
+            record.command.join(" ")
+        ));
+    }
+    let key = ScopeName::new(record.scope.clone())
+        .ok()
+        .and_then(|scope| key_now(content, check, record, &scope));
+    let Some((key, scope)) = key else {
+        let says = format!(
+            "{check} runs: hushrun can't read its code now, in scope {}",
+            record.scope
+        );
+        return whole_answer(
+            global,
+            check.as_str(),
+            &record.command,
+            "run",
+            &says,
+            &notes,
+            None,
+        );
+    };
+    let runs: Vec<&check_here::Run> = record.kept(now).collect();
+    let newest = runs.last().copied();
+    let ran_now = newest.is_some_and(|run| run.key == key);
+    // The run to explain: the newest when it was on this code, else the one that would come.
+    let before: &[&check_here::Run] = if ran_now {
+        &runs[..runs.len() - 1]
+    } else {
+        &runs
+    };
+    let tense = if ran_now { Tense::Ran } else { Tense::Runs };
+    let ago = |at: i64| crate::cmd::wrap::ago(now - at);
+    if let Some(pass) = before
+        .iter()
+        .rev()
+        .find(|run| run.key == key && run.verdict == results::Verdict::Pass)
+    {
+        let says = if ran_now {
+            format!(
+                "{check} ran though this exact code passed here {}: a lookup that didn't answer in time, --force, or a job that runs it every time runs it all the same",
+                ago(pass.at)
+            )
+        } else {
+            format!(
+                "{check} skips: this exact code passed here {}",
+                ago(pass.at)
+            )
+        };
+        let decision = if ran_now { "run" } else { "skip" };
+        return whole_answer(
+            global,
+            check.as_str(),
+            &record.command,
+            decision,
+            &says,
+            &notes,
+            None,
+        );
+    }
+    if let Some(run) = newest.filter(|_| ran_now) {
+        notes.push(match run.verdict {
+            results::Verdict::Pass => {
+                format!("it passed here {}, so a run now skips it", ago(run.at))
+            }
+            _ => format!("it failed here on this code {}", ago(run.at)),
+        });
+    }
+    let standing = check_here::standing(Some(record), None, now);
+    if let check_here::Here::NeverPassed { fails, keys, .. } = standing {
+        notes.push(format!(
+            "it has failed here {fails} times on {keys} versions of the code and never passed here"
+        ));
+    }
+    let Some(last) = before
+        .iter()
+        .rev()
+        .find(|run| run.verdict == results::Verdict::Pass)
+    else {
+        let says = if ran_now {
+            format!("{check} ran: it hadn't passed on this machine in the 30 days before")
+        } else {
+            format!("{check} runs: it hasn't passed on this machine in the last 30 days")
+        };
+        return whole_answer(
+            global,
+            check.as_str(),
+            &record.command,
+            "run",
+            &says,
+            &notes,
+            None,
+        );
+    };
+    // One `git diff-tree`, of the files in the scope: none when git can't tell, as when the old
+    // tree was pruned, and the answer says less.
+    let changed = last
+        .tree
+        .as_deref()
+        .zip(content.listing.revision.tree.as_deref())
+        .and_then(|(old, new)| check_here::changed(content.vcs.root(), old, new))
+        .zip(content.scopes.get(scope.as_str()))
+        .map(|(changed, selected)| {
+            changed
+                .into_iter()
+                .filter(|path| content.scopes.contains(selected, path))
+                .collect::<Vec<String>>()
+        });
+    let says = check_here::why_line(
+        check.as_str(),
+        tense,
+        &record.command,
+        changed.as_deref(),
+        &ago(last.at),
+    );
+    whole_answer(
+        global,
+        check.as_str(),
+        &record.command,
+        "run",
+        &says,
+        &notes,
+        changed.as_deref(),
+    )
+}
+
+/// The key a run of `record`'s check would have on the files on disk now, in `scope`, hex, and
+/// the scope.
+fn key_now(
+    content: &Content,
+    check: &hushrun_core::names::CheckName,
+    record: &crate::check_here::Record,
+    scope: &ScopeName,
+) -> Option<(String, ScopeName)> {
+    let selected = content.scopes.get(scope.as_str())?;
+    let digests = hushrun_vcs::digest_scopes(
+        content.vcs.as_ref(),
+        &content.listing,
+        &content.scopes,
+        &[selected],
+        false,
+    )
+    .ok()?;
+    let digest = digests.scopes.first()?.digest;
+    let external = content.external(scope).ok()?;
+    let (key, _) = results::run_key(
+        content.policy.as_ref(),
+        check,
+        &record.command,
+        &record.cwd,
+        scope,
+        &digest,
+        &external,
+    )
+    .ok()?;
+    Some((key.hex(), scope.clone()))
+}
+
+/// Prints `hushrun why NAME`'s answer, as text or as `hushrun.why/v1` with no unit.
+fn whole_answer(
+    global: &GlobalOpts,
+    check: &str,
+    command: &[String],
+    decision: &str,
+    says: &str,
+    notes: &[String],
+    changed: Option<&[String]>,
+) -> CmdResult {
+    match global.format {
+        Format::Json => output::print_json(&json!({
+            "schema": SCHEMA,
+            "check": check,
+            "command": command,
+            "unit": null,
+            "decision": decision,
+            "says": says,
+            "detail": notes,
+            "asFarAsThisMachineKnows": true,
+            "changed": changed,
+        }))
+        .map_err(|e| Failure::new(Exit::Unexpected, e))?,
+        _ => {
+            let mut text = format!("{says}\n");
+            for line in notes {
+                let _ = writeln!(text, "  {line}");
+            }
+            output::print(&text).map_err(|e| Failure::new(Exit::Unexpected, e))?;
+        }
+    }
+    Ok(Exit::Ok)
 }
 
 /// `unit`, as given, from the repository's `root`, `/`-separated (C-37).

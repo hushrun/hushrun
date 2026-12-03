@@ -211,6 +211,10 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
         if let Some(cache) = context::cache_dir() {
             units::store::sweep(&cache, SystemTime::now());
         }
+        // \[ADR 0175\] Records of checks that haven't run here for 30 days (C-175).
+        if let Some(dir) = crate::check_here::directory() {
+            crate::check_here::sweep(&dir);
+        }
     }
     // \[ADR 0067\] The repository's backend, which nobody here signed in to: this machine kept
     // the result, and the person can share it.
@@ -385,7 +389,7 @@ fn skip_or_run(
                     };
                     backend.wait_for_lookup(
                         elsewhere,
-                        results::known_duration(&like),
+                        results::known_duration(&like, now(global).millis()),
                         invoked.elapsed(),
                     );
                     let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
@@ -767,10 +771,9 @@ fn skip_or_run(
         write_outputs(&runner, verdict, None);
         return ExitCode::from(exit);
     };
-    // \[ADR 0174\] How long it took here, for its next run's wait (C-174).
-    let mut ran = like(code, check, command, global);
-    ran.duration_ms = duration_ms;
-    results::remember_duration(&ran);
+    // \[ADR 0175\] What this machine remembers of the check: this run, and \[ADR 0174\] how long
+    // it took, its next run's budget (C-174, C-175). What its last line adds, if anything.
+    let here = keep_here(global, code, check, command, verdict, duration_ms);
     // \[ADR 0060\] A failure here outranks an earlier pass here that nothing recorded (C-22),
     // whatever becomes of its own record.
     if verdict == Verdict::Fail {
@@ -856,6 +859,9 @@ fn skip_or_run(
     {
         tracing::debug!("the step summary wasn't written: {err:#}");
     }
+    // \[C-175\] Every last line from here ends with what this machine remembers of the check,
+    // when it says something: that it has never passed here.
+    let flaky = format!("{flaky}{}", here.unwrap_or_default());
     // \[ADR 0052\] With no credential at all, as in a fork's pull request, a run only reads: that
     // is said once, last.
     if backend.reads_only() {
@@ -1876,6 +1882,9 @@ struct Code {
     /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's: where
     /// another machine may have run the check on them (C-174).
     committed: Option<String>,
+    /// \[ADR 0175\] The git tree these files are, which this machine's record of the check keeps
+    /// with each run, for `hushrun why NAME` (C-175, C-176).
+    tree: Option<String>,
     /// `host/owner/name`, when hushrun.yaml or the `origin` remote says.
     repository: Option<String>,
     /// Whether the files can change under the command: they can in the worktree, not at a
@@ -1960,6 +1969,7 @@ impl Code {
             cwd,
             revision: current.revision,
             committed: current.committed,
+            tree: current.tree,
             repository: current.repository,
             live: args.content.rev.is_none() && args.content.digest.is_none(),
             invoked_by,
@@ -2097,6 +2107,46 @@ impl Code {
 
 /// What names this run's check but its code, as a result of it would: for what this machine
 /// keeps by check (C-173, C-174).
+/// \[ADR 0175\] Adds this run to what this machine remembers of the check, after COMMAND
+/// (C-175): what its last line adds, the first time a fail finds the check never passed here.
+/// Never in CI.
+fn keep_here(
+    global: &GlobalOpts,
+    code: &Code,
+    check: &CheckName,
+    command: &[String],
+    verdict: Verdict,
+    duration_ms: u64,
+) -> Option<String> {
+    if hushrun_ci::in_ci(&Env::from_process()) {
+        return None;
+    }
+    let dir = crate::check_here::directory()?;
+    let at = now(global).millis();
+    let run = crate::check_here::Run {
+        key: code.key.hex(),
+        tree: code.tree.clone(),
+        verdict,
+        at,
+        duration_ms,
+    };
+    let name = crate::check_here::Name::of(&like(code, check, command, global));
+    match crate::check_here::keep(&dir, &name, run.clone(), at) {
+        Ok((before, after)) => crate::check_here::run_note(before.as_ref(), &after, &run, at),
+        Err(err) => {
+            tracing::debug!("this machine's record of {check} wasn't kept: {err}");
+            None
+        }
+    }
+}
+
+/// \[ADR 0175\] `command` as a result keeps it, every word that holds a secret redacted (C-10):
+/// what this machine's record of a check is named by (C-175).
+pub(crate) fn as_kept(command: &[String]) -> Vec<String> {
+    let vars = variables();
+    redacted(command, vars.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+}
+
 fn like(code: &Code, check: &CheckName, command: &[String], global: &GlobalOpts) -> RunResult {
     code.result(
         check,
@@ -2474,6 +2524,8 @@ struct Current {
     revision: Option<String>,
     /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's.
     committed: Option<String>,
+    /// \[ADR 0175\] The git tree of these files.
+    tree: Option<String>,
     repository: Option<String>,
     /// `hushrun.yaml` as this content reads it: the file at `--rev`, `--config`'s or
     /// `--config-ref`'s. It alone says the rule, so a key and what a run must meet can't differ.
@@ -2501,6 +2553,13 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
         root: content.vcs.root().to_path_buf(),
         revision: subject.source.revision,
         committed,
+        // `--digest` names code by its digest alone: no tree's.
+        tree: args
+            .content
+            .digest
+            .is_none()
+            .then_some(subject.source.tree)
+            .flatten(),
         repository,
         policy: content.policy,
     })
@@ -2665,7 +2724,7 @@ fn signaled(_: &ExitStatus) -> bool {
 }
 
 /// How long ago, rounded for people: `just now`, `12s ago`, `4 min ago`, `3 h ago`.
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     match s {
         0..10 => "just now".into(),

@@ -10,6 +10,7 @@
 #![allow(rustdoc::private_intra_doc_links)]
 
 pub mod app;
+pub mod check_here;
 pub mod ci;
 pub mod cli;
 pub mod cmd;

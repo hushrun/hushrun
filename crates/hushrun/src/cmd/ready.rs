@@ -749,8 +749,24 @@ fn runs(
             _ => None,
         };
         let takes = |last: &RunResult| here.is_some() || ci_takes(last, &run.jobs);
+        // \[ADR 0175\] What this machine remembers of the check (C-175).
+        let remembered = remembered(parts, &code.scope, repository.as_deref());
         let (why, state): (String, State) = match (latest.map(|latest| latest.result), &marked) {
             (Ok(Some(last)), _) if last.result == Verdict::Pass && takes(&last) => {
+                // \[C-175\] A pass from elsewhere of code that failed here, and never passed here.
+                if here.is_none()
+                    && let Some(record) = &remembered
+                {
+                    let elsewhere = crate::check_here::Elsewhere {
+                        key: key.hex(),
+                        by: crate::check_here::By::of(&last),
+                    };
+                    let now = crate::cmd::wrap::now(global).millis();
+                    let standing = crate::check_here::standing(Some(record), Some(&elsewhere), now);
+                    report
+                        .notes
+                        .extend(crate::check_here::ready_note(&label, &standing, now));
+                }
                 report.checks.push(Item {
                     recorded_by,
                     reports: last.reports,
@@ -855,6 +871,17 @@ fn runs(
             };
             report.notes.extend(tests_note(&told));
         }
+        // \[C-176\] Why it runs, when only documentation changed since it last passed here.
+        if let Some(record) = &remembered {
+            let now = crate::cmd::wrap::now(global).millis();
+            report.notes.extend(only_documentation(
+                content,
+                &label,
+                record,
+                &code.scope,
+                now,
+            ));
+        }
         report.checks.push(Item {
             check: label,
             state,
@@ -871,6 +898,60 @@ fn runs(
         report.notes.push(local_note(here));
     }
     any
+}
+
+/// \[ADR 0175\] What this machine remembers of the check `parts` runs in `scope` of `repository`
+/// (C-175), never in CI.
+fn remembered(
+    parts: &setup::RunKey,
+    scope: &ScopeName,
+    repository: Option<&str>,
+) -> Option<crate::check_here::Record> {
+    if hushrun_ci::in_ci(&hushrun_ci::Env::from_process()) {
+        return None;
+    }
+    let name = crate::check_here::Name {
+        check: parts.check.to_string(),
+        cwd: parts.cwd.clone(),
+        scope: scope.to_string(),
+        repository: repository.map(str::to_string),
+        command: crate::cmd::wrap::as_kept(&parts.command),
+    };
+    crate::check_here::read(&crate::check_here::directory()?, &name)
+}
+
+/// \[ADR 0176\] `ready`'s note for a check that runs though only documentation in its `scope`
+/// changed since it last passed here, as `record` says, from one `git diff-tree` (C-176): what
+/// `hushrun why NAME` says. Nothing when anything else changed, or git can't tell.
+fn only_documentation(
+    content: &Content,
+    label: &str,
+    record: &crate::check_here::Record,
+    scope: &ScopeName,
+    now: i64,
+) -> Option<String> {
+    let last = record.last_pass(now)?;
+    let new = content.listing.revision.tree.as_deref()?;
+    let changed = crate::check_here::changed(content.vcs.root(), last.tree.as_deref()?, new)?;
+    let selected = content.scopes.get(scope.as_str())?;
+    let changed: Vec<String> = changed
+        .into_iter()
+        .filter(|path| content.scopes.contains(selected, path))
+        .collect();
+    let documentation = !changed.is_empty()
+        && changed
+            .iter()
+            .all(|path| crate::check_here::documentation(path))
+        && !crate::check_here::says_it_reads(&record.command, &changed);
+    documentation.then(|| {
+        crate::check_here::why_line(
+            label,
+            crate::check_here::Tense::Runs,
+            &record.command,
+            Some(&changed),
+            &crate::cmd::wrap::ago(now - last.at),
+        )
+    })
 }
 
 /// \[C-22\] What `ready` knows of a check CI would run, for a plan of its test files.
