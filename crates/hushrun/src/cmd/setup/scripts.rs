@@ -196,6 +196,79 @@ pub fn runs(command: &str) -> Option<Vec<Run>> {
     Some(runs)
 }
 
+/// \[ADR 0179\] A script's `&&` chain, command by command, as it is written: what a `pre` or
+/// `post` script, or a wrapped script once each `hushrun run … --` before its commands is taken
+/// off, gives the script it moves into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chain {
+    /// Each command's text, from its first word to its last, as the script writes them.
+    pub commands: Vec<String>,
+    /// The check its `hushrun run`s name, when one does.
+    pub name: Option<String>,
+    /// The scope its `hushrun run`s give, when one does.
+    pub scope: Option<String>,
+}
+
+/// \[ADR 0179\] `command` as a [`Chain`], each `hushrun run` taken off its command, or why it
+/// can't be joined to another with `&&` and mean the same: an operator other than `&&`, a
+/// comment, or the shell's own `exit`, `cd` or the like, which would change what follows it;
+/// or `hushrun run`s that name different checks or scopes, or that give other options.
+pub fn chain(command: &str) -> Result<Chain, String> {
+    if command.trim().is_empty() {
+        return Err("it is empty".into());
+    }
+    if command.contains('#') {
+        return Err("it holds a #, which may start a comment".into());
+    }
+    let pieces = lex(command, false)?;
+    let mut segments: Vec<Vec<&Word>> = vec![Vec::new()];
+    for piece in &pieces {
+        match piece {
+            Piece::Word(word) => segments.last_mut().expect("one segment").push(word),
+            Piece::Op("&&") => segments.push(Vec::new()),
+            Piece::Op(op) => return Err(operator(op)),
+        }
+    }
+    let mut chain = Chain {
+        commands: Vec::new(),
+        name: None,
+        scope: None,
+    };
+    for words in &segments {
+        let (Some(first), Some(last)) = (words.first(), words.last()) else {
+            return Err("a command of its && chain is empty".into());
+        };
+        if BUILTINS.contains(&first.text.as_str()) {
+            return Err(format!("it uses the shell's {}", first.text));
+        }
+        let mut start = first.span.start;
+        if let Reading::Sure(run) = run_of(words) {
+            for (mine, theirs) in [(&mut chain.name, run.name), (&mut chain.scope, run.scope)] {
+                match (mine.as_ref(), theirs) {
+                    (Some(had), Some(new)) if *had != new => {
+                        return Err("its hushrun runs are separate checks".into());
+                    }
+                    (_, Some(new)) => *mine = Some(new),
+                    (_, None) => {}
+                }
+            }
+            let separator = words
+                .iter()
+                .position(|word| word.text == "--")
+                .expect("a run has --");
+            start = words[separator + 1].span.start;
+        } else if after_hushrun_run(&words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>())
+            .is_some()
+        {
+            return Err("it gives hushrun run an option init can't read".into());
+        }
+        chain
+            .commands
+            .push(command[start..last.span.end].to_string());
+    }
+    Ok(chain)
+}
+
 /// What a command's words say about a `hushrun run`.
 enum Reading {
     NotARun,

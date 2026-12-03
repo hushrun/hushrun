@@ -11,3 +11,7 @@ check (bench S4, 2026-11-30); and the many crates whose README is their docs.
 which nothing init can read names or runs, with the lines of `hushrun.yaml` that would leave them
 out, and writes none of it: init can't see a check that reads files it doesn't name. `README.md`
 stays in: `src/lib.rs` names it.
+
+**Expected after ADR 0181.** init writes it: scope `code` leaves `CHANGELOG.md` and `docs/` out,
+and each line it wraps names `--scope code`. `README.md` still stays in, since `src/lib.rs` names
+it. The plan says which files it leaves out and how to put one back.

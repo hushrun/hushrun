@@ -1020,6 +1020,18 @@ pub struct InitArgs {
     #[arg(long, conflicts_with_all = ["local", "pipeline_flags"])]
     pub bake: bool,
 
+    /// Leave a wrapped script's `pre` and `post` scripts as they are. Without it, init moves them
+    /// into the check (`lint:checked`), since the package manager runs them even when hushrun
+    /// skips the check.
+    #[arg(long, conflicts_with = "pipeline_flags")]
+    pub keep_pre_scripts: bool,
+
+    /// Keep the documentation in the scope its checks run under. Without it, init leaves the
+    /// root's documentation that nothing names out of a repository of one scope, so that a change
+    /// to only the README skips every check.
+    #[arg(long, conflicts_with = "pipeline_flags")]
+    pub keep_docs: bool,
+
     /// The agent clouds your team uses, comma-separated: claude-code, cursor, copilot, codex,
     /// jules, devin, devcontainer, antigravity, or none. init writes their files: hooks that send
     /// what a session passed before it ends, Copilot's setup steps, a dev container's feature, and

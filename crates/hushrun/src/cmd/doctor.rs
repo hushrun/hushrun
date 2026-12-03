@@ -22,6 +22,7 @@ use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
 mod events;
+mod init_edits;
 pub(crate) mod sandbox;
 mod setup_runs;
 mod toolchains;
@@ -173,6 +174,9 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
     variants(&mut report, &content);
     // A repository that uses `hushrun run` alone needs neither the file nor a server (C-22).
     let policy = events::policy(&mut report, &content);
+    // \[ADR 0179\] \[ADR 0181\] What init would change that makes a skip cost less, or happen.
+    init_edits::scripts(&mut report, content.vcs.root());
+    init_edits::scopes(&mut report, content.vcs.root());
     if let (Some(repository), Some(policy)) = (&app.run.repository, policy)
         && !repository.eq_ignore_ascii_case(&policy.repository)
     {

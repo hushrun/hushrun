@@ -15,11 +15,11 @@
   ],
   "edits": [
     {
-      "diff": "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -4,12 +4,20 @@\n jobs:\n   lint:\n     runs-on: ubuntu-latest\n+    permissions:\n+      contents: read\n+      id-token: write\n     steps:\n       - uses: actions/checkout@v5\n-      - run: cargo fmt --all --check\n-      - run: cargo clippy --all-targets -- -D warnings\n+      - uses: hushrun/hushrun/action/setup@v<version>\n+      - run: hushrun run fmt -- cargo fmt --all --check\n+      - run: hushrun run clippy -- cargo clippy --all-targets -- -D warnings\n   test:\n     runs-on: ubuntu-latest\n+    permissions:\n+      contents: read\n+      id-token: write\n     steps:\n       - uses: actions/checkout@v5\n-      - run: cargo test --locked\n+      - uses: hushrun/hushrun/action/setup@v<version>\n+      - run: hushrun run test -- cargo test --locked\n",
+      "diff": "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -4,12 +4,20 @@\n jobs:\n   lint:\n     runs-on: ubuntu-latest\n+    permissions:\n+      contents: read\n+      id-token: write\n     steps:\n       - uses: actions/checkout@v5\n-      - run: cargo fmt --all --check\n-      - run: cargo clippy --all-targets -- -D warnings\n+      - uses: hushrun/hushrun/action/setup@v<version>\n+      - run: hushrun run --scope code fmt -- cargo fmt --all --check\n+      - run: hushrun run --scope code clippy -- cargo clippy --all-targets -- -D warnings\n   test:\n     runs-on: ubuntu-latest\n+    permissions:\n+      contents: read\n+      id-token: write\n     steps:\n       - uses: actions/checkout@v5\n-      - run: cargo test --locked\n+      - uses: hushrun/hushrun/action/setup@v<version>\n+      - run: hushrun run --scope code test -- cargo test --locked\n",
       "path": ".github/workflows/ci.yml"
     },
     {
-      "diff": "--- /dev/null\n+++ b/hushrun.yaml\n@@ -0,0 +1,4 @@\n+# hushrun.yaml: where this repository's events go.\n+version: 1\n+repository: github.com/acme/shop\n+backend: <your org's URL, once you sign in>\n",
+      "diff": "--- /dev/null\n+++ b/hushrun.yaml\n@@ -0,0 +1,15 @@\n+# hushrun.yaml: where this repository's events go.\n+version: 1\n+repository: github.com/acme/shop\n+backend: <your org's URL, once you sign in>\n+\n+# Documentation nothing in the repository names, left out of `code`, so that a change to\n+# only these files skips the checks that run under it. To put a file back, take it out of\n+# `exclude`.\n+scopes:\n+  code:\n+    include:\n+      - \"**\"\n+    exclude:\n+      - \"CHANGELOG.md\"\n+      - \"docs/**\"\n",
       "path": "hushrun.yaml"
     }
   ],
@@ -28,7 +28,7 @@
       "calledBy": [],
       "commands": [
         {
-          "after": "hushrun run fmt -- cargo fmt --all --check",
+          "after": "hushrun run --scope code fmt -- cargo fmt --all --check",
           "before": "cargo fmt --all --check",
           "check": "fmt",
           "ci": "skips",
@@ -40,7 +40,7 @@
           "why": null
         },
         {
-          "after": "hushrun run clippy -- cargo clippy --all-targets -- -D warnings",
+          "after": "hushrun run --scope code clippy -- cargo clippy --all-targets -- -D warnings",
           "before": "cargo clippy --all-targets -- -D warnings",
           "check": "clippy",
           "ci": "skips",
@@ -65,7 +65,7 @@
       "calledBy": [],
       "commands": [
         {
-          "after": "hushrun run test -- cargo test --locked",
+          "after": "hushrun run --scope code test -- cargo test --locked",
           "before": "cargo test --locked",
           "check": "test",
           "ci": "skips",
@@ -91,17 +91,25 @@
     "your org: connects github.com/acme/shop, so that its CI records results with its own ID token",
     "your org: adds github.com/acme/shop to your org's dashboard, unless it is there already",
     "hushrun.yaml: a new file: repository github.com/acme/shop, its URL on hushrun, and the key that verifies hushrun's log",
-    "Nothing init can read names or runs CHANGELOG.md and docs/, but a change to only those runs every check. init doesn't leave them out itself: it can't see a check that reads files it doesn't name, such as a test that reads every file of the repository. If none does, leave them out with this in hushrun.yaml:\n  scopes:\n    code:\n      include: [\"**\"]\n      exclude: [\"CHANGELOG.md\", \"docs/**\"]"
+    "init leaves CHANGELOG.md and docs/ out of scope code, which the wrapped checks run under: nothing in the repository names them, so a change to only those skips the checks. To put a file back, take it out of exclude in hushrun.yaml; hushrun init --keep-docs leaves them in."
   ],
   "repository": "github.com/acme/shop",
   "schema": "hushrun.init-plan/v1",
   "scopes": [
     {
+      "dir": "",
+      "exclude": [
+        "CHANGELOG.md",
+        "docs/**"
+      ],
+      "include": [
+        "**"
+      ],
       "leaveOut": [
         "CHANGELOG.md",
         "docs/**"
       ],
-      "name": "default",
+      "name": "code",
       "why": null
     }
   ],

@@ -46,7 +46,7 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
         "schema": SCHEMA,
         "tool": format!("hushrun {}", env!("CARGO_PKG_VERSION")),
         "repository": look.repository,
-        "scopes": scopes(&look.proposal.layout, &look.leave_out),
+        "scopes": scopes(&look.proposal.layout, &look.docs),
         "scripts": package_scripts(look),
         "jobs": jobs(look, &written),
         "suggestions": suggested(look),
@@ -59,17 +59,39 @@ pub fn document(look: &Look, writes: &Writes) -> Value {
     if let Some(sandbox) = &look.sandbox {
         plan["agentCloud"] = sandbox.json();
     }
+    // \[ADR 0179\] Only a plan with a wrapped script's `pre` or `post` script says so.
+    if !look.pre_scripts.is_empty() {
+        plan["preScripts"] = json!(pre_scripts(look));
+    }
     plan
 }
 
-/// \[ADR 0170\] `leave_out` is the documentation a person could leave out of the one scope.
-fn scopes(layout: &Layout, leave_out: &[String]) -> Value {
-    match layout {
-        Layout::One(why) if !leave_out.is_empty() => {
-            json!([{"name": "default", "why": why, "leaveOut": leave_out}])
+/// \[ADR 0181\] `docs` is what init does with the documentation of the one scope: the scopes it
+/// writes when it leaves it out, `code` and, for the checks that read it, `all`.
+fn scopes(layout: &Layout, docs: &super::docs::OneScope) -> Value {
+    match (layout, docs) {
+        (Layout::One(why), super::docs::OneScope::Write(written)) => {
+            let mut scopes = vec![json!({
+                "name": super::docs::CODE,
+                "why": why,
+                "dir": "",
+                "include": ["**"],
+                "exclude": written.left_out,
+                "leaveOut": written.left_out,
+            })];
+            if !written.readers.is_empty() {
+                scopes.push(json!({
+                    "name": super::docs::ALL,
+                    "why": why,
+                    "dir": "",
+                    "include": ["**"],
+                    "exclude": [],
+                }));
+            }
+            json!(scopes)
         }
-        Layout::One(why) => json!([{"name": "default", "why": why}]),
-        Layout::Projects(projects) => projects
+        (Layout::One(why), _) => json!([{"name": "default", "why": why}]),
+        (Layout::Projects(projects), _) => projects
             .iter()
             .map(|project| {
                 json!({
@@ -82,7 +104,7 @@ fn scopes(layout: &Layout, leave_out: &[String]) -> Value {
                 })
             })
             .collect(),
-        Layout::Declared(dirs) => {
+        (Layout::Declared(dirs), _) => {
             let mut names: Vec<&String> = dirs.values().collect();
             names.sort();
             names.dedup();
@@ -92,6 +114,35 @@ fn scopes(layout: &Layout, leave_out: &[String]) -> Value {
                 .collect()
         }
     }
+}
+
+/// \[ADR 0179\] Each wrapped script's `pre` and `post` scripts: moved into the check, with the
+/// script they move to and what the wrapped script runs then, or left, with why.
+fn pre_scripts(look: &Look) -> Vec<Value> {
+    look.pre_scripts
+        .iter()
+        .map(|(path, found)| {
+            let (into, command, runs, why) = match &found.what {
+                super::pre_scripts::What::Moved {
+                    checked,
+                    command,
+                    script,
+                } => (Some(checked), Some(command), Some(script), None),
+                super::pre_scripts::What::Left(why) => (None, None, None, Some(why)),
+            };
+            json!({
+                "package": path,
+                "script": found.script,
+                "pre": found.pre,
+                "post": found.post,
+                "manager": found.manager,
+                "into": into,
+                "command": command,
+                "runs": runs,
+                "why": why,
+            })
+        })
+        .collect()
 }
 
 /// \[ADR 0050\] The test scripts a person could wrap, each with the line to use: init applies none.
