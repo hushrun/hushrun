@@ -2062,11 +2062,15 @@ impl Backend {
 /// long as the budget allows (L-4).
 pub const LOOKUP_WAIT_VARIABLE: &str = "HUSHRUN_LOOKUP_WAIT_MS";
 
+/// \[ADR 0174\] What a run keeps of its budget for what follows the lookup: starting COMMAND,
+/// keeping the result and leaving.
+pub const AFTER_THE_LOOKUP: Duration = Duration::from_millis(30);
+
 /// \[ADR 0174\] The least a lookup waits, however much of its budget the run has spent.
 pub const LEAST_LOOKUP_WAIT: Duration = Duration::from_millis(10);
 
 /// \[ADR 0174\] How long a run waits for its lookup's answer before it runs COMMAND (C-174):
-/// what is left, after the `spent` since the run began, of 100 ms and a twentieth of how long
+/// what is left, after the `spent` since the run began and [`AFTER_THE_LOOKUP`], of 100 ms and a twentieth of how long
 /// the check took when it last ran here, `known`, or of 1 s for a check this machine never ran;
 /// [`LEAST_LOOKUP_WAIT`] at least. `variable`, what [`LOOKUP_WAIT_VARIABLE`] holds, sets another
 /// length, whatever was spent; `None` is no wait of its own, only the budget's.
@@ -2089,6 +2093,7 @@ pub fn lookup_wait(
     Some(
         whole
             .saturating_sub(spent)
+            .saturating_sub(AFTER_THE_LOOKUP)
             .max(LEAST_LOOKUP_WAIT)
             .min(SERVER_BUDGET),
     )
@@ -3265,12 +3270,13 @@ mod tests {
     fn a_lookup_waits_for_what_is_left_of_the_checks_budget() {
         let ms = Duration::from_millis;
         // A check never run here: a second. One that took 5 s: 100 ms and a twentieth.
-        assert_eq!(lookup_wait(None, None, ms(0)), Some(ms(1000)));
-        assert_eq!(lookup_wait(Some(5000), None, ms(0)), Some(ms(350)));
-        assert_eq!(lookup_wait(Some(0), None, ms(0)), Some(ms(100)));
+        // Less 30 ms for what follows the lookup.
+        assert_eq!(lookup_wait(None, None, ms(0)), Some(ms(970)));
+        assert_eq!(lookup_wait(Some(5000), None, ms(0)), Some(ms(320)));
+        assert_eq!(lookup_wait(Some(0), None, ms(0)), Some(ms(70)));
         // Less what the run already spent, the digest for one, and never under 10 ms.
-        assert_eq!(lookup_wait(Some(5000), None, ms(80)), Some(ms(270)));
-        assert_eq!(lookup_wait(Some(0), None, ms(95)), Some(ms(10)));
+        assert_eq!(lookup_wait(Some(5000), None, ms(80)), Some(ms(240)));
+        assert_eq!(lookup_wait(Some(0), None, ms(65)), Some(ms(10)));
         assert_eq!(lookup_wait(Some(0), None, ms(500)), Some(ms(10)));
         // Never past the run's budget for its requests (L-4).
         assert_eq!(
@@ -3280,8 +3286,8 @@ mod tests {
         // The variable says another length, whatever was spent; 0 is the budget alone.
         assert_eq!(lookup_wait(Some(0), Some("400"), ms(300)), Some(ms(400)));
         assert_eq!(lookup_wait(None, Some("0"), ms(0)), None);
-        assert_eq!(lookup_wait(Some(0), Some("soon"), ms(0)), Some(ms(100)));
-        assert_eq!(lookup_wait(Some(0), Some(""), ms(0)), Some(ms(100)));
+        assert_eq!(lookup_wait(Some(0), Some("soon"), ms(0)), Some(ms(70)));
+        assert_eq!(lookup_wait(Some(0), Some(""), ms(0)), Some(ms(70)));
     }
 
     fn pass(provider: Provider, job: Option<&str>) -> RunResult {

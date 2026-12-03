@@ -19,7 +19,7 @@ the command run plainly. A lookup that takes longer than that can't be waited fo
 
 1. **The wait is what is left of the budget.** 100 ms and a twentieth of how long the check
    took when it last ran on this machine, less the time the run has already spent, on its digest
-   for one; 10 ms at least. A check this machine never ran gets 1 s: nothing says what its 5% is,
+   for one, and 30 ms for what follows the lookup; 10 ms at least. A check this machine never ran gets 1 s: nothing says what its 5% is,
    and a first run that skips saves the most.
 2. **Then COMMAND runs.** The request is given up, with no retry, and the run says so in one
    line. The record goes as it does after any lookup that failed.

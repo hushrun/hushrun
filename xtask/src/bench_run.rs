@@ -244,8 +244,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
                 let (took, said) = wrapped(&binary, &base, cell, &words)?;
                 cell.wrapped.push(took);
                 let skipped = said.contains(" skipped: ");
-                // With no server to ask, nothing skips: the command runs every time.
-                let meant = cell.finds == Finds::Skip && cell.place != Place::Blackhole;
+                // A pass skips wherever results go: one that waits for a server out of reach
+                // answers on this machine (C-143).
+                let meant = cell.finds == Finds::Skip;
                 if skipped == meant {
                     cell.as_meant += 1;
                 }
