@@ -52,6 +52,19 @@ codes, environment variables, event formats, the ledger layout) are listed first
   after a delay and on one that never answers, and fails when a median is over the plain one by
   more than 100 ms and 5%.
 
+### Fixed
+
+- **A `hushrun.yaml` that names no repository skips again**
+  ([ADR 0177](docs/adr/0177-a-hushrun-yaml-that-names-no-repository.md), C-2, C-14). A file
+  with `version` and `checks` alone, as a person or an agent writes one, failed to parse, and
+  every run said `can't tell which code this is (… missing field repository)`. `repository` is now
+  required only with `repository_url`, `deploy`, `artifacts` or `transparency_log`
+  (``repository` is required here``); otherwise the id is the CI provider's, else the origin
+  remote's, as with no file at all. With neither, a run says `running without skipping:
+  hushrun.yaml names no repository and this clone has no origin remote; add repository:
+  <host/owner/name>`. Such a file's `backend:` is read, and `hushrun doctor` says
+  `(from the origin remote)` after the id.
+
 ## [0.23.0] - 2026-12-01
 
 ### Changed
