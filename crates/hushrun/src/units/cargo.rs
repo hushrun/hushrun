@@ -18,6 +18,7 @@
 //!   unit's executable (C-74 to C-76). nextest's archives and partitions by count are refused,
 //!   with why (C-77).
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
@@ -264,7 +265,7 @@ pub fn runner_variables(
     exe: &Path,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Vec<(String, String)>, String> {
     let exe_text = exe
         .to_str()
@@ -311,7 +312,7 @@ fn triples(
     recognized: &Recognized,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<BTreeSet<String>, String> {
     let mut triples: BTreeSet<String> = recognized.targets.iter().cloned().collect();
     if let Some(target) = env("CARGO_BUILD_TARGET").filter(|t| !t.is_empty()) {
@@ -328,7 +329,7 @@ fn rustc(
     recognized: &Recognized,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> (Command, String) {
     match env("RUSTC").filter(|r| !r.is_empty()) {
         Some(rustc) => (super::command::tool(&rustc, cwd, assigned), rustc),
@@ -347,7 +348,7 @@ fn host(
     recognized: &Recognized,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<String, String> {
     let (mut command, rustc) = rustc(recognized, cwd, env, assigned);
     let output = command
@@ -512,7 +513,7 @@ pub fn plan_build(
     cwd: &Path,
     tree: &units::Tree,
     env: &[(OsString, OsString)],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Built, String> {
     // \[ADR 0095\] The build first: the graph `cargo metadata` gives is asked offline, from what
     // the build fetched.
@@ -537,7 +538,7 @@ pub fn plan_build(
 /// ([`run_stand_in`]). The plan and the reading after COMMAND make it alike ([`Keying::new`]).
 struct Keying<'a> {
     roots: Option<&'a hushrun_build::roots::Roots>,
-    assigned: &'a [(String, String)],
+    assigned: &'a [Edit],
     tree: Option<&'a units::Tree>,
     /// Each run's folder as [`Keying::text`] has it with the roots replaced, longest first, and
     /// its stand-in.
@@ -547,7 +548,7 @@ struct Keying<'a> {
 impl<'a> Keying<'a> {
     fn new(
         roots: Option<&'a hushrun_build::roots::Roots>,
-        assigned: &'a [(String, String)],
+        assigned: &'a [Edit],
         tree: Option<&'a units::Tree>,
         scripts: &[ScriptRun],
     ) -> Keying<'a> {
@@ -865,7 +866,7 @@ pub fn observe(
     cwd: &Path,
     tree: &units::Tree,
     command_passed: bool,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Observed, String> {
     let invocations: Vec<&Invocation> = files
         .iter()
@@ -1007,7 +1008,7 @@ pub struct Listed {
 pub fn listed_tests(
     recognized: &Recognized,
     binaries: &[(String, PathBuf, PathBuf)],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Listed {
     let started = Instant::now();
     let next = std::sync::Mutex::new(binaries.iter());
@@ -1063,7 +1064,7 @@ type ListOf = Result<BTreeSet<String>, String>;
 
 /// \[ADR 0162\] The tests the test binary `exe` lists in `dir`, less its ignored ones when
 /// `drop_ignored`.
-fn list_of(exe: &Path, dir: &Path, drop_ignored: bool, assigned: &[(String, String)]) -> ListOf {
+fn list_of(exe: &Path, dir: &Path, drop_ignored: bool, assigned: &[Edit]) -> ListOf {
     let mut tests = list_once(exe, dir, &["--list", "--format", "terse"], assigned)?;
     if drop_ignored {
         let ignored = list_once(
@@ -1083,7 +1084,7 @@ fn list_once(
     exe: &Path,
     dir: &Path,
     args: &[&str],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<BTreeSet<String>, String> {
     use std::io::Read as _;
     let mut command = super::command::tool(exe, dir, assigned);
@@ -1103,12 +1104,7 @@ fn list_once(
             "LD_LIBRARY_PATH"
         };
         let mut paths = vec![deps.to_path_buf()];
-        let had = assigned
-            .iter()
-            .rev()
-            .find(|(name, _)| name == var)
-            .map(|(_, value)| OsString::from(value))
-            .or_else(|| std::env::var_os(var));
+        let had = super::command::variable_os(assigned, var);
         paths.extend(had.iter().flat_map(std::env::split_paths));
         if let Ok(joined) = std::env::join_paths(paths) {
             command.env(var, joined);
@@ -1787,11 +1783,7 @@ fn ended(
 /// (`--filter-platform`), so it needs no package only another platform does: what the build
 /// fetched is all it reads. When that fails, at once, `--no-deps` resolves nothing and reads no
 /// network either, and every library outside the workspace counts for every binary.
-fn metadata(
-    recognized: &Recognized,
-    cwd: &Path,
-    assigned: &[(String, String)],
-) -> Result<Metadata, String> {
+fn metadata(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Result<Metadata, String> {
     // \[ADR 0095\] With the dependency graph, resolved with COMMAND's features, so that each
     // binary's crates outside the workspace are known; without it when that fails, and then every
     // such crate of the build counts for every binary.
@@ -1805,7 +1797,7 @@ fn metadata(
 fn metadata_of(
     recognized: &Recognized,
     cwd: &Path,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
     platforms: Option<&BTreeSet<String>>,
 ) -> Result<Metadata, String> {
     let resolve = platforms.is_some();
@@ -1859,7 +1851,7 @@ fn metadata_of(
 
 /// \[C-32\] A `cargo` command hushrun asks, as COMMAND's `cargo` will run: in `cwd`, with COMMAND's
 /// own `env NAME=value` assignments (`assigned`), and none of hushrun's own variables.
-fn cargo(recognized: &Recognized, cwd: &Path, assigned: &[(String, String)]) -> Command {
+fn cargo(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Command {
     let mut command = super::command::tool(&recognized.cargo, cwd, assigned);
     if let Some(tc) = &recognized.toolchain {
         command.arg(format!("+{tc}"));
@@ -1876,7 +1868,7 @@ fn build(
     cwd: &Path,
     plan: bool,
     env: &[(OsString, OsString)],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Compiled, String> {
     let mut command = cargo(recognized, cwd, assigned);
     command.envs(env.iter().map(|(name, value)| (name, value)));
@@ -2075,7 +2067,7 @@ fn checkout_roots(
     root: &Path,
     cwd: &Path,
     metadata: &Metadata,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Option<hushrun_build::roots::Roots> {
     let var = |name: &str| super::command::variable(assigned, name);
     let toolchain = sysroot(recognized, cwd, &var, assigned);
@@ -2127,7 +2119,7 @@ fn sysroot(
     recognized: &Recognized,
     cwd: &Path,
     var: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Option<String> {
     let (mut command, _) = rustc(recognized, cwd, var, assigned);
     let output = command
@@ -2755,12 +2747,12 @@ mod tests {
                     out_dir: PathBuf::from(run["outDir"].as_str().unwrap()),
                 })
                 .collect();
-            let assigned: Vec<(String, String)> = build
+            let assigned: Vec<Edit> = build
                 .and_then(|b| b.get("values"))
                 .and_then(serde_json::Value::as_object)
                 .into_iter()
                 .flatten()
-                .map(|(n, v)| (n.clone(), v.as_str().unwrap().to_string()))
+                .map(|(n, v)| Edit::Set(n.clone(), v.as_str().unwrap().to_string()))
                 .collect();
             let keying = Keying::new(Some(&roots), &assigned, None, &runs);
             let entries: Vec<(String, Option<String>)> = keyed_env(
@@ -2800,7 +2792,7 @@ mod tests {
             for run in build["runs"].as_array().unwrap() {
                 let output = hushrun_build::script::parse(run["output"].as_str().unwrap());
                 for name in &output.rerun_if_env_changed {
-                    if !assigned.iter().any(|(n, _)| n == name) {
+                    if !assigned.iter().any(|e| e.name() == name) {
                         assert!(std::env::var_os(name).is_none(), "{name} is set here");
                     }
                 }
@@ -3156,9 +3148,9 @@ mod tests {
         };
         let (laptop, ci) = (checkout("/home/dev/shop"), checkout("/builds/ci/shop"));
         let entry = |roots: &hushrun_build::roots::Roots, assigned: &[(&str, &str)]| {
-            let assigned: Vec<(String, String)> = assigned
+            let assigned: Vec<Edit> = assigned
                 .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .map(|(n, v)| Edit::Set(n.to_string(), v.to_string()))
                 .collect();
             script_entry(
                 Path::new("/o"),

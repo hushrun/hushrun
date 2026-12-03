@@ -2,7 +2,7 @@
 //! ([`super::adapter::RECOGNIZED`]).
 
 use std::borrow::Cow;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
@@ -34,64 +34,300 @@ fn program_name_on(word: &str, folds: bool) -> Cow<'_, str> {
     }
 }
 
-/// COMMAND after `env NAME=value …`, which starts what follows with those variables added: what
-/// recognizers read. COMMAND itself when it doesn't start so, or when `env` has an option of its
-/// own (`-i`, `-u`, `-S`, `--`…), which can change what reaches the command, hushrun's variables
-/// included. Only recognizing reads it: a unit's key holds COMMAND as written (C-31).
-pub fn without_env(command: &[String]) -> &[String] {
-    let Some(first) = command.first() else {
-        return command;
+/// \[C-32, ADR 0178\] One change a launcher before COMMAND's program makes to that program's
+/// environment: `env NAME=value` sets, `env -u NAME` unsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    Set(String, String),
+    Unset(String),
+}
+
+impl Edit {
+    /// The variable it changes.
+    pub fn name(&self) -> &str {
+        match self {
+            Edit::Set(name, _) | Edit::Unset(name) => name,
+        }
+    }
+}
+
+/// \[C-32, ADR 0178\] What COMMAND starts, read through the launchers before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch<'a> {
+    /// The words of the program the launchers start (COMMAND itself when it starts with none), and
+    /// the changes they make to its environment, in the order they make them.
+    Starts {
+        program: &'a [String],
+        edits: Vec<Edit>,
+    },
+    /// A launcher whose effect on the program, or on what hushrun gives it, hushrun can't tell:
+    /// why, as the run says it after `test files aren't observed: `.
+    Opaque(String),
+}
+
+/// \[C-32, ADR 0178\] The one reading of the launchers before COMMAND's program, which every
+/// recognizer, every tool an adapter starts and every key that holds a variable go by: `env`
+/// with `NAME=value`, `-u NAME`, `--unset=NAME` and `--`; `nice`, `time`, `timeout DURATION`,
+/// `nohup`, `stdbuf`, `command` and `exec`, each with the options that only say how it starts
+/// the program; and any of them before another. Opaque for `env -i` (which clears what hushrun
+/// gives), `env -S`, `env -C`, and any option hushrun doesn't know. A launcher with no program
+/// after it starts none: it is COMMAND's program itself. Only recognizing and the environment
+/// read it: a unit's key holds COMMAND as written (C-31).
+pub fn launch(command: &[String]) -> Launch<'_> {
+    let mut program = command;
+    let mut edits = Vec::new();
+    loop {
+        match peel(program) {
+            Peeled::Not => break,
+            Peeled::Opaque(why) => return Launch::Opaque(why),
+            Peeled::Starts(at, more) => {
+                program = &program[at..];
+                edits.extend(more);
+            }
+        }
+    }
+    Launch::Starts { program, edits }
+}
+
+/// What one launcher at the start of `words` came to.
+enum Peeled {
+    /// `words` doesn't start with a launcher that starts a program.
+    Not,
+    /// The program starts at this word, with these changes to its environment.
+    Starts(usize, Vec<Edit>),
+    Opaque(String),
+}
+
+/// \[ADR 0178\] An option of a launcher other than `env`: one that takes no value, or one that
+/// takes the next word, or `=value`, or the rest of its own word when it is one letter.
+struct Opts {
+    flags: &'static [&'static str],
+    valued: &'static [&'static str],
+}
+
+impl Opts {
+    /// How many words the option at `words[0]` takes, itself included; `None` for one it doesn't
+    /// know.
+    fn width(&self, words: &[String]) -> Option<usize> {
+        let word = words[0].as_str();
+        if self.flags.contains(&word) {
+            return Some(1);
+        }
+        if self.valued.contains(&word) {
+            return (words.len() > 1).then_some(2);
+        }
+        let named = word.split_once('=').map(|(name, _)| name);
+        if named.is_some_and(|name| name.starts_with("--") && self.valued.contains(&name)) {
+            return Some(1);
+        }
+        // `-n10`, `-oL`: a one-letter option with its value in the same word.
+        let short = word.get(..2)?;
+        (!word.starts_with("--") && word.len() > 2 && self.valued.contains(&short)).then_some(1)
+    }
+}
+
+/// The options of each launcher but `env` that only say how it starts its program.
+fn options_of(name: &str) -> Option<Opts> {
+    Some(match name {
+        "nice" => Opts {
+            flags: &[],
+            valued: &["-n", "--adjustment"],
+        },
+        "time" => Opts {
+            flags: &[
+                "-p",
+                "-l",
+                "-h",
+                "-a",
+                "-v",
+                "-q",
+                "--portability",
+                "--verbose",
+                "--quiet",
+                "--append",
+            ],
+            valued: &["-f", "-o", "--format", "--output"],
+        },
+        "timeout" => Opts {
+            flags: &[
+                "-v",
+                "-f",
+                "-p",
+                "--verbose",
+                "--foreground",
+                "--preserve-status",
+            ],
+            valued: &["-s", "-k", "--signal", "--kill-after"],
+        },
+        "stdbuf" => Opts {
+            flags: &[],
+            valued: &["-i", "-o", "-e", "--input", "--output", "--error"],
+        },
+        "nohup" | "command" | "exec" => Opts {
+            flags: &[],
+            valued: &[],
+        },
+        _ => return None,
+    })
+}
+
+/// \[ADR 0178\] The launcher at the start of `words`, if it is one and starts a program.
+fn peel(words: &[String]) -> Peeled {
+    let Some(first) = words.first() else {
+        return Peeled::Not;
     };
-    if program_name(first) != "env" {
-        return command;
+    let name = program_name(first);
+    if name == "env" {
+        return peel_env(words);
     }
-    let rest = &command[1..];
-    let at = rest
-        .iter()
-        .position(|w| !(w.contains('=') && !w.starts_with('-') && !w.starts_with('=')))
-        .unwrap_or(rest.len());
-    match rest.get(at) {
-        Some(next) if !next.starts_with('-') => &rest[at..],
-        _ => command,
+    let Some(opts) = options_of(&name) else {
+        return Peeled::Not;
+    };
+    let mut at = 1;
+    while let Some(word) = words.get(at) {
+        if word == "--" {
+            at += 1;
+            break;
+        }
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        // `nice -10`: the old form of `-n 10`.
+        if name == "nice" && word[1..].bytes().all(|b| b.is_ascii_digit()) && word.len() > 1 {
+            at += 1;
+            continue;
+        }
+        match opts.width(&words[at..]) {
+            Some(width) => at += width,
+            None => {
+                return Peeled::Opaque(format!(
+                    "hushrun doesn't know what {name}'s {word} does to the test runner it starts"
+                ));
+            }
+        }
+    }
+    // `timeout`'s duration comes before its program.
+    if name == "timeout" {
+        at += 1;
+    }
+    match words.get(at) {
+        Some(_) => Peeled::Starts(at, Vec::new()),
+        None => Peeled::Not,
     }
 }
 
-/// \[C-32\] The `NAME=value` assignments COMMAND makes with `env NAME=value …` before the program
-/// [`without_env`] reads through, in order: what that program's environment has beside hushrun's.
-/// None when COMMAND doesn't start so.
-pub fn assignments(command: &[String]) -> Vec<(String, String)> {
-    let after = without_env(command);
-    if after.len() == command.len() {
-        return Vec::new();
+/// \[ADR 0178\] `env`'s options, then its assignments, then the program.
+fn peel_env(words: &[String]) -> Peeled {
+    let mut edits = Vec::new();
+    let mut at = 1;
+    while let Some(word) = words.get(at).map(String::as_str) {
+        if word == "--" {
+            at += 1;
+            break;
+        }
+        if !word.starts_with('-') {
+            break;
+        }
+        let unset = match word {
+            "-u" | "--unset" => {
+                at += 1;
+                words.get(at).cloned()
+            }
+            _ => word
+                .strip_prefix("--unset=")
+                .or_else(|| word.strip_prefix("-u").filter(|_| !word.starts_with("--")))
+                .map(str::to_string),
+        };
+        if let Some(name) = unset {
+            if name.is_empty() {
+                return Peeled::Opaque("env -u names no variable".into());
+            }
+            edits.push(Edit::Unset(name));
+            at += 1;
+            continue;
+        }
+        let why = match word {
+            "-i" | "-" | "--ignore-environment" => {
+                "env -i clears what hushrun gives the test runner; start it without -i".to_string()
+            }
+            _ if word.starts_with("-S") || word.starts_with("--split-string") => {
+                "env -S splits its own words, which hushrun doesn't read; give them as words of COMMAND".to_string()
+            }
+            _ if word.starts_with("-C") || word.starts_with("--chdir") => {
+                "env -C starts the test runner in another directory than COMMAND's".to_string()
+            }
+            _ => format!("hushrun doesn't know what env's {word} does to the test runner it starts"),
+        };
+        return Peeled::Opaque(why);
     }
-    command[1..command.len() - after.len()]
-        .iter()
-        .filter_map(|word| word.split_once('='))
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect()
+    while let Some((name, value)) = words
+        .get(at)
+        .filter(|w| !w.starts_with('-') && !w.starts_with('='))
+        .and_then(|w| w.split_once('='))
+    {
+        edits.push(Edit::Set(name.to_string(), value.to_string()));
+        at += 1;
+    }
+    match words.get(at) {
+        None => Peeled::Not,
+        // `env A=1 -u B go`: env starts a program named `-u`.
+        Some(word) if word.starts_with('-') => Peeled::Opaque(format!(
+            "env starts a program named {word}: put env's options before its assignments"
+        )),
+        Some(_) => Peeled::Starts(at, edits),
+    }
 }
 
-/// \[C-32\] A variable as COMMAND's environment has it: COMMAND's last assignment of it
-/// (`assigned`, [`assignments`]) over hushrun's environment, as text (lossy where it isn't UTF-8);
-/// `None` when unset. \[ADR 0095, 0096\] Every key that holds a variable's value looks it up so.
-pub fn variable(assigned: &[(String, String)], name: &str) -> Option<String> {
-    assigned
-        .iter()
-        .rev()
-        .find(|(n, _)| n == name)
-        .map(|(_, value)| value.clone())
-        .or_else(|| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+/// COMMAND's program, read through its launchers ([`launch`]): what recognizers read. COMMAND
+/// itself when a launcher is opaque, which [`super::adapter::choose_kept`] says why of.
+pub fn without_env(command: &[String]) -> &[String] {
+    match launch(command) {
+        Launch::Starts { program, .. } => program,
+        Launch::Opaque(_) => command,
+    }
+}
+
+/// \[C-32\] The changes COMMAND's launchers make to its program's environment, in order
+/// ([`launch`]): what that program's environment has beside hushrun's. None when COMMAND starts
+/// with no launcher, or with one that is opaque.
+pub fn assignments(command: &[String]) -> Vec<Edit> {
+    match launch(command) {
+        Launch::Starts { edits, .. } => edits,
+        Launch::Opaque(_) => Vec::new(),
+    }
+}
+
+/// \[C-32\] A variable as COMMAND's environment has it: the last change COMMAND's launchers make
+/// to it (`assigned`, [`assignments`]), set or unset, over hushrun's environment; `None` when
+/// unset. The one lookup every adapter and key makes of COMMAND's environment.
+pub fn variable_os(assigned: &[Edit], name: &str) -> Option<OsString> {
+    match assigned.iter().rev().find(|edit| edit.name() == name) {
+        Some(Edit::Set(_, value)) => Some(OsString::from(value)),
+        Some(Edit::Unset(_)) => None,
+        None => std::env::var_os(name),
+    }
+}
+
+/// \[C-32\] [`variable_os`] as text (lossy where it isn't UTF-8). \[ADR 0095, 0096\] Every key
+/// that holds a variable's value looks it up so.
+pub fn variable(assigned: &[Edit], name: &str) -> Option<String> {
+    variable_os(assigned, name).map(|v| v.to_string_lossy().into_owned())
 }
 
 /// \[C-32\] The one way an adapter starts a tool of its own for COMMAND (Cargo's plan build and
 /// `cargo metadata`, `go env` and `go list`, `swift package describe`, CTest's listing): `program`
-/// in `cwd`, with COMMAND's own assignments (`assigned`, [`assignments`]) over hushrun's
-/// environment, as COMMAND's program will have them, and without hushrun's `HUSHRUN_UNITS`. The
-/// caller adds the tool's arguments and what else it needs.
-pub fn tool(program: impl AsRef<OsStr>, cwd: &Path, assigned: &[(String, String)]) -> Command {
+/// in `cwd`, with the changes COMMAND's launchers make (`assigned`, [`assignments`]) over
+/// hushrun's environment, in order, as COMMAND's program will have them, and without hushrun's
+/// `HUSHRUN_UNITS`. The caller adds the tool's arguments and what else it needs.
+pub fn tool(program: impl AsRef<OsStr>, cwd: &Path, assigned: &[Edit]) -> Command {
     let mut command = Command::new(program);
     command.current_dir(cwd);
-    command.envs(assigned.iter().map(|(name, value)| (name, value)));
+    for edit in assigned {
+        match edit {
+            Edit::Set(name, value) => command.env(name, value),
+            Edit::Unset(name) => command.env_remove(name),
+        };
+    }
     command.env_remove(super::runner::UNITS_VAR);
     command
 }
@@ -254,8 +490,8 @@ mod tests {
         assert_eq!(
             assigned,
             [
-                ("GOARCH".to_string(), "386".to_string()),
-                ("GOFLAGS".to_string(), "-tags=x".to_string())
+                Edit::Set("GOARCH".to_string(), "386".to_string()),
+                Edit::Set("GOFLAGS".to_string(), "-tags=x".to_string())
             ]
         );
         assert!(assignments(&words("go test")).is_empty());
@@ -275,8 +511,9 @@ mod tests {
         assert_eq!(tool.get_current_dir(), Some(Path::new("/r")));
     }
 
+    // covers: C-32
     #[test]
-    fn env_with_variables_is_read_through_and_env_with_options_is_not() {
+    fn env_and_the_launchers_are_read_through_and_an_opaque_one_is_not() {
         let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(without_env(&words("env A=1 B= go test")), words("go test"));
         assert_eq!(
@@ -284,14 +521,110 @@ mod tests {
             words("go test")
         );
         assert_eq!(without_env(&words("go test")), words("go test"));
-        for kept in [
-            "env -i go test",
-            "env A=1 -u B go test",
-            "env A=1",
-            "env",
-            "env -- go",
+        // \[ADR 0178\] `env -u`, `--unset=`, `--`, and the launchers that only say how they
+        // start their program, alone or one before another.
+        for (through, program) in [
+            ("env -u RUST_BACKTRACE cargo test", "cargo test"),
+            ("env -uA --unset=B --unset C -- cargo test", "cargo test"),
+            ("env -u A B=1 cargo test", "cargo test"),
+            ("env -- go", "go"),
+            ("nice -n 10 cargo test", "cargo test"),
+            ("nice -5 cargo test", "cargo test"),
+            ("nice --adjustment=5 cargo test", "cargo test"),
+            ("/usr/bin/time -p cargo test", "cargo test"),
+            ("time -o out.txt -f %e go test ./...", "go test ./..."),
+            ("timeout 10m cargo test", "cargo test"),
+            (
+                "timeout -k 5s --signal=TERM --preserve-status 1h pytest",
+                "pytest",
+            ),
+            ("timeout -- 30 pytest -x", "pytest -x"),
+            ("nohup cargo test", "cargo test"),
+            ("stdbuf -oL -e 0 --input=L pytest", "pytest"),
+            ("command cargo test", "cargo test"),
+            ("exec -- cargo test", "cargo test"),
+            (
+                "env -u CI nice -n 5 timeout 600 nohup cargo nextest run",
+                "cargo nextest run",
+            ),
         ] {
-            assert_eq!(without_env(&words(kept)), words(kept), "{kept}");
+            assert_eq!(without_env(&words(through)), words(program), "{through}");
         }
+        // A launcher with no program after it starts none: it is COMMAND's program.
+        for kept in ["env A=1", "env", "env -u A", "nice", "timeout 5", "nohup"] {
+            assert_eq!(without_env(&words(kept)), words(kept), "{kept}");
+            assert!(
+                matches!(launch(&words(kept)), Launch::Starts { .. }),
+                "{kept}"
+            );
+        }
+        // Opaque: what it does to the program, or to hushrun's variables, can't be told.
+        for (opaque, why) in [
+            (
+                "env -i go test",
+                "env -i clears what hushrun gives the test runner",
+            ),
+            ("env - go test", "env -i clears"),
+            ("env --ignore-environment go test", "env -i clears"),
+            ("env -S 'cargo test'", "env -S splits"),
+            ("env -C sub cargo test", "env -C starts"),
+            ("env --chdir=sub cargo test", "env -C starts"),
+            ("env -v cargo test", "env's -v"),
+            ("env A=1 -u B go test", "a program named -u"),
+            ("nice -x cargo test", "nice's -x"),
+            ("command -v cargo", "command's -v"),
+            ("command -p cargo test", "command's -p"),
+            ("exec -c cargo test", "exec's -c"),
+            ("env -u A timeout --bogus 5 cargo test", "timeout's --bogus"),
+        ] {
+            assert_eq!(without_env(&words(opaque)), words(opaque), "{opaque}");
+            match launch(&words(opaque)) {
+                Launch::Opaque(said) => assert!(said.contains(why), "{opaque}: {said}"),
+                other => panic!("{opaque}: {other:?}"),
+            }
+        }
+    }
+
+    // covers: C-32
+    #[test]
+    fn a_variable_a_launcher_unsets_is_unset_for_every_tool_and_key() {
+        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+        // A variable this process surely has.
+        let had = "PATH";
+        assert!(std::env::var_os(had).is_some());
+        let command = words(&format!(
+            "env -u {had} A=1 nice env --unset=B A=2 cargo test"
+        ));
+        let edits = assignments(&command);
+        assert_eq!(
+            edits,
+            [
+                Edit::Unset(had.to_string()),
+                Edit::Set("A".into(), "1".into()),
+                Edit::Unset("B".into()),
+                Edit::Set("A".into(), "2".into()),
+            ]
+        );
+        // Every key that holds a variable reads it as COMMAND's program has it.
+        assert_eq!(variable(&edits, had), None);
+        assert_eq!(variable(&edits, "A").as_deref(), Some("2"));
+        assert_eq!(variable(&edits, "B"), None);
+        // Set again after an unset, it is set.
+        let again = [Edit::Unset("A".into()), Edit::Set("A".into(), "3".into())];
+        assert_eq!(variable(&again, "A").as_deref(), Some("3"));
+        // And every tool an adapter starts runs without it.
+        let tool = tool("cargo", Path::new("/r"), &edits);
+        let envs: Vec<(String, Option<String>)> = tool
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(had.into(), None)), "{envs:?}");
+        assert!(envs.contains(&("A".into(), Some("2".into()))), "{envs:?}");
+        assert!(envs.contains(&("B".into(), None)), "{envs:?}");
     }
 }

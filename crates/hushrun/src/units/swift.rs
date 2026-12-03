@@ -22,6 +22,7 @@
 //!   list, which the map keeps as its list of what the runner listed, only saves that second run
 //!   ([`leaves_nothing_out`]); with none, the plan leaves out as it plans.
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -94,7 +95,7 @@ impl Swift {
         root: &Path,
         tree: &Tree,
         cwd: &Path,
-        assigned: &[(String, String)],
+        assigned: &[Edit],
     ) -> Result<Arc<Graph>, String> {
         let key = Digest::of(
             format!("{}\0{}", package.display(), tree.digest(tree.paths()).hex()).as_bytes(),

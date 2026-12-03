@@ -22,6 +22,7 @@ pub mod graph;
 mod pbxproj;
 mod results;
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -272,7 +273,7 @@ fn graph_for(
     root: &Path,
     tree: &Tree,
     cwd: &Path,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<(Graph, BTreeMap<String, PlannedUnit>), String> {
     let mut out = Graph::default();
     let mut planned = BTreeMap::new();
@@ -339,7 +340,7 @@ impl Recognized {
         root: &Path,
         tree: &Tree,
         cwd: &Path,
-        assigned: &[(String, String)],
+        assigned: &[Edit],
         files_only: bool,
     ) -> Result<(Graph, BTreeMap<String, PlannedUnit>), String> {
         let parsed = self.direct.as_deref().map(parse).unwrap_or_default();

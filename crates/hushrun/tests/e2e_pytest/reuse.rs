@@ -898,6 +898,15 @@ fn the_pre_push_hook_says_how_many_test_files_a_run_would_run() {
 fn a_check_where_no_pytest_ever_reported_says_nothing_of_test_files() {
     // A check whose COMMAND hushrun doesn't recognize gets the pytest adapter, which does nothing
     // where pytest never starts: its plan and ready count no file that only looks like a test.
+    // \[ADR 0178\] The run says once that hushrun doesn't know the runner, and nothing more.
+    let unknown = "hushrun: unit: test files weren't observed: hushrun doesn't know the test runner git starts, so tests: reuse reuses nothing here\n";
+    let said_only = |stderr: &str| {
+        assert_eq!(stderr.matches(unknown).count(), 1, "{stderr}");
+        assert!(
+            !stderr.replace(unknown, "").contains("test file"),
+            "{stderr}"
+        );
+    };
     let script = "hushrun run unit -- git --version";
     let mut files = shop("reuse");
     files.push((
@@ -909,11 +918,11 @@ fn a_check_where_no_pytest_ever_reported_says_nothing_of_test_files() {
     let r = repo_of(&files);
     let ran = r.run(&["run", "unit", "--", "git", "--version"], &[]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(!ran.stderr.contains("test file"), "{}", ran.stderr);
+    said_only(&ran.stderr);
     r.write("app/greet.py", "def hello():\n    return 'hi'  # changed\n");
     git::commit_all(&r.repo, "greet");
     let ran = r.run(&["run", "unit", "--", "git", "--version"], &[]);
-    assert!(!ran.stderr.contains("test file"), "{}", ran.stderr);
+    said_only(&ran.stderr);
     r.write("app/greet.py", "def hello():\n    return 'hi'  # again\n");
     git::commit_all(&r.repo, "greet again");
     let ready = r.run(&["ready"], &[]);

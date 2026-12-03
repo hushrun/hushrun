@@ -101,6 +101,64 @@ fn with_tests_off_command_gets_nothing_new() {
 // covers: C-32
 #[cfg(unix)]
 #[test]
+fn a_test_runner_hushrun_doesnt_know_is_said_and_env_i_says_why_nothing_loads() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let yaml =
+        "version: 1\nrepository: example.com/acme/shop\nchecks:\n  unit:\n    tests: reuse\n";
+    let r = repo_of(&[
+        ("src/a.txt", "a\n"),
+        ("hushrun.yaml", yaml),
+        ("run-tests", "#!/bin/sh\necho ran\n"),
+    ]);
+    let script = r.repo.join("run-tests");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // \[ADR 0178\] A script no adapter knows, behind a launcher hushrun reads through: pytest's
+    // adapter takes it, sees nothing, and the store never held the check, so the run says so,
+    // once, instead of nothing.
+    let unknown = "hushrun: unit: test files weren't observed: hushrun doesn't know the test runner ./run-tests starts, so tests: reuse reuses nothing here";
+    let ran = r.run(
+        &["run", "unit", "--", "nice", "-n", "1", "./run-tests"],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches(unknown).count(), 1, "{}", ran.stderr);
+    // `env -i` clears what hushrun gives COMMAND: no adapter loads, and the run says why.
+    let ran = r.run(&["run", "unit", "--", "env", "-i", "./run-tests"], &[]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "hushrun: unit: test files aren't observed: env -i clears what hushrun gives the test runner; start it without -i"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains(unknown), "{}", ran.stderr);
+    // A launcher that unsets what hushrun gives the runner leaves the adapter unloaded, and says so.
+    let ran = r.run(
+        &[
+            "run",
+            "unit",
+            "--",
+            "env",
+            "-u",
+            "PYTHONPATH",
+            "./run-tests",
+        ],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "hushrun: unit: test files aren't observed: env -u PYTHONPATH clears what hushrun gives the test runner; start it without -u PYTHONPATH"
+        ),
+        "{}",
+        ran.stderr
+    );
+}
+
+// covers: C-32
+#[cfg(unix)]
+#[test]
 fn a_run_a_signal_stops_leaves_no_directory() {
     let yaml = "version: 1\nrepository: example.com/acme/shop\nchecks:\n  unit:\n    tests: {mode: reuse}\n";
     let r = repo_of(&[("src/a.txt", "a\n"), ("hushrun.yaml", yaml)]);

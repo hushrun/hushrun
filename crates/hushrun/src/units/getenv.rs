@@ -4,6 +4,7 @@
 //! code every adapter shares reaches no adapter's file (CONTRIBUTING.md, "Which tests CI runs
 //! again").
 
+use super::command::Edit;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -29,7 +30,7 @@ pub struct Getenv<'a> {
 impl<'a> Getenv<'a> {
     /// The environment of COMMAND, whose assignments are `assigned`, over hushrun's, in the
     /// repository at `root` ([`super::command::variable`]): what a run, a plan and `why` key by.
-    pub fn of_command(root: &Path, assigned: &'a [(String, String)]) -> Getenv<'a> {
+    pub fn of_command(root: &Path, assigned: &'a [Edit]) -> Getenv<'a> {
         Getenv::of(root, move |name| super::command::variable(assigned, name))
     }
 

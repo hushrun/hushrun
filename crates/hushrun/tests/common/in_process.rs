@@ -211,8 +211,11 @@ impl<'r> Run<'r> {
             .collect();
         let assigned = hushrun::units::command::assignments(&self.command);
         move |name: &str| {
-            if let Some((_, value)) = assigned.iter().rev().find(|(n, _)| n == name) {
-                return Some(OsString::from(value));
+            use hushrun::units::command::Edit;
+            match assigned.iter().rev().find(|edit| edit.name() == name) {
+                Some(Edit::Set(_, value)) => return Some(OsString::from(value)),
+                Some(Edit::Unset(_)) => return None,
+                None => {}
             }
             match given.iter().rev().find(|(n, _)| n == name) {
                 Some((_, value)) => value.clone(),

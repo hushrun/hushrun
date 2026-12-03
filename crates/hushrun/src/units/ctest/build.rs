@@ -23,6 +23,7 @@
 //! - With neither readable (another generator, a program the graph doesn't know, an object with
 //!   no record of its headers), the program reads every C and C++ file of the scope.
 
+use super::super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -99,7 +100,7 @@ pub struct Walker<'a> {
     dirs: HashMap<PathBuf, Dir>,
     real: HashMap<PathBuf, Option<PathBuf>>,
     /// \[C-32\] COMMAND's own `env NAME=value` assignments, which `ninja` gets.
-    assigned: Vec<(String, String)>,
+    assigned: Vec<Edit>,
     /// What each build directory says of its programs beside its graph.
     extras: HashMap<PathBuf, Extras>,
     /// The programs being walked, for a program another starts that starts it in turn.
@@ -155,11 +156,7 @@ enum Place {
 }
 
 impl<'a> Walker<'a> {
-    pub fn new(
-        root: &'a Path,
-        path: Option<OsString>,
-        assigned: &[(String, String)],
-    ) -> Walker<'a> {
+    pub fn new(root: &'a Path, path: Option<OsString>, assigned: &[Edit]) -> Walker<'a> {
         Walker {
             root,
             path,
@@ -929,7 +926,7 @@ fn query(
     ninja: &Path,
     build: &Path,
     targets: &[String],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Option<BTreeMap<String, Edge>> {
     let mut out = BTreeMap::new();
     for chunk in targets.chunks(500) {
@@ -984,7 +981,7 @@ fn deps(
     ninja: &Path,
     build: &Path,
     objects: &[String],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Option<BTreeMap<String, (String, Vec<String>)>> {
     let mut out: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for chunk in objects.chunks(500) {
@@ -1026,7 +1023,7 @@ fn explained(
     ninja: &Path,
     build: &Path,
     target: &str,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Option<BTreeSet<String>> {
     let output = super::run::tool(ninja, build, assigned)
         .arg("-C")
@@ -1051,7 +1048,7 @@ fn explained(
 
 /// `program`'s output in `dir`, when it exits 0, with COMMAND's environment and its own
 /// assignments (`assigned`).
-fn run(program: &Path, dir: &Path, args: &[&str], assigned: &[(String, String)]) -> Option<String> {
+fn run(program: &Path, dir: &Path, args: &[&str], assigned: &[Edit]) -> Option<String> {
     let output = super::run::tool(program, dir, assigned)
         .arg("-C")
         .arg(dir)

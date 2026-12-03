@@ -21,6 +21,7 @@
 //! [`super::program::Program`] in [`super::program::PROGRAMS`] changes the real program's
 //! arguments.
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -103,7 +104,12 @@ pub fn choose_kept(
     cwd: &Path,
     stored: Option<&str>,
 ) -> Result<Box<dyn Adapter>, String> {
-    let command = super::command::without_env(command);
+    // \[ADR 0178\] The program its launchers start; a launcher whose effect hushrun can't tell
+    // loads no adapter, and says why.
+    let command = match super::command::launch(command) {
+        super::command::Launch::Starts { program, .. } => program,
+        super::command::Launch::Opaque(why) => return Err(why),
+    };
     let by_name = if stored == Some(pytest::WORD) {
         RECOGNIZED.len() - SINCE_PYTEST
     } else {
@@ -152,7 +158,7 @@ pub struct StartAt<'a> {
     pub env: &'a dyn Fn(&str) -> Option<OsString>,
     /// \[C-32\] COMMAND's own `env NAME=value` assignments, which every tool the adapter starts
     /// gets: start them through [`super::command::tool`].
-    pub assigned: &'a [(String, String)],
+    pub assigned: &'a [Edit],
 }
 
 impl StartAt<'_> {
@@ -204,7 +210,7 @@ pub struct PlanAt<'a> {
     pub compile_env: &'a [(OsString, OsString)],
     /// \[C-32\] COMMAND's own `env NAME=value` assignments, which every tool the adapter starts
     /// gets: start them through [`super::command::tool`].
-    pub assigned: &'a [(String, String)],
+    pub assigned: &'a [Edit],
     /// \[C-146\] The run reuses tests one by one (`tests.unit: test`, C-39): an adapter whose
     /// tests' own lists cost a tool's run makes them only then.
     pub by_test: bool,
@@ -265,7 +271,7 @@ pub struct ReadAt<'a> {
     pub ignore: &'a [Pattern],
     /// \[C-32\] COMMAND's own `env NAME=value` assignments, which every tool the adapter starts
     /// gets: start them through [`super::command::tool`].
-    pub assigned: &'a [(String, String)],
+    pub assigned: &'a [Edit],
     /// \[C-146\] As [`PlanAt::by_test`].
     pub by_test: bool,
 }

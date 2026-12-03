@@ -20,6 +20,7 @@
 mod catch2;
 mod gtest;
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -200,7 +201,7 @@ pub struct Recognized {
 struct Started {
     cwd: PathBuf,
     /// \[C-32\] COMMAND's own `env NAME=value` assignments.
-    assigned: Vec<(String, String)>,
+    assigned: Vec<Edit>,
     /// Why COMMAND's environment lets nothing be left out, when it doesn't.
     observe: Option<String>,
     /// The run's directory, where the plan writes its file.
@@ -247,7 +248,7 @@ struct Walked {
 impl Recognized {
     /// The program as CTest's adapter names and walks a test's program: its arguments that name
     /// a program or a file count as a test's command's do.
-    fn walk(&self, root: &Path, assigned: &[(String, String)]) -> Walked {
+    fn walk(&self, root: &Path, assigned: &[Edit]) -> Walked {
         let mut command = vec![self.program.to_string_lossy().into_owned()];
         command.extend(self.args.iter().cloned());
         let listed = select::Listed {
@@ -428,13 +429,8 @@ impl Recognized {
 }
 
 /// `PATH` as COMMAND will have it: its own assignment, else hushrun's.
-fn path_of(assigned: &[(String, String)]) -> Option<OsString> {
-    assigned
-        .iter()
-        .rev()
-        .find(|(n, _)| n == "PATH")
-        .map(|(_, v)| OsString::from(v))
-        .or_else(|| std::env::var_os("PATH"))
+fn path_of(assigned: &[Edit]) -> Option<OsString> {
+    super::command::variable_os(assigned, "PATH")
 }
 
 fn now_ms(time: SystemTime) -> u64 {

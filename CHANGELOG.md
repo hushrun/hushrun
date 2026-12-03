@@ -45,6 +45,19 @@ codes, environment variables, event formats, the ledger layout) are listed first
   or `off` says whether a run leaves work behind; never in CI or on Windows.
   `hushrun flush --format json` adds `dropped`.
 
+### Fixed
+
+- **`tests` sees through a launcher before the test runner**
+  ([ADR 0178](docs/adr/0178-a-launcher-before-the-test-runner.md), C-32). `env -u NAME cargo
+  test`, `nice -n 10 cargo test`, `timeout 30m go test ./...` and the like got no adapter and
+  `tests: reuse` was silently off. hushrun now reads through `env` (`NAME=value`, `-u NAME`,
+  `--unset=NAME`, `--`), `nice`, `time`, `timeout`, `nohup`, `stdbuf`, `command` and `exec`, one
+  before another too, and a variable `env -u` unsets is unset for Cargo's plan build and in every
+  key. `env -i`, `env -S`, `env -C`, an option hushrun doesn't know, and `env -u` of a variable
+  hushrun gives the runner say why test files aren't observed. A run whose runner no adapter knows
+  says `<NAME>: test files weren't observed: hushrun doesn't know the test runner <program>
+  starts, so tests: reuse reuses nothing here`.
+
 ### Added
 
 - `cargo xtask bench-run` times `hushrun run NAME -- COMMAND` against COMMAND run plainly, for

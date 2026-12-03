@@ -450,11 +450,17 @@ fn a_check_where_no_pytest_ever_reported_says_nothing_of_test_files() {
     // A check whose COMMAND hushrun doesn't recognize gets the pytest adapter, which does nothing
     // where pytest never starts: its plan counts no file that only looks like a test. What
     // `hushrun ready` says of it is in e2e_pytest/reuse.rs.
+    // \[ADR 0178\] It says once that hushrun doesn't know the runner, and nothing more.
+    let unknown = "unit: test files weren't observed: hushrun doesn't know the test runner git starts, so tests: reuse reuses nothing here";
+    let said_only = |said: &str| {
+        assert_eq!(said.matches(unknown).count(), 1, "{said}");
+        assert!(!said.replace(unknown, "").contains("test file"), "{said}");
+    };
     let r = repo_of(&shop("reuse"));
     let ran = run(&r, &["git", "--version"], &[]);
     assert_eq!(ran.code, 0, "{}", ran.said());
-    assert!(!ran.said().contains("test file"), "{}", ran.said());
+    said_only(&ran.said());
     r.write("app/greet.py", "def hello():\n    return 'hi'  # changed\n");
     let ran = run(&r, &["git", "--version"], &[]);
-    assert!(!ran.said().contains("test file"), "{}", ran.said());
+    said_only(&ran.said());
 }

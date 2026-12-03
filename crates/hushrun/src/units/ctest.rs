@@ -387,7 +387,7 @@ mod tests {
             direct: Some(words("--test-dir build")),
             dir: OnceLock::new(),
         };
-        let compiled = |assigned: &[(String, String)]| {
+        let compiled = |assigned: &[super::super::command::Edit]| {
             let at = PlanAt {
                 tree: &tree,
                 root: &root,
@@ -401,7 +401,7 @@ mod tests {
             };
             recognized.compiled_with(&at, path.clone())
         };
-        let assigned = vec![(
+        let assigned = vec![super::super::command::Edit::Set(
             "CTEST_CONFIGURATION_TYPE".to_string(),
             "Release".to_string(),
         )];

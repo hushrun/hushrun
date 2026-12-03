@@ -372,9 +372,21 @@ fn test_targets_are_observed_then_reused_and_a_library_change_runs_those_that_re
         &[],
     );
     // \[C-32\] Not `swift test`, and no wrapper whose text says it: not Swift's adapter's, and
-    // nothing is said of Swift.
+    // nothing is said of Swift's adapter. \[ADR 0178\] What the run says is that no adapter knows
+    // the runner it starts, as of any COMMAND pytest's adapter takes and sees nothing of.
+    let unknown = format!(
+        "hushrun: unit: test files weren't observed: hushrun doesn't know the test runner {} starts, so tests: reuse reuses nothing here\n",
+        real.display()
+    );
+    assert_eq!(
+        direct.stderr.matches(&unknown).count(),
+        1,
+        "{}",
+        direct.stderr
+    );
+    let rest = direct.stderr.replace(&unknown, "");
     assert!(
-        !direct.stderr.contains("test files weren't observed") && !direct.stderr.contains("swift"),
+        !rest.contains("test files weren't observed") && !rest.contains("swift"),
         "{}",
         direct.stderr
     );

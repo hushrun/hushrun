@@ -5,6 +5,7 @@
 //! passed through, and writes one file of facts. Anything in doubt starts the real `ctest` with
 //! its arguments unchanged.
 
+use super::super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -114,7 +115,7 @@ impl From<String> for Skip {
 /// The real `ctest`, or another tool, in `cwd` with the environment COMMAND had: `PATH` as it
 /// was, and \[C-32\] COMMAND's own `env NAME=value` assignments (`assigned`), which the plan's
 /// listing, made before COMMAND, needs given (inside COMMAND they are there already).
-pub fn tool(program: &Path, cwd: &Path, assigned: &[(String, String)]) -> Command {
+pub fn tool(program: &Path, cwd: &Path, assigned: &[Edit]) -> Command {
     let mut command = super::super::command::tool(program, cwd, assigned);
     program::as_command_had(&mut command);
     command.stdin(Stdio::null()).stderr(Stdio::null());
@@ -139,7 +140,7 @@ pub fn list(
     args: &[String],
     cwd: &Path,
     log: Option<&Path>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Vec<select::Listed>, String> {
     let own = tempfile::tempdir().map_err(|err| format!("no temporary directory: {err}"))?;
     let kept = log.map(Kept::new);
@@ -311,11 +312,7 @@ impl KeptListing {
 }
 
 /// The real `ctest`'s version.
-pub fn version(
-    real: &Path,
-    cwd: &Path,
-    assigned: &[(String, String)],
-) -> Result<(u32, u32, u32), String> {
+pub fn version(real: &Path, cwd: &Path, assigned: &[Edit]) -> Result<(u32, u32, u32), String> {
     let output = tool(real, cwd, assigned)
         .arg("--version")
         .output()
@@ -333,7 +330,7 @@ pub fn listed(
     items: &[args::Item],
     cwd: &Path,
     root: &Path,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
     kept: Listing<'_>,
 ) -> Result<(Vec<Test>, Option<args::Preset>, PathBuf), String> {
     let version = version(real, cwd, assigned)?;
@@ -390,7 +387,7 @@ pub fn walk(
     tests: &[Test],
     root: &Path,
     path: Option<OsString>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> BTreeMap<String, Built> {
     let mut walker = Walker::new(root, path, assigned);
     let mut out: BTreeMap<String, Built> = BTreeMap::new();

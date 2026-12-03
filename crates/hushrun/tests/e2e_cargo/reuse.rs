@@ -740,6 +740,42 @@ fn a_test_binary_built_with_another_value_of_a_variable_it_read_runs_again() {
     );
 }
 
+// covers: C-31, C-32, C-34
+// \[ADR 0178\] `env -u NAME cargo …` is Cargo's, and a variable the launcher unsets is unset for
+// the plan's build, the reading after COMMAND and every key: a run with it set in hushrun's
+// environment keys as a run with it unset, so the next run, without it, reuses what passed.
+#[test]
+fn a_variable_env_unsets_before_cargo_keys_as_unset() {
+    if !tools("cargo-nextest", has_nextest()) {
+        return;
+    }
+    let r = env_repo();
+    let unset: Vec<&str> = ["run", "test", "--", "env", "-u", "HUSHRUN_FIXTURE_FLAVOR"]
+        .into_iter()
+        .chain(NEXTEST[3..].iter().copied())
+        .collect();
+    let first = r.run(&unset, &[("HUSHRUN_FIXTURE_FLAVOR", "sour")]);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    assert_eq!(
+        first.plan_line(),
+        "hushrun: test: all 4 test binaries run: none had passed here yet on the files it read"
+    );
+    assert_eq!(
+        r.newest_result()["units"],
+        json!({"total": 4, "ran": 4, "reused": 0})
+    );
+    let before = store::env_of(&r.cache);
+    edit_other(&r, 1);
+    let second = r.run(&unset, &[]);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    assert_eq!(
+        second.plan_line(),
+        "hushrun: test: 2 of 4 test binaries run; 2 already passed on the files they read, and 1 more that already passed runs anyway, as a check"
+    );
+    assert_ran(&second, &["other"], &["flavored", "scripted", "steady"], 1);
+    assert_env_changed(&before, &store::env_of(&r.cache), &[]);
+}
+
 // covers: C-31, C-34
 // A build script that sets another value with `cargo:rustc-env` reruns the test binary that reads
 // it, though no file it was built from changed: here the script sets what it read from the

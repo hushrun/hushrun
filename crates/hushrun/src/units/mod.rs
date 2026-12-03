@@ -62,6 +62,7 @@ pub mod why;
 pub mod words;
 pub mod xcodebuild;
 
+use command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -162,9 +163,12 @@ pub struct Observer {
     /// \[C-32\] pytest's adapter was chosen only because this machine's store said pytest last
     /// reported the check ([`adapter::choose_kept`]).
     kept: bool,
-    /// \[C-32\] COMMAND's own `env NAME=value` assignments, which every tool an adapter starts
-    /// for it gets.
-    assigned: Vec<(String, String)>,
+    /// \[C-32\] The changes COMMAND's launchers make to its program's environment (`env
+    /// NAME=value`, \[ADR 0178\] `env -u NAME`), which every tool an adapter starts for it gets.
+    assigned: Vec<Edit>,
+    /// \[ADR 0178\] The program COMMAND starts, through its launchers, as written: what the run
+    /// names when no adapter knows it.
+    program: String,
     cache: PathBuf,
     profile: Profile,
     variables: Vec<(String, OsString)>,
@@ -871,9 +875,13 @@ impl Observer {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("can't make {}: {err}", dir.display()));
         }
-        // \[C-32\] COMMAND's own `env NAME=value` assignments: in its environment as an adapter
+        // \[C-32\] The changes COMMAND's launchers make to its environment: in it as an adapter
         // reads it, and in every tool an adapter starts for it.
         let assigned = command::assignments(command);
+        let program = command::without_env(command)
+            .first()
+            .cloned()
+            .unwrap_or_default();
         Ok(Observer {
             unit,
             reads,
@@ -884,6 +892,7 @@ impl Observer {
             whole: false,
             kept,
             assigned,
+            program,
             dir,
             cache: cache.to_path_buf(),
             profile,
@@ -895,15 +904,10 @@ impl Observer {
         })
     }
 
-    /// \[C-32\] A variable of COMMAND's environment, as an adapter reads it: COMMAND's own `env
-    /// NAME=value` assignment, the last of that name, else this process's.
+    /// \[C-32\] A variable of COMMAND's environment, as an adapter reads it: the last change
+    /// COMMAND's launchers make to it, set or \[ADR 0178\] unset, else this process's.
     pub fn env(&self, name: &str) -> Option<OsString> {
-        self.assigned
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, value)| OsString::from(value))
-            .or_else(|| std::env::var_os(name))
+        command::variable_os(&self.assigned, name)
     }
 
     /// What [`Adapter::variables`] takes, with `env`, COMMAND's environment as the adapter reads
@@ -929,6 +933,18 @@ impl Observer {
             facts::UNITS_VAR.to_string(),
             self.dir.clone().into_os_string(),
         ));
+        // \[ADR 0178\] A launcher that unsets what hushrun gives COMMAND (`env -u PYTHONPATH`)
+        // leaves the adapter unloaded: said, as any adapter that can't load is.
+        if let Some((name, _)) = variables.iter().find(|(name, _)| {
+            matches!(
+                self.assigned.iter().rev().find(|edit| edit.name() == name),
+                Some(Edit::Unset(_))
+            )
+        }) {
+            return Err(format!(
+                "env -u {name} clears what hushrun gives the test runner; start it without -u {name}"
+            ));
+        }
         self.variables = variables;
         Ok(())
     }
@@ -1406,6 +1422,33 @@ impl Observer {
         })
     }
 
+    /// \[ADR 0178\] A run that pytest's adapter, which takes any COMMAND no other adapter knows,
+    /// saw nothing of: no adapter wrote any facts at all, and this machine's store never held the
+    /// check, so COMMAND's program starts a runner hushrun doesn't know (a script, `make`), and
+    /// `tests` does nothing for it. Said every such run, once, and nothing is recorded; `None`
+    /// for any other run that wrote nothing, as before.
+    fn unknown_runner(
+        &self,
+        end: &Finish<'_>,
+        files: &[facts::FactsFile],
+        map: &store::Map,
+    ) -> Option<Observed> {
+        if self.profile.word != pytest::WORD || self.kept || !files.is_empty() || map.reported() {
+            return None;
+        }
+        let does = match end.mode {
+            Mode::Reuse => "tests: reuse reuses nothing here",
+            _ => "tests: observe records nothing here",
+        };
+        Observed::unread(
+            &end.base.check,
+            &format!(
+                "hushrun doesn't know the test runner {} starts, so {does}",
+                self.program
+            ),
+        )
+    }
+
     /// How [`decide`] reads a run in `mode`, by the plan this observer made, if any.
     fn how(&self, mode: Mode) -> How<'_> {
         match (mode, &self.plan) {
@@ -1454,7 +1497,10 @@ impl Observer {
             // \[C-32\] Left out what the plan didn't list: whatever else could be read, this start
             // decides nothing.
             Ok(None) => {
-                return (unlisted.is_some() || stale.is_some()).then(|| Observed {
+                if unlisted.is_none() && stale.is_none() {
+                    return self.unknown_runner(end, &files, &map);
+                }
+                return Some(Observed {
                     left_out: unlisted,
                     stale_build: stale,
                     ..Observed::default()

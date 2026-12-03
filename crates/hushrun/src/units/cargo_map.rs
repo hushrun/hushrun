@@ -15,6 +15,7 @@
 //! A plan and the reading after COMMAND share it, and a later run on the same files reads it
 //! without starting rust-analyzer.
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -71,7 +72,7 @@ pub fn lists(
     tree: &Tree,
     workspace: &Workspace,
     binaries: &BTreeMap<String, Binary<'_>>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Mapped {
     let mut out = Mapped::default();
     if binaries.values().all(|b| b.tests.is_empty()) {
@@ -184,7 +185,7 @@ fn graph(
     tree: &Tree,
     workspace: &Workspace,
     binaries: &BTreeMap<String, Binary<'_>>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Arc<Graph>, String> {
     let config = config(recognized);
     let version = version(recognized, &workspace.root, assigned)?;
@@ -289,11 +290,7 @@ fn config(recognized: &Recognized) -> String {
 }
 
 /// rust-analyzer with COMMAND's toolchain, for a start in `cwd`.
-fn rust_analyzer(
-    recognized: &Recognized,
-    cwd: &Path,
-    assigned: &[(String, String)],
-) -> std::process::Command {
+fn rust_analyzer(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> std::process::Command {
     let mut command = super::command::tool("rust-analyzer", cwd, assigned);
     if let Some(toolchain) = &recognized.toolchain {
         command.env("RUSTUP_TOOLCHAIN", toolchain);
@@ -302,11 +299,7 @@ fn rust_analyzer(
 }
 
 /// rust-analyzer's version, which keys its index; `Err` why it can't be started.
-fn version(
-    recognized: &Recognized,
-    cwd: &Path,
-    assigned: &[(String, String)],
-) -> Result<String, String> {
+fn version(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Result<String, String> {
     let output = rust_analyzer(recognized, cwd, assigned)
         .arg("--version")
         .stdin(Stdio::null())
@@ -338,7 +331,7 @@ fn version(
 fn index(
     recognized: &Recognized,
     workspace: &Workspace,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
     key: &Digest,
     config: &str,
 ) -> Result<Vec<u8>, String> {
@@ -504,7 +497,10 @@ mod tests {
         let r = super::super::cargo::recognize(&words("cargo nextest run")).unwrap();
         let empty = tempfile::tempdir().unwrap();
         // No rust-analyzer on this `PATH`.
-        let assigned = vec![("PATH".to_string(), empty.path().display().to_string())];
+        let assigned = vec![Edit::Set(
+            "PATH".to_string(),
+            empty.path().display().to_string(),
+        )];
         let reads = BTreeSet::from(["src/lib.rs".to_string()]);
         let crates = BTreeMap::new();
         let binaries = BTreeMap::from([(
