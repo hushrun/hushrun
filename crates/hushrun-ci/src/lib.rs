@@ -964,7 +964,7 @@ mod tests {
         );
     }
 
-    // covers: C-140
+    // covers: C-140, C-177
     #[test]
     fn a_hosted_platforms_marker_makes_a_sandbox_beside_any_ci() {
         let of = |pairs: &[(&str, &str)]| detection(&Env::from_pairs(pairs.iter().copied()));
@@ -1026,8 +1026,25 @@ mod tests {
             Detected::Ci(Provider::Generic)
         );
         assert!(sandbox(&Env::from_pairs([("CLAUDE_CODE_REMOTE", "0")])).is_none());
-        // Antigravity's Remote Agents have no marker yet: HUSHRUN_SANDBOX names them, beside
+        // \[ADR 0186\] Antigravity's Remote Agents: both their variables, beside a named CI too, as
+        // a platform's marker; one alone is no sandbox. HUSHRUN_SANDBOX names them as well, beside
         // CI=true and the local agent's own variable; that variable alone stays the agent row.
+        let both = [
+            ("JULES_SESSION_ID", "s-1"),
+            ("ANTIGRAVITY_APP_DATA_DIR", "/home/antigravity/.antigravity"),
+        ];
+        assert!(
+            matches!(detection(&Env::from_pairs(both)), Detected::Sandbox(p) if p.id == "antigravity-remote")
+        );
+        assert!(matches!(
+            detection(&Env::from_pairs([both[0], both[1], ("GITHUB_ACTIONS", "true")])),
+            Detected::Sandbox(p) if p.id == "antigravity-remote"
+        ));
+        assert_eq!(of(&[both[0]]), Detected::Local);
+        assert_eq!(
+            of(&[both[1], ("CI", "true")]),
+            Detected::Ci(Provider::Generic)
+        );
         let remote = Env::from_pairs([
             ("HUSHRUN_SANDBOX", "antigravity-remote"),
             ("CI", "true"),

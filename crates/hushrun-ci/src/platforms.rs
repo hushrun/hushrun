@@ -22,13 +22,19 @@ pub enum Marker {
     Yes(&'static str),
     /// Set to exactly this value.
     Is(&'static str, &'static str),
+    /// \[ADR 0186\] Each of these set, to anything but nothing: variables none of which alone is
+    /// the platform's own, and which only its sandbox sets together.
+    All(&'static [&'static str]),
 }
 
 impl Marker {
-    /// The variable's name.
-    pub fn name(self) -> &'static str {
+    /// The variables' names: one, or for [`Marker::All`] each.
+    pub fn names(&'static self) -> &'static [&'static str] {
         match self {
-            Marker::Set(name) | Marker::Yes(name) | Marker::Is(name, _) => name,
+            Marker::Set(name) | Marker::Yes(name) | Marker::Is(name, _) => {
+                std::slice::from_ref(name)
+            }
+            Marker::All(names) => names,
         }
     }
 }
@@ -75,10 +81,12 @@ pub struct Platform {
 impl Platform {
     /// Whether the environment `env` has this row's marker.
     pub fn matches(&self, env: &crate::Env) -> bool {
+        let set = |name: &str| env.get(name).is_some_and(|v| !v.trim().is_empty());
         self.markers.iter().any(|marker| match *marker {
-            Marker::Set(name) => env.get(name).is_some_and(|v| !v.trim().is_empty()),
+            Marker::Set(name) => set(name),
             Marker::Yes(name) => env.says_yes(name),
             Marker::Is(name, value) => env.get(name).map(str::trim) == Some(value),
+            Marker::All(names) => names.iter().all(|name| set(name)),
         })
     }
 
@@ -97,17 +105,22 @@ impl Platform {
 /// matches is the one. A platform runs one of the agents below it (Claude Code on the web sets
 /// `CLAUDECODE` too), and its row is the more exact.
 pub const PLATFORMS: &[Platform] = &[
-    // No variable is known to mark Antigravity's Remote Agents' environment, and a weak one, such
-    // as its home directory, would claim other machines (ADR 0140 turned `IS_SANDBOX` down for
-    // that): until a probe finds one, `HUSHRUN_SANDBOX=antigravity-remote` alone reaches it. It
-    // comes before the `antigravity` agent row, which its sandbox may set too.
+    // \[ADR 0186\] Google documents no variable for Antigravity's Remote Agents' environment. A
+    // probe there found `JULES_SESSION_ID` and `ANTIGRAVITY_APP_DATA_DIR` set; neither alone is
+    // the platform's own (a Jules sandbox has the first, Antigravity on a person's machine may
+    // have the second), so the row needs both. A weak sign, such as its home directory, would
+    // claim other machines (ADR 0140 turned `IS_SANDBOX` down for that). It comes before the
+    // `antigravity` agent row, which its sandbox may set too.
     Platform {
         id: "antigravity-remote",
         name: "Antigravity Remote Agents",
         agent: "Antigravity",
         kind: Kind::Platform,
-        markers: &[],
-        evidence: Evidence::Unconfirmed,
+        markers: &[Marker::All(&[
+            "JULES_SESSION_ID",
+            "ANTIGRAVITY_APP_DATA_DIR",
+        ])],
+        evidence: Evidence::Probed,
         allowlist: Some("the Remote Agents environment's network settings, where it limits egress"),
     },
     Platform {
@@ -309,17 +322,43 @@ mod tests {
         );
     }
 
-    // covers: C-140
+    // covers: C-140, C-177
     #[test]
-    fn antigravitys_remote_agents_have_no_marker_yet() {
+    fn antigravitys_remote_agents_are_known_by_both_their_variables() {
         let remote = by_id("antigravity-remote").unwrap();
         assert_eq!(remote.kind, Kind::Platform);
         assert_eq!(remote.agent, "Antigravity");
-        assert!(remote.markers.is_empty());
+        assert_eq!(remote.evidence, Evidence::Probed);
+        let both = Env::from_pairs([
+            ("JULES_SESSION_ID", "s-1"),
+            ("ANTIGRAVITY_APP_DATA_DIR", "/home/antigravity/.antigravity"),
+        ]);
+        assert_eq!(hosted(&both).map(|p| p.id), Some("antigravity-remote"));
+        assert_eq!(of(&both).map(|p| p.id), Some("antigravity-remote"));
+        // Either alone is someone else: a Jules sandbox, or Antigravity on a person's machine.
+        for one in [
+            Env::from_pairs([("JULES_SESSION_ID", "s-1")]),
+            Env::from_pairs([("ANTIGRAVITY_APP_DATA_DIR", "/home/ana/.antigravity")]),
+            Env::from_pairs([
+                ("JULES_SESSION_ID", "s-1"),
+                ("ANTIGRAVITY_APP_DATA_DIR", " "),
+            ]),
+        ] {
+            assert_eq!(hosted(&one), None);
+        }
         assert!(!remote.matches(&Env::from_pairs([("HOME", "/home/antigravity")])));
         let env = Env::from_pairs([("ANTIGRAVITY_AGENT", "1")]);
         assert_eq!(of(&env).map(|p| p.id), Some("antigravity"));
         assert_eq!(hosted(&env), None);
+        assert_eq!(
+            remote
+                .markers
+                .iter()
+                .flat_map(|m| m.names())
+                .copied()
+                .collect::<Vec<_>>(),
+            ["JULES_SESSION_ID", "ANTIGRAVITY_APP_DATA_DIR"]
+        );
     }
 
     // covers: C-140
