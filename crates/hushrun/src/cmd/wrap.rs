@@ -324,19 +324,7 @@ fn skip_or_run(
         // \[ADR 0173\] What came of this check's last runs here, which ended before their
         // results were recorded, when nobody was told yet (C-173).
         if !inside_run() && crate::detach::mode() == crate::detach::Mode::Detached {
-            let like = code.result(
-                check,
-                command,
-                Verdict::Skip,
-                None,
-                now(global),
-                0,
-                None,
-                BTreeMap::new(),
-                None,
-                None,
-            );
-            for line in backend.untold(&like) {
+            for line in backend.untold(&like(code, check, command, global)) {
                 say.line(format_args!("{check}: {line}"));
             }
         }
@@ -368,12 +356,29 @@ fn skip_or_run(
                 .own_pass(&code.key)
                 .filter(|pass| reports_read.is_none() && pass.counts_in(job.as_deref(), variant));
             let own_pass = own.is_some();
+            let mut gave_up = None;
             let latest = match own {
                 Some(pass) => Ok(results::Latest {
                     result: Some(pass),
                     ..results::Latest::default()
                 }),
-                None => backend.latest_for_job(&code.key, job.as_deref(), variant),
+                None => {
+                    // \[ADR 0174\] A run waits for its answer only as long as its budget:
+                    // past that it runs COMMAND, and the answer isn't acted on (C-174).
+                    let like = like(code, check, command, global);
+                    let wait = results::lookup_wait(
+                        results::known_duration(&like),
+                        hushrun_ci::var(results::LOOKUP_WAIT_VARIABLE)
+                            .ok()
+                            .as_deref(),
+                        invoked.elapsed(),
+                    );
+                    backend.wait_at_most(wait);
+                    let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
+                    gave_up = latest.is_err().then(|| backend.gave_up_after()).flatten();
+                    backend.wait_at_most(None);
+                    latest
+                }
             };
             // C-12: the repository lets CI skip only on passes CI recorded.
             let ci_only = match &latest {
@@ -514,6 +519,12 @@ fn skip_or_run(
                         "{check} running: {} refused {}: {why}",
                         backend.org().unwrap_or_default(),
                         backend.credential().map_or("the token", |c| c.named()),
+                    )),
+                    // \[ADR 0174\] Not out of reach: slower than this check waits.
+                    _ if gave_up.is_some() => say.line(format_args!(
+                        "{check} running: {} didn't answer within {}, as long as this check waits",
+                        backend.org().unwrap_or_default(),
+                        took_ms(gave_up.unwrap_or_default()),
                     )),
                     _ => say.line(format_args!(
                         "{check} running: can't read earlier results ({err})"
@@ -732,6 +743,10 @@ fn skip_or_run(
         write_outputs(&runner, verdict, None);
         return ExitCode::from(exit);
     };
+    // \[ADR 0174\] How long it took here, for its next run's wait (C-174).
+    let mut ran = like(code, check, command, global);
+    ran.duration_ms = duration_ms;
+    results::remember_duration(&ran);
     // \[ADR 0060\] A failure here outranks an earlier pass here that nothing recorded (C-22),
     // whatever becomes of its own record.
     if verdict == Verdict::Fail {
@@ -1991,6 +2006,31 @@ impl Code {
         let (content, subject) = content_now(global, args)?;
         let external = content.external(&subject.scope)?;
         Ok(subject.digest == self.digest && external == self.external)
+    }
+}
+
+/// What names this run's check but its code, as a result of it would: for what this machine
+/// keeps by check (C-173, C-174).
+fn like(code: &Code, check: &CheckName, command: &[String], global: &GlobalOpts) -> RunResult {
+    code.result(
+        check,
+        command,
+        Verdict::Skip,
+        None,
+        now(global),
+        0,
+        None,
+        BTreeMap::new(),
+        None,
+        None,
+    )
+}
+
+/// A wait, as a line says it: `150 ms`, `1.2s`.
+fn took_ms(wait: std::time::Duration) -> String {
+    match wait.as_millis() {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms => format!("{:.1}s", ms as f64 / 1000.0),
     }
 }
 

@@ -6,6 +6,50 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- Contract: **outside CI, a run's last line for a pass may read `…; it is recorded after this
+  run, and then it won't run again on this code`**
+  ([ADR 0173](docs/adr/0173-a-run-that-ends-before-its-record.md), C-173). On a person's machine,
+  Linux or macOS, a check with no `counts_from` rule, no `tests` and no build session ends when
+  COMMAND does: its result waits in the outbox as `ran`, and a process the run leaves behind sees
+  that the files didn't change and records it. `hushrun ready`, `hushrun flush`, the stop hook
+  and the next run finish what that process didn't. A result dropped because files changed, or
+  refused by the server, is said by the check's next run: `<NAME>: its last run here passed, but
+  files changed while it ran or right after, so it wasn't recorded…`. In CI, in a hosted
+  sandbox, on Windows and with `HUSHRUN_DETACH=off` a run records before it reports, as before.
+- Contract: **outside CI, a pass this machine recorded skips without asking the server**
+  ([ADR 0171](docs/adr/0171-a-pass-this-machine-recorded-skips-without-asking.md), C-171), for
+  10 minutes after the server last took it or was asked about it; the line ends `; skipped on
+  this machine's own pass, without asking <org>`. A fail recorded elsewhere on the same code is
+  seen at the refresh the skip leaves behind, at the window's end or at the next `hushrun ready`,
+  which always asks, as CI, `--force`, the pre-push hook, `hushrun why` and `hushrun fetch` do.
+  `HUSHRUN_OWN_PASS_SECONDS` sets the window, 3,600 at most; 0 turns it off.
+  `<cache dir>/passes/` holds the entries (`hushrun.own-pass/v1`).
+- Contract: **outside CI, a run waits for its lookup only within the check's budget**
+  ([ADR 0174](docs/adr/0174-a-run-waits-for-its-lookup-only-within-its-budget.md), C-174): 100 ms
+  and a twentieth of the check's last time here, 1 s for a check never run here, less what the
+  run already spent; then COMMAND runs, after `<NAME> running: <org> didn't answer within <the
+  wait>, as long as this check waits`. So a pass from CI or another machine skips a check here
+  only when the server answers in time. `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as
+  before. `<cache dir>/durations/` holds each check's last time.
+- Contract: **the outbox** ([ADR 0172](docs/adr/0172-what-a-run-leaves-for-after-it.md), C-143,
+  C-172): entries have two more states, `ran` and `dropped`, and `files` and `untold`; a flush
+  holds `outbox/flush.lock`; a pass or a skip the server took is removed at once, and a lookup
+  out of reach reads this machine's own pass instead; a skip waits there and several go in one
+  request, `POST {base}/v0/results:batch` (C-12), each alone to a server that answers it 404.
+  Where a run leaves a process behind (`hushrun flush --detached`), it sends nothing before
+  COMMAND and no longer says `sent <n> results that waited on this machine`. `HUSHRUN_DETACH=on`
+  or `off` says whether a run leaves work behind; never in CI or on Windows.
+  `hushrun flush --format json` adds `dropped`.
+
+### Added
+
+- `cargo xtask bench-run` times `hushrun run NAME -- COMMAND` against COMMAND run plainly, for
+  `true`, `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
+  after a delay and on one that never answers, and fails when a median is over the plain one by
+  more than 100 ms and 5%.
+
 ## [0.23.0] - 2026-12-01
 
 ### Changed

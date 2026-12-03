@@ -749,9 +749,14 @@ fn what_waited_is_sent_after_the_run_where_a_run_leaves_work_behind() {
         r.own_pass(&key).is_some()
     });
     eventually("the outbox is empty", || outbox(&r).is_empty());
-    // With the server out of reach, that pass still skips the check (C-143).
+    // With the server out of reach, that pass still skips the check (C-143): out of reach by
+    // the run's whole budget, not only slower than the check waits (C-174).
     fake.answer("GET", "v0/results", 503, json!({}), 8);
-    let offline = r.unit(&[IN_THE_RUN, ("HUSHRUN_OWN_PASS_SECONDS", "0")]);
+    let offline = r.unit(&[
+        IN_THE_RUN,
+        ("HUSHRUN_OWN_PASS_SECONDS", "0"),
+        ("HUSHRUN_LOOKUP_WAIT_MS", "0"),
+    ]);
     assert!(offline.contains("unit skipped"), "{offline}");
 }
 
@@ -978,4 +983,90 @@ fn a_refusal_that_came_after_the_run_is_told_by_the_checks_next_run() {
     eventually("the pass was recorded", || {
         passes_recorded(&fake, "unit") == 1
     });
+}
+
+/// When COMMAND started, as the check itself wrote it.
+fn started(r: &Repo) -> SystemTime {
+    let text = std::fs::read_to_string(r.root.join("started")).expect("COMMAND started");
+    let ms: u64 = text.trim().parse().expect("milliseconds");
+    SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
+}
+
+// covers: C-174
+#[test]
+fn command_starts_before_a_slow_servers_answer_and_the_run_says_why() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // The check says when it started, in a file outside the repository.
+    let stamp = r.root.join("started");
+    std::fs::write(
+        r.repo.join("checks/test.sh"),
+        format!(
+            "python3 -c 'import time; print(int(time.time() * 1000))' > '{}'\nexit 0\n",
+            stamp.display()
+        ),
+    )
+    .expect("write");
+    git::commit_all(&r.repo, "stamps");
+    // The server takes 5 s to answer anything. This machine never ran the check: it waits 1 s.
+    let delay = Duration::from_secs(5);
+    fake.delay(delay);
+    let said = r.unit(&[DETACHED]);
+    let asked = fake.arrivals()[0];
+    assert_eq!(requests(&fake, 0)[0], "GET v0/results");
+    // COMMAND started before the answer could have left the server: the run didn't wait for it.
+    assert!(
+        started(&r) < asked + delay,
+        "COMMAND started {:?} after the lookup arrived",
+        started(&r).duration_since(asked)
+    );
+    // What was left of its second, after the digest.
+    assert!(
+        said.contains("unit running: acme didn't answer within ")
+            && said.contains(" ms, as long as this check waits"),
+        "{said}"
+    );
+    assert!(said.contains("unit passed in "), "{said}");
+    // The check ran here now: its next lookup waits 100 ms and a twentieth of its time.
+    std::fs::write(r.repo.join("lib.txt"), "two\n").expect("write");
+    let said = r.unit(&[DETACHED]);
+    assert!(
+        said.contains("unit running: acme didn't answer within ") && said.contains(" ms, as long"),
+        "{said}"
+    );
+    // A person who would rather wait says how long; in CI a run waits as it always did.
+    std::fs::write(r.repo.join("lib.txt"), "three\n").expect("write");
+    fake.delay(Duration::from_millis(300));
+    let said = r.unit(&[DETACHED, ("HUSHRUN_LOOKUP_WAIT_MS", "0")]);
+    assert!(
+        said.contains("unit running: no pass yet for this exact code"),
+        "{said}"
+    );
+    std::fs::write(r.repo.join("lib.txt"), "four\n").expect("write");
+    let said = r.unit(&[IN_THE_RUN, ("CI", "true")]);
+    assert!(
+        said.contains("unit running: no pass yet for this exact code"),
+        "{said}"
+    );
+}
+
+// covers: C-174, C-171
+#[test]
+fn a_slow_server_never_stands_in_for_the_window_of_this_machines_own_pass() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.unit(&[IN_THE_RUN]);
+    // The window is over, and the server is slower than the check waits: the check runs. Only
+    // a server out of reach lets this machine's pass answer (C-143).
+    fake.delay(Duration::from_secs(3));
+    let said = r.unit(&[
+        IN_THE_RUN,
+        ("HUSHRUN_OWN_PASS_SECONDS", "0"),
+        ("HUSHRUN_LOOKUP_WAIT_MS", "200"),
+    ]);
+    assert!(
+        said.contains("unit running: acme didn't answer within 200 ms")
+            && !said.contains("skipped"),
+        "{said}"
+    );
 }

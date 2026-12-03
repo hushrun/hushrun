@@ -585,6 +585,10 @@ struct Server {
     /// \[C-38\] It answered 404 or 405 to a request about hints: a server from before them, which
     /// this run asks nothing more of them, and says so once.
     keeps_no_hints: Cell<bool>,
+    /// \[ADR 0174\] The most a lookup waits for its answer now, when a run set it (C-174).
+    wait: Cell<Option<Duration>>,
+    /// \[ADR 0174\] The last lookup was given up for that wait.
+    gave_up: Cell<bool>,
 }
 
 /// Who signs the results a server records (ADR 0028).
@@ -804,11 +808,21 @@ pub fn lookups_failed() -> bool {
 
 /// \[ADR 0142\] What this machine has for `key` from `base` while the server is out of reach:
 /// a result it passed and keeps in the outbox, else what `hushrun fetch` saved (C-143, C-144).
-fn kept_here(key: &Digest, base: &str, counts: &dyn Fn(&RunResult) -> bool) -> Option<RunResult> {
+fn kept_here(
+    key: &Digest,
+    base: &str,
+    counts: &dyn Fn(&RunResult) -> bool,
+    own: bool,
+) -> Option<RunResult> {
     crate::outbox::directory()
         .and_then(|dir| crate::outbox::local(&dir, key, base, counts))
-        // \[ADR 0171\] A pass the server took from this machine, and has said nothing against.
+        // \[ADR 0171\] A pass the server took from this machine, and has said nothing against:
+        // for a server out of reach, never for one that is only slow (C-174), which would let
+        // a slow server stand in for the window C-171 sets.
         .or_else(|| {
+            if !own {
+                return None;
+            }
             let entry = crate::passes::read(&crate::passes::directory()?, &key.hex(), base)?;
             (entry.state == crate::passes::State::Trusted && counts(&entry.result))
                 .then_some(entry.result)
@@ -1157,6 +1171,8 @@ impl Backend {
                 oidc,
                 gitlab,
                 keeps_no_hints: Cell::new(false),
+                wait: Cell::new(None),
+                gave_up: Cell::new(false),
             })),
         })
     }
@@ -1471,6 +1487,7 @@ impl Backend {
                     headers.push((hushrun_core::blocks::ID_TOKEN_HEADER, token.text().into()));
                 }
                 let asked_at = crate::outbox::now_ms();
+                let asked = std::time::Instant::now();
                 let answer = server
                     .ledger
                     .json_get_with(&path, query.as_deref(), &headers);
@@ -1487,7 +1504,13 @@ impl Backend {
                     Ok(answer) => answer,
                     // \[ADR 0142\] Out of reach: what this machine passed and keeps for it (C-143).
                     Err(LedgerError::Unavailable(why)) if offline => {
-                        let kept = kept_here(key, &server.base, counts);
+                        // \[ADR 0174\] Given up for the wait a run set, not out of reach.
+                        let gave_up = server
+                            .wait
+                            .get()
+                            .is_some_and(|wait| asked.elapsed() >= wait);
+                        server.gave_up.set(gave_up);
+                        let kept = kept_here(key, &server.base, counts, !gave_up);
                         match kept {
                             Some(result) => {
                                 return Ok(Latest {
@@ -1506,7 +1529,7 @@ impl Backend {
                 if retryable(status)
                     && status != 429
                     && offline
-                    && let Some(result) = kept_here(key, &server.base, counts)
+                    && let Some(result) = kept_here(key, &server.base, counts, true)
                 {
                     return Ok(Latest {
                         result: Some(result),
@@ -1813,6 +1836,29 @@ impl Backend {
         self.flush_matching(false, None, check)
     }
 
+    /// \[ADR 0174\] From now on a lookup waits `wait` at most for its answer, and is given up
+    /// then, with no retry (C-174); `None` waits as long as the budget allows again. Never in
+    /// CI, where a run waits for its answer as it always did. Whether a wait was set.
+    pub fn wait_at_most(&self, wait: Option<Duration>) -> bool {
+        let Store::Server(server) = &self.store else {
+            return false;
+        };
+        if server.in_ci && wait.is_some() {
+            return false;
+        }
+        server.wait.set(wait);
+        server.ledger.wait_at_most(wait);
+        wait.is_some()
+    }
+
+    /// \[ADR 0174\] How long the last lookup waited before it was given up, when it was.
+    pub fn gave_up_after(&self) -> Option<Duration> {
+        match &self.store {
+            Store::Server(server) if server.gave_up.get() => server.wait.get(),
+            _ => None,
+        }
+    }
+
     /// \[ADR 0173\] Whether a run may end before its result is recorded, leaving it to a flush
     /// (C-173): a server, outside CI, with a credential, and a result that needs no machine's
     /// signature or has a key the server already knows, so that nothing a person must be told
@@ -2009,6 +2055,89 @@ impl Backend {
                 None
             }
         }
+    }
+}
+
+/// \[ADR 0174\] The variable that sets how long a run's lookup waits, in milliseconds; 0 waits as
+/// long as the budget allows (L-4).
+pub const LOOKUP_WAIT_VARIABLE: &str = "HUSHRUN_LOOKUP_WAIT_MS";
+
+/// \[ADR 0174\] The least a lookup waits, however much of its budget the run has spent.
+pub const LEAST_LOOKUP_WAIT: Duration = Duration::from_millis(10);
+
+/// \[ADR 0174\] How long a run waits for its lookup's answer before it runs COMMAND (C-174):
+/// what is left, after the `spent` since the run began, of 100 ms and a twentieth of how long
+/// the check took when it last ran here, `known`, or of 1 s for a check this machine never ran;
+/// [`LEAST_LOOKUP_WAIT`] at least. `variable`, what [`LOOKUP_WAIT_VARIABLE`] holds, sets another
+/// length, whatever was spent; `None` is no wait of its own, only the budget's.
+pub fn lookup_wait(
+    known: Option<u64>,
+    variable: Option<&str>,
+    spent: Duration,
+) -> Option<Duration> {
+    if let Some(text) = variable.map(str::trim).filter(|v| !v.is_empty()) {
+        match text.parse::<u64>() {
+            Ok(0) => return None,
+            Ok(ms) => return Some(Duration::from_millis(ms).min(SERVER_BUDGET)),
+            Err(_) => {}
+        }
+    }
+    let whole = match known {
+        Some(ms) => Duration::from_millis(100) + Duration::from_millis(ms / 20),
+        None => Duration::from_secs(1),
+    };
+    Some(
+        whole
+            .saturating_sub(spent)
+            .max(LEAST_LOOKUP_WAIT)
+            .min(SERVER_BUDGET),
+    )
+}
+
+/// \[ADR 0174\] Where this machine keeps how long a check took when it last ran here: one small
+/// file a check, `<cache dir>/durations/<id>`, the id over what names the check but its code.
+fn duration_file(like: &RunResult) -> Option<PathBuf> {
+    let name = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        like.check,
+        like.cwd,
+        like.scope,
+        like.repository.as_deref().unwrap_or_default(),
+        like.command.join("\0")
+    );
+    Some(
+        crate::context::cache_dir()?
+            .join("durations")
+            .join(&Digest::of(name.as_bytes()).hex()[..32]),
+    )
+}
+
+/// \[ADR 0174\] How long the check of `like` took when it last ran on this machine, in
+/// milliseconds, when it ran here (C-174).
+pub fn known_duration(like: &RunResult) -> Option<u64> {
+    let text = std::fs::read_to_string(duration_file(like)?).ok()?;
+    text.trim().parse().ok()
+}
+
+/// \[ADR 0174\] Keeps how long `ran`'s check took, whole, for its next run's wait (C-174). It
+/// is a figure to budget by, not a result: the last writer's stands, and one that isn't kept
+/// costs the next run the 1 s of a check never seen.
+pub fn remember_duration(ran: &RunResult) {
+    let Some(path) = duration_file(ran) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let written = std::fs::create_dir_all(dir).and_then(|()| {
+        let temp = crate::outbox::temp_in(dir, "duration");
+        std::fs::write(&temp, format!("{}\n", ran.duration_ms))?;
+        std::fs::rename(&temp, &path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+    });
+    if let Err(err) = written {
+        tracing::debug!("how long the check took wasn't kept: {err}");
     }
 }
 
@@ -3130,6 +3259,30 @@ pub fn error_code(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // covers: C-174
+    #[test]
+    fn a_lookup_waits_for_what_is_left_of_the_checks_budget() {
+        let ms = Duration::from_millis;
+        // A check never run here: a second. One that took 5 s: 100 ms and a twentieth.
+        assert_eq!(lookup_wait(None, None, ms(0)), Some(ms(1000)));
+        assert_eq!(lookup_wait(Some(5000), None, ms(0)), Some(ms(350)));
+        assert_eq!(lookup_wait(Some(0), None, ms(0)), Some(ms(100)));
+        // Less what the run already spent, the digest for one, and never under 10 ms.
+        assert_eq!(lookup_wait(Some(5000), None, ms(80)), Some(ms(270)));
+        assert_eq!(lookup_wait(Some(0), None, ms(95)), Some(ms(10)));
+        assert_eq!(lookup_wait(Some(0), None, ms(500)), Some(ms(10)));
+        // Never past the run's budget for its requests (L-4).
+        assert_eq!(
+            lookup_wait(Some(3_600_000), None, ms(0)),
+            Some(SERVER_BUDGET)
+        );
+        // The variable says another length, whatever was spent; 0 is the budget alone.
+        assert_eq!(lookup_wait(Some(0), Some("400"), ms(300)), Some(ms(400)));
+        assert_eq!(lookup_wait(None, Some("0"), ms(0)), None);
+        assert_eq!(lookup_wait(Some(0), Some("soon"), ms(0)), Some(ms(100)));
+        assert_eq!(lookup_wait(Some(0), Some(""), ms(0)), Some(ms(100)));
+    }
 
     fn pass(provider: Provider, job: Option<&str>) -> RunResult {
         RunResult {
