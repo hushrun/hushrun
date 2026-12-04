@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-04
+
 ### Changed
 
 - **`hushrun ready` asks for every check's result in one request** ([ADR 0183](docs/adr/0183-ready-asks-for-its-checks-at-once.md),
