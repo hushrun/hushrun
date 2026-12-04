@@ -298,6 +298,52 @@ fn a_store_published_as_an_image_is_pulled_into_a_fresh_sandbox_once() {
     assert_eq!(code, 0);
     assert_eq!(err, "");
 
+    // [ADR 0191] Pulled again whole (--force): the layer the folder came from isn't downloaded,
+    // its files are linked from the folder, and the store checks out as a download's would.
+    let (code, out, err) = pull(&["--image", &image, "--force", "--format", "json"], &[]);
+    assert_eq!(code, 0, "{err}");
+    let relinked: Value = serde_json::from_str(&out).expect(&err);
+    hushrun_testkit::schema::assert_valid(&schema, &relinked);
+    assert_eq!(relinked["state"], "pulled", "{relinked}");
+    assert_eq!(relinked["downloaded_bytes"], 0, "{relinked}");
+    assert!(
+        relinked["layers_on_disk"].as_u64().unwrap() >= 1,
+        "{relinked}"
+    );
+    assert!(
+        !registry.sent().contains(&layer),
+        "a layer on disk was downloaded"
+    );
+    // A file on disk that isn't what the layer holds: the check catches it, and the store is
+    // pulled again whole, downloading the layer.
+    let mut files = Vec::new();
+    let mut stack = vec![sandbox.join("parts")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    let damaged = files.first().expect("a file of the store").clone();
+    std::fs::write(&damaged, b"not what the layer holds").unwrap();
+    let (code, out, err) = pull(&["--image", &image, "--force", "--format", "json"], &[]);
+    assert_eq!(code, 0, "{err}");
+    let whole: Value = serde_json::from_str(&out).expect(&err);
+    assert_eq!(whole["layers_on_disk"], 0, "{whole}");
+    assert!(
+        registry.sent().contains(&layer),
+        "the layer wasn't downloaded"
+    );
+    assert_ne!(
+        std::fs::read(&damaged).unwrap(),
+        b"not what the layer holds"
+    );
+
     // hushrun.yaml names no signer and --require-signed: refused, and the folder is as it was.
     let before = std::fs::read(sandbox.join("packages.json")).unwrap();
     r.write("hushrun.yaml", &policy(None));

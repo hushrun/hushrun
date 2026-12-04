@@ -1118,21 +1118,7 @@ impl crate::Artifacts {
         most: u64,
         dir: &Path,
     ) -> Result<Vec<PathBuf>, ArtifactError> {
-        let what = repository.at_digest(&manifest.digest());
-        let json: Value = serde_json::from_slice(&manifest.bytes)
-            .map_err(|e| ArtifactError::Invalid(format!("{what}'s manifest: {e}")))?;
-        let layers = json["layers"]
-            .as_array()
-            .ok_or_else(|| ArtifactError::Invalid(format!("{what} names no layers")))?;
-        let digests = layers
-            .iter()
-            .map(|layer| {
-                layer["digest"]
-                    .as_str()
-                    .and_then(|d| Digest::parse(d).ok())
-                    .ok_or_else(|| ArtifactError::Invalid(format!("{what}: a layer's digest")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let digests = Self::layer_digests(repository, manifest)?;
         let io = |path: &Path, e: io::Error| {
             ArtifactError::Invalid(format!("writing {}: {e}", path.display()))
         };
@@ -1150,6 +1136,50 @@ impl crate::Artifacts {
                 out.push(path);
             }
             Ok(out)
+        })
+    }
+
+    /// The digests of `manifest`'s layers, in order.
+    pub fn layer_digests(
+        repository: &Repository,
+        manifest: &Manifest,
+    ) -> Result<Vec<Digest>, ArtifactError> {
+        let what = repository.at_digest(&manifest.digest());
+        let json: Value = serde_json::from_slice(&manifest.bytes)
+            .map_err(|e| ArtifactError::Invalid(format!("{what}'s manifest: {e}")))?;
+        let layers = json["layers"]
+            .as_array()
+            .ok_or_else(|| ArtifactError::Invalid(format!("{what} names no layers")))?;
+        layers
+            .iter()
+            .map(|layer| {
+                layer["digest"]
+                    .as_str()
+                    .and_then(|d| Digest::parse(d).ok())
+                    .ok_or_else(|| ArtifactError::Invalid(format!("{what}: a layer's digest")))
+            })
+            .collect()
+    }
+
+    /// Downloads the layer `digest` of `repository`, at most `most` bytes, to the file `path`,
+    /// checked against its digest as [`Self::pull_layers`] checks each.
+    pub fn pull_layer(
+        &self,
+        repository: &Repository,
+        digest: &Digest,
+        most: u64,
+        path: &Path,
+    ) -> Result<(), ArtifactError> {
+        let io = |e: io::Error| ArtifactError::Invalid(format!("writing {}: {e}", path.display()));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        self.runtime.block_on(async {
+            let mut file = io::BufWriter::new(fs::File::create(path).map_err(io)?);
+            self.registry
+                .pull_blob_to(repository, digest, most, &mut file)
+                .await?;
+            file.flush().map_err(io)
         })
     }
 
