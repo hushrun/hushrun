@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-04
+
 ### Changed
 
 - Contract: **`hushrun init` leaves the documentation nothing names out of a repository of one
