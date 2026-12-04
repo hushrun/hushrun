@@ -146,7 +146,16 @@ fn git_worktree_mode() {
         // Write the files, then digest what `git add -A && git commit` would record.
         git::run(dir, &["checkout-index", "-a", "-f"], None);
         let vcs = Git::open(dir, git_options(ReaderChoice::Auto)).unwrap();
-        Some(digests(&vcs, &Snapshot::Worktree, vector))
+        hushrun_vcs::git::forget_kept_index();
+        let fresh = digests(&vcs, &Snapshot::Worktree, vector);
+        // \[ADR 0184\] A second digest, from the first one's index, says the same.
+        let again = digests(&vcs, &Snapshot::Worktree, vector);
+        if again != fresh {
+            return Some(Err(format!(
+                "a second digest from the first one's index says {again:?}, a fresh one {fresh:?}"
+            )));
+        }
+        Some(fresh)
     });
 }
 

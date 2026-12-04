@@ -20,6 +20,17 @@ use crate::{
     EntrySink, Error, HashStats, Listing, Options, Revision, Snapshot, Vcs, effective_jobs,
 };
 
+/// \[ADR 0184\] Forgets the temporary index this process's last worktree digest kept: the next
+/// one copies the real index again.
+pub fn forget_kept_index() {
+    cli::kept::forget();
+}
+
+/// \[ADR 0184\] How many worktree digests of this process started from the last one's index.
+pub fn kept_index_reuses() -> u64 {
+    cli::kept::reused()
+}
+
 /// Which object reader to use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReaderChoice {
@@ -229,7 +240,12 @@ impl Vcs for Git {
         let revision = match at {
             Snapshot::Rev(rev) => self.resolve(rev)?,
             Snapshot::Worktree => {
-                let tree = cli::worktree_tree(&self.root)?;
+                // \[ADR 0184\] gix knows where the index is: no git to ask.
+                let index = match &self.reader {
+                    Reader::Gix(repo) => gix_reader::index_path(repo),
+                    Reader::Cli => None,
+                };
+                let tree = cli::worktree_tree(&self.root, index.as_deref())?;
                 // The revision is still HEAD's (for traceability); the content is the tree.
                 let mut revision = self.resolve("HEAD").unwrap_or_else(|_| Revision {
                     vcs: "git".into(),

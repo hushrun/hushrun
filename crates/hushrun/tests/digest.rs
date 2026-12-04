@@ -373,10 +373,10 @@ fn version() {
         .stdout(predicate::str::starts_with("hushrun "));
 }
 
-/// Each `git` the worktree digest starts, as a stand-in on `PATH` that logs its arguments and
-/// runs the real one, and the digest it gave.
+/// Each `git` that `hushrun ARGS` starts, as a stand-in on `PATH` that logs its arguments and
+/// runs the real one, with `vars` besides, and what it printed.
 #[cfg(unix)]
-fn gits_of_a_worktree_digest(r: &Repo) -> (Vec<String>, String) {
+fn gits_of(r: &Repo, args: &[&str], vars: &[(&str, &std::ffi::OsStr)]) -> (Vec<String>, String) {
     use std::os::unix::fs::PermissionsExt as _;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let real = std::env::split_paths(&path)
@@ -396,34 +396,53 @@ fn gits_of_a_worktree_digest(r: &Repo) -> (Vec<String>, String) {
     std::fs::set_permissions(shim.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut paths = vec![shim];
     paths.extend(std::env::split_paths(&path));
-    let digest = stdout(
-        hushrun(&r.root, &r.cache)
-            .env("PATH", std::env::join_paths(paths).unwrap())
-            .args(["digest", "--worktree"]),
-    );
+    let mut cmd = hushrun(&r.root, &r.cache);
+    cmd.env("PATH", std::env::join_paths(paths).unwrap());
+    // Nothing of the machine's: no CI, no backend, no other run.
+    for var in [
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "HUSHRUN_BACKEND",
+        "HUSHRUN_TOKEN",
+        "HUSHRUN_AGENT",
+        "HUSHRUN_INSIDE_RUN",
+        "HUSHRUN_DETACH",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (name, value) in vars {
+        cmd.env(name, value);
+    }
+    let printed = stdout(cmd.args(args));
     let gits = std::fs::read_to_string(&log)
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
         .collect();
-    (gits, digest)
+    (gits, printed)
+}
+
+/// Each `git` the worktree digest starts, and the digest it gave.
+#[cfg(unix)]
+fn gits_of_a_worktree_digest(r: &Repo) -> (Vec<String>, String) {
+    gits_of(r, &["digest", "--worktree"], &[])
 }
 
 // covers: D-10
 // A worktree digest is what every `hushrun run` pays, twice when the command runs (before it, and
 // after, to see the files didn't change under it), and each git it starts costs about 10 ms on
-// macOS: it asks git once for the index and whether it is split, then `add -A` and `write-tree`,
-// and reads HEAD only for a split index.
+// macOS: \[ADR 0184\] gix says where the index is, then git runs `add -A` and `write-tree`; git
+// is asked for the index, and reads HEAD, only for a split index.
 #[cfg(unix)]
 #[test]
-fn a_worktree_digest_starts_git_three_times() {
+fn a_worktree_digest_starts_git_twice() {
     let r = repo();
     write(&r.root, "services/api/new.go", b"package main\n");
     let (gits, digest) = gits_of_a_worktree_digest(&r);
-    assert_eq!(gits.len(), 3, "{gits:#?}");
-    assert!(gits[0].contains("rev-parse"), "{gits:#?}");
-    assert!(gits[1].contains("add -A"), "{gits:#?}");
-    assert!(gits[2].contains("write-tree"), "{gits:#?}");
+    assert_eq!(gits.len(), 2, "{gits:#?}");
+    assert!(gits[0].contains("add -A"), "{gits:#?}");
+    assert!(gits[1].contains("write-tree"), "{gits:#?}");
     git::commit_all(&r.root, "new");
     assert_eq!(
         digest,
@@ -441,4 +460,30 @@ fn a_worktree_digest_starts_git_three_times() {
     );
     git::commit_all(&r.root, "split");
     assert_eq!(digest, stdout(hushrun(&r.root, &r.cache).arg("digest")));
+}
+
+// covers: D-10, C-14
+// \[ADR 0184\] A run of a check on a dirty tree digests the worktree before COMMAND and after it:
+// the second starts from the first's index, and neither asks git where the index is.
+#[cfg(unix)]
+#[test]
+fn a_run_on_a_dirty_tree_starts_git_at_most_five_times() {
+    let r = repo();
+    write(&r.root, "services/api/new.go", b"package main\n");
+    let home = r.root.join("../home");
+    std::fs::create_dir_all(&home).unwrap();
+    let credentials = home.join("none/credentials.json");
+    let vars: [(&str, &std::ffi::OsStr); 4] = [
+        ("HOME", home.as_os_str()),
+        ("HUSHRUN_CREDENTIALS", credentials.as_os_str()),
+        ("HUSHRUN_NO_UPDATE_CHECK", "1".as_ref()),
+        ("HUSHRUN_DETACH", "off".as_ref()),
+    ];
+    let (gits, _) = gits_of(&r, &["run", "unit", "--", "true"], &vars);
+    assert!(gits.len() <= 5, "{} gits: {gits:#?}", gits.len());
+    assert_eq!(
+        gits.iter().filter(|g| g.contains("rev-parse")).count(),
+        0,
+        "{gits:#?}"
+    );
 }

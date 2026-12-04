@@ -683,51 +683,47 @@ pub(crate) fn fetch_commit(root: &Path, remote: &str, sha: &str) -> Result<(), E
 }
 
 /// The tree `git add -A && git commit` would record now, built in a temporary index so the
-/// real index is never modified (D-10).
-pub(crate) fn worktree_tree(root: &Path) -> Result<String, Error> {
-    // One git for the index and, on a second line, the shared index it refers to when it is
-    // split: every `hushrun run` digests the worktree, and each git costs about 10 ms on macOS.
-    let paths = run_text(
-        root,
-        [
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "index",
-            "--shared-index-path",
-        ],
-        &[],
-    )?;
-    let mut lines = paths.lines();
-    let index = lines.next().unwrap_or_default();
-    let split = lines.next().is_some_and(|shared| !shared.trim().is_empty());
-    let dir = tempfile::tempdir().map_err(|source| Error::Io {
-        path: std::env::temp_dir(),
-        source,
-    })?;
-    let temp_index = dir.path().join("index");
-    let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", temp_index.as_os_str())];
+/// real index is never modified (D-10). `index` is the real index's path where the caller knows it
+/// and it isn't split; otherwise git says where it is.
+///
+/// \[ADR 0184\] A process's second worktree digest, such as the one after COMMAND (C-14), starts
+/// from the first one's temporary index while the real index is as it was then: the same
+/// modification time, size and file. git then hashes only what changed since, not every file the
+/// real index doesn't know, and nothing copies the index again.
+pub(crate) fn worktree_tree(root: &Path, index: Option<&Path>) -> Result<String, Error> {
+    let index = match index {
+        Some(index) => index.to_path_buf(),
+        None => {
+            // One git for the index and, on a second line, the shared index it refers to when
+            // it is split.
+            let paths = run_text(
+                root,
+                [
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "index",
+                    "--shared-index-path",
+                ],
+                &[],
+            )?;
+            let mut lines = paths.lines();
+            let index = std::path::PathBuf::from(lines.next().unwrap_or_default());
+            if lines.next().is_some_and(|shared| !shared.trim().is_empty()) {
+                return split_worktree_tree(root);
+            }
+            index
+        }
+    };
+    let temp = kept::start(root, &index)?;
+    let tree = add_and_write(root, &temp.index())?;
+    kept::keep(temp);
+    Ok(tree)
+}
 
-    let index = Path::new(index);
-    if split {
-        // A split index refers to shared files: start from HEAD instead (every file is
-        // re-hashed, which is slower but correct).
-        let has_head = run_text(
-            root,
-            ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            &[],
-        )
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-        let tree: &[&str] = if has_head {
-            &["read-tree", "HEAD"]
-        } else {
-            &["read-tree", "--empty"]
-        };
-        run(root, tree, &env)?;
-    } else if index.exists() {
-        copy_index(index, &temp_index)?;
-    }
+/// `git add -A` and `git write-tree` in the index at `temp`: the tree id.
+fn add_and_write(root: &Path, temp: &Path) -> Result<String, Error> {
+    let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", temp.as_os_str())];
     // Never write a new split index next to the real one.
     run(root, ["-c", "core.splitIndex=false", "add", "-A"], &env)?;
     let tree = run_text(root, ["-c", "core.splitIndex=false", "write-tree"], &env)?;
@@ -740,18 +736,157 @@ pub(crate) fn worktree_tree(root: &Path) -> Result<String, Error> {
     Ok(tree)
 }
 
+/// [`worktree_tree`] where the real index is split: it refers to shared files, so start from
+/// HEAD instead (every file is re-hashed, which is slower but correct), in an index of its own.
+fn split_worktree_tree(root: &Path) -> Result<String, Error> {
+    let dir = tempfile::tempdir().map_err(|source| Error::Io {
+        path: std::env::temp_dir(),
+        source,
+    })?;
+    let temp_index = dir.path().join("index");
+    let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", temp_index.as_os_str())];
+    let has_head = run_text(
+        root,
+        ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        &[],
+    )
+    .map(|v| !v.is_empty())
+    .unwrap_or(false);
+    let tree: &[&str] = if has_head {
+        &["read-tree", "HEAD"]
+    } else {
+        &["read-tree", "--empty"]
+    };
+    run(root, tree, &env)?;
+    add_and_write(root, &temp_index)
+}
+
+/// \[ADR 0184\] The temporary index of this process's last worktree digest, kept for the next
+/// one: one home, taken out while a digest uses it and put back only when the digest succeeded.
+pub(crate) mod kept {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use crate::Error;
+
+    /// What says a real index is the one a temporary index was copied from: its size,
+    /// modification time and file (device and inode, on Unix). git replaces an index it writes
+    /// by renaming a new file over it, so any write changes the file.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Stamp {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        file: Option<(u64, u64)>,
+    }
+
+    impl Stamp {
+        pub(crate) fn of(meta: &std::fs::Metadata) -> Stamp {
+            #[cfg(unix)]
+            let file = {
+                use std::os::unix::fs::MetadataExt as _;
+                Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let file = None;
+            Stamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                file,
+            }
+        }
+    }
+
+    /// A temporary index, and the real index it started from as it was then: `None` when there
+    /// was none.
+    pub(crate) struct Temp {
+        root: PathBuf,
+        real: PathBuf,
+        from: Option<Stamp>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Temp {
+        pub(crate) fn index(&self) -> PathBuf {
+            self.dir.path().join("index")
+        }
+    }
+
+    static KEPT: Mutex<Option<Temp>> = Mutex::new(None);
+
+    /// How many digests started from a kept index, in this process.
+    static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// How many digests of this process started from the last one's index.
+    pub fn reused() -> u64 {
+        REUSED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The real index `real` of `root` as it is now, by its path.
+    fn now(real: &Path) -> Option<Stamp> {
+        std::fs::metadata(real).ok().map(|meta| Stamp::of(&meta))
+    }
+
+    /// The temporary index a digest of `root` starts from: the kept one, when it is of `root` and
+    /// `real` and `real` is as it was when it was copied; else a new copy of `real`, or none.
+    pub(crate) fn start(root: &Path, real: &Path) -> Result<Temp, Error> {
+        let stamp = now(real);
+        let kept = KEPT.lock().map(|mut kept| kept.take()).unwrap_or(None);
+        if let Some(kept) = kept
+            && kept.root == root
+            && kept.real == real
+            && kept.from == stamp
+            && kept.index().exists()
+        {
+            tracing::debug!("the worktree's digest starts from the last one's index");
+            REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(kept);
+        }
+        let dir = tempfile::tempdir().map_err(|source| Error::Io {
+            path: std::env::temp_dir(),
+            source,
+        })?;
+        let index = dir.path().join("index");
+        let from = match stamp {
+            Some(_) => Some(super::copy_index(real, &index)?),
+            None => None,
+        };
+        Ok(Temp {
+            root: root.to_path_buf(),
+            real: real.to_path_buf(),
+            from,
+            dir,
+        })
+    }
+
+    /// Keeps `temp` for the next digest of this process, in place of any other.
+    pub(crate) fn keep(temp: Temp) {
+        if let Ok(mut kept) = KEPT.lock() {
+            *kept = Some(temp);
+        }
+    }
+
+    /// Forgets the kept index: the next digest copies the real one.
+    pub fn forget() {
+        if let Ok(mut kept) = KEPT.lock() {
+            *kept = None;
+        }
+    }
+}
+
 /// A copy of `index` that keeps its modification time. Git believes a file whose size and time
 /// match its entry, unless that entry is as new as the index: only then does it read the bytes,
 /// which is all that shows an edit of the same size in the second the file was added. A copy dated
 /// now, as a plain one is on Linux, tells git to believe the entry, and `add -A` keeps the old
-/// bytes in the tree.
-fn copy_index(index: &Path, copy: &Path) -> Result<(), Error> {
-    let write = || -> std::io::Result<()> {
+/// bytes in the tree. The stamp of the file it read, as it was when it was opened.
+fn copy_index(index: &Path, copy: &Path) -> Result<kept::Stamp, Error> {
+    let write = || -> std::io::Result<kept::Stamp> {
         let mut from = std::fs::File::open(index)?;
-        let written = from.metadata()?.modified()?;
+        let meta = from.metadata()?;
+        let written = meta.modified()?;
         let mut to = std::fs::File::create(copy)?;
         std::io::copy(&mut from, &mut to)?;
-        to.set_modified(written)
+        to.set_modified(written)?;
+        Ok(kept::Stamp::of(&meta))
     };
     write().map_err(|source| Error::Io {
         path: index.to_path_buf(),
