@@ -103,6 +103,7 @@ impl Repo {
     /// run git with a fixed identity, as the test kit's git does.
     fn hushrun_in(&self, dir: &Path) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(dir)
             .env("HUSHRUN_CACHE_DIR", self.root.join("cache"))
             .env("HUSHRUN_CREDENTIALS", self.root.join("credentials.json"))
@@ -1615,6 +1616,7 @@ fn sweeps_at_once_keep_every_new_result_and_a_stamp_that_cant_be_written_stops_n
     let children: Vec<_> = (0..6)
         .map(|n| {
             let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+            cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
             cmd.current_dir(&r.repo)
                 .env("HUSHRUN_CACHE_DIR", r.root.join("cache"))
                 .env("HUSHRUN_CREDENTIALS", r.root.join("credentials.json"))

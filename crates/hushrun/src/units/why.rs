@@ -429,7 +429,7 @@ pub fn explain(input: &WhyInput<'_>) -> Explanation {
                 );
                 out.detail.insert(
                     0,
-                    "an audit run may still run it: each run runs 2% of the test files that could be reused, at least one, chosen by their keys and the run's start".into(),
+                    "an audit run may still run it: each test file that could be reused runs anyway in 2% of runs, drawn from its key and the run's start".into(),
                 );
             }
             Choice::Passed(..) if test.is_none() && unfollowed.is_some() => {
@@ -492,7 +492,7 @@ pub fn explain(input: &WhyInput<'_>) -> Explanation {
                 );
                 out.detail.insert(
                     1,
-                    "an audit run may still run it: each run runs 2% of the test files that could be reused, at least one, chosen by their keys and the run's start".into(),
+                    "an audit run may still run it: each test file that could be reused runs anyway in 2% of runs, drawn from its key and the run's start".into(),
                 );
             }
             Choice::Passed(..) => {
@@ -504,7 +504,7 @@ pub fn explain(input: &WhyInput<'_>) -> Explanation {
                 );
                 out.detail.insert(
                     0,
-                    "an audit run may still run it: each run runs 2% of the test files that could be reused, at least one, chosen by their keys and the run's start".into(),
+                    "an audit run may still run it: each test file that could be reused runs anyway in 2% of runs, drawn from its key and the run's start".into(),
                 );
             }
             Choice::Failed if lists.len() > 1 => says(
@@ -709,7 +709,7 @@ fn explain_test(
         (Err(why), _) => Err(why.clone()),
         (_, false) => Err("its key can't be computed".into()),
     };
-    let audit = "an audit run may still run it: each run runs 2% of the tests that could be reused one by one, at least one, chosen by their keys and the run's start";
+    let audit = "an audit run may still run it: each test that could be reused one by one runs anyway in 2% of runs, drawn from its key and the run's start";
     let lookup = match looked {
         Ok(lookup) if !lookup.reuse.allows_reuse() => {
             says(

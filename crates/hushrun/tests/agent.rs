@@ -76,6 +76,7 @@ impl Sandbox {
     /// cache and no key are around unless a test puts them there, so `vars` is all it has.
     fn hushrun_in(&self, name: &str, vars: &[(&str, &str)]) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         // These tests read what a run recorded as soon as it returns: the run does its own work
         // (C-172), and waits for its lookup's answer whatever the machine's speed (C-174), as
         // `.cargo/config.toml` says for every test that keeps its environment.

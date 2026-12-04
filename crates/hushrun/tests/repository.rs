@@ -340,6 +340,7 @@ fn gc_needs_a_duration() {
 /// `hushrun repository ls` in a fresh repository, with nothing of the machine's.
 fn ls_in(dir: &std::path::Path) -> std::process::Output {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     cmd.current_dir(dir)
         .args(["repository", "ls"])
         .env(

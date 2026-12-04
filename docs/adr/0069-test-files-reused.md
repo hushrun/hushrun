@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-10
+- **Amended by:** [0189](0189-an-audit-drawn-unit-by-unit.md) (decision 6: each unit drawn on its
+  own at 2%, with no floor of one)
 - **Rules:** C-5, C-10, C-12, C-26, C-27, C-32, C-33, C-34; relies on C-9, C-14, C-23, C-25, C-30,
   C-31, ADR 0032, 0044, 0047, 0048, 0060, 0067, 0068
 

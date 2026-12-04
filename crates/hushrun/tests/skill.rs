@@ -57,6 +57,7 @@ impl Place {
     /// hushrun in `dir`, with nothing inherited but `PATH`.
     fn command(&self, dir: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)

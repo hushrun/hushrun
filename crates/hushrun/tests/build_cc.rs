@@ -167,6 +167,7 @@ impl Machine {
 
     fn hushrun(&self, fake: &FakeBuild) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         for var in CLEARED {
             cmd.env_remove(var);
         }
@@ -482,13 +483,20 @@ fn a_frozen_relay_costs_a_build_one_wait_and_every_unit_compiles() {
     let a = Machine::new(dir.path(), "a", None);
     let (code, stderr) = a.build(&fake, &[]);
     assert_eq!(code, 0, "{stderr}");
-    // C: nothing of its own, so every unit would ask the relay. Each unit is timed by marks it
-    // leaves on either side of its compile, by their modification times, so that the test
-    // counts the units that waited for the relay, whatever a compile takes on this machine.
-    const WAIT: Duration = Duration::from_millis(4000);
+    // C: nothing of its own, so every unit would ask the relay. The test and the script take
+    // turns by marks, never by the clock: the script says it started (`started`, after the
+    // session's folder), waits for `go`, compiles the first unit while the relay is frozen,
+    // and waits for `thawed` before the others, which a live relay would serve from A's blocks.
     let c = Machine::new(dir.path(), "c", Some(&a.repo));
-    let mut script = String::from("sleep 3; set -e; rm -rf build; mkdir -p build");
-    for name in SOURCES {
+    let wait_for = |mark: &str| format!("; while [ ! -e ../{mark} ]; do sleep 0.05; done");
+    let mut script =
+        String::from("printf %s \"${HUSHRUN_BUILD_SESSION:?}\" > ../session; : > ../started");
+    script.push_str(&wait_for("go"));
+    script.push_str("; set -e; rm -rf build; mkdir -p build");
+    for (i, name) in SOURCES.iter().enumerate() {
+        if i == 1 {
+            script.push_str(&wait_for("thawed"));
+        }
         script.push_str(&format!(
             "; : > ../{name}.start; ${{HUSHRUN_CC:?}} cc -Iinclude -Wall -O1 -MD -MF build/{name}.o.d -c src/{name}.c -o build/{name}.o; : > ../{name}.end"
         ));
@@ -496,43 +504,56 @@ fn a_frozen_relay_costs_a_build_one_wait_and_every_unit_compiles() {
     script.push_str("; : > ../t1");
     let mut cmd = c.hushrun(&fake);
     cmd.args(["run", "build", "--force", "--", "sh", "-c", &script])
-        .env("HUSHRUN_CC_RELAY_WAIT_MS", WAIT.as_millis().to_string())
+        .env("HUSHRUN_CC_RELAY_WAIT_MS", "1000")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let child = cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    // Frozen, not gone: the relay is a thread of hushrun's own process.
+    let mut child = cmd.spawn().unwrap();
     let pid = child.id().to_string();
-    Command::new("kill").args(["-STOP", &pid]).status().unwrap();
-    let t1 = c.root.join("t1");
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !t1.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Command::new("kill").args(["-CONT", &pid]).status().unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(t1.exists(), "the build hung with a frozen relay: {stderr}");
-    let mark = |n: String| {
-        std::fs::metadata(c.root.join(n))
-            .unwrap()
-            .modified()
-            .unwrap()
+    let until = |child: &mut std::process::Child, mark: &str| {
+        while !c.root.join(mark).exists() && Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        c.root.join(mark).exists()
     };
-    let took: Vec<Duration> = SOURCES
-        .iter()
-        .map(|name| {
-            mark(format!("{name}.end"))
-                .duration_since(mark(format!("{name}.start")))
-                .unwrap_or_default()
-        })
-        .collect();
-    // One wait: the first unit's question and the quick one after it go unanswered, and no
-    // unit asks the relay again. A unit that waited took the wait at least, however fast the
-    // machine; one that didn't takes a compile, a fraction of it however slow.
-    assert!(took[0] >= WAIT, "{took:?}: {stderr}");
-    let waited = took.iter().filter(|t| **t >= WAIT).count();
-    assert_eq!(waited, 1, "{took:?}: {stderr}");
+    let finish = |child: std::process::Child| {
+        let _ = Command::new("kill").args(["-CONT", &pid]).status();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    if !until(&mut child, "started") {
+        panic!("COMMAND never started: {}", finish(child));
+    }
+    let session = PathBuf::from(std::fs::read_to_string(c.root.join("session")).unwrap());
+    let down = session.join(hushrun_build::cc::share::RELAY_DOWN);
+    assert!(
+        !down.exists(),
+        "the relay was marked down before a question"
+    );
+    // Frozen, not gone: the relay is a thread of hushrun's own process, which is now running
+    // COMMAND, so the relay is up.
+    Command::new("kill").args(["-STOP", &pid]).status().unwrap();
+    std::fs::write(c.root.join("go"), "").unwrap();
+    let first = format!("{}.end", SOURCES[0]);
+    if !until(&mut child, &first) {
+        panic!("the first unit hung on a frozen relay: {}", finish(child));
+    }
+    // The first unit's question went unanswered, and it marked the relay down for the run.
+    let marked = down.exists();
+    Command::new("kill").args(["-CONT", &pid]).status().unwrap();
+    std::fs::write(c.root.join("thawed"), "").unwrap();
+    let stderr = finish(child);
+    assert!(
+        marked,
+        "the first unit didn't mark the relay down: {stderr}"
+    );
+    assert!(c.root.join("t1").exists(), "the build didn't end: {stderr}");
+    // No unit asked the relay after the mark: the relay answers again by now, and a question
+    // would have reused A's block instead of compiling.
+    assert!(cc_line(&stderr).contains("0 reused, 3 built"), "{stderr}");
     for name in SOURCES {
         assert_eq!(a.object(name), c.object(name), "{name}.o");
     }

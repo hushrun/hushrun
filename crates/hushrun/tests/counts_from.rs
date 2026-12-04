@@ -189,6 +189,7 @@ impl Repo {
 
     fn hushrun_with(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         self.env(&mut cmd);
         cmd.envs(vars.iter().copied());
         cmd.args(args).output().expect("hushrun")
@@ -496,6 +497,7 @@ fn a_tool_that_reads_stdin_finds_it_closed() {
     let r = Repo::new(&go_rule());
     r.tool("go", "read -r line\necho go1.25.14\n");
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     // Held open, a tool that reads it would wait out its 10 s, and not count.
     let mut child = cmd
@@ -532,6 +534,7 @@ fn a_tool_is_asked_where_the_command_runs_with_the_path_it_gets() {
 
     let path = format!("{}:{}", dotbin.display(), r.bin.display());
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     let out = cmd
         .current_dir(r.repo.join("web"))
@@ -549,6 +552,7 @@ fn a_tool_is_asked_where_the_command_runs_with_the_path_it_gets() {
 
     // Without that PATH, a command starts the machine's, so this doesn't count.
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     let out = cmd
         .current_dir(r.repo.join("web"))
@@ -581,6 +585,7 @@ fn a_node_npm_would_run_has_to_meet_the_rule_too() {
     git::commit_all(&r.repo, "web");
     let in_web = |args: &[&str]| {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         r.env(&mut cmd);
         cmd.current_dir(r.repo.join("web"))
             .args(args)

@@ -20,6 +20,33 @@ pub(super) fn open(root: &Path) -> Result<gix::ThreadSafeRepository, Error> {
         .map_err(gix_err)
 }
 
+/// \[ADR 0184\] The repository's index, where git would find it without being asked, and it
+/// isn't split: `None` when a variable git reads names another place (`GIT_DIR`,
+/// `GIT_INDEX_FILE`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`), which the repository was opened without,
+/// or when the index's folder holds a shared index (`sharedindex.*`), which only git can say the
+/// index refers to.
+pub(super) fn index_path(repo: &gix::ThreadSafeRepository) -> Option<std::path::PathBuf> {
+    let named = [
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some());
+    if named {
+        return None;
+    }
+    let index = repo.to_thread_local().index_path();
+    let folder = index.parent()?;
+    let shared = std::fs::read_dir(folder).ok()?.any(|entry| {
+        entry
+            .ok()
+            .is_some_and(|e| e.file_name().to_string_lossy().starts_with("sharedindex."))
+    });
+    (!shared && index.is_absolute()).then_some(index)
+}
+
 pub(super) fn object_format(repo: &gix::ThreadSafeRepository) -> String {
     match repo.to_thread_local().object_hash() {
         gix::hash::Kind::Sha1 => "sha1".to_string(),

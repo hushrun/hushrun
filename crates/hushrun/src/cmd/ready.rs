@@ -104,9 +104,20 @@ pub struct Report {
     /// `--strict`: every check has to have passed.
     #[serde(skip)]
     strict: bool,
+    /// \[ADR 0190\] The outbox's entries whose outcome a note says: marked told by whoever
+    /// prints the report ([`Report::told`]).
+    #[serde(skip)]
+    pub telling: Vec<crate::outbox::Entry>,
 }
 
 impl Report {
+    /// \[ADR 0190\] Once the report is printed: the outcomes its notes said are told.
+    pub fn told(&self) {
+        if let Some(dir) = crate::outbox::directory() {
+            crate::outbox::told(&dir, &self.telling);
+        }
+    }
+
     /// The checks left to run here.
     pub fn missing(&self) -> impl Iterator<Item = &Item> {
         self.checks.iter().filter(|i| i.state == State::Missing)
@@ -283,6 +294,7 @@ pub fn run(global: &GlobalOpts, args: &ReadyArgs) -> CmdResult {
         }
         _ => output::print(&report.text(args.worktree))?,
     }
+    report.told();
     Ok(if report.ready {
         Exit::Ok
     } else {
@@ -307,6 +319,7 @@ pub fn evaluate(global: &GlobalOpts, target: &Target<'_>) -> Result<Report, Fail
         results: None,
         runs_outside: false,
         strict: false,
+        telling: Vec::new(),
     };
     let mut in_place = false;
     // \[ADR 0062\] A repository that deploys with hushrun requires its checks' evidence: `deploy`
@@ -653,6 +666,11 @@ fn runs(
         Ok(Selection::On(backend)) => {
             // \[ADR 0142\] What waited while the backend was out of reach (C-143).
             let _ = backend.flush_waiting(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry));
+            // \[ADR 0190\] A note per result of this repository the outbox still holds, or
+            // that ended without the backend taking it and nobody was told.
+            let (notes, telling) = outbox_notes(&backend, repository_of(content).as_deref());
+            report.notes.extend(notes);
+            report.telling = telling;
             backend
         }
         Ok(Selection::Off(off)) => {
@@ -687,11 +705,14 @@ fn runs(
     let mut codes: BTreeMap<Option<String>, Result<Scoped, String>> = BTreeMap::new();
     let mut marks_stay = None;
     let mut any = false;
+    // \[ADR 0183\] First each check's key, in order; then every key's lookup at once (C-12);
+    // then what each check's answer says, in the same order.
+    let mut steps: Vec<Step<'_>> = Vec::new();
     for run in &wrapped {
         let parts = match &run.key {
             Ok(parts) => parts,
             Err(why) => {
-                report.checks.push(ci(&run.check, why));
+                steps.push(Step::Said(ci(&run.check, why)));
                 continue;
             }
         };
@@ -701,7 +722,7 @@ fn runs(
         let code = match code {
             Ok(code) => &*code,
             Err(why) => {
-                report.checks.push(ci(&run.check, why));
+                steps.push(Step::Said(ci(&run.check, why)));
                 continue;
             }
         };
@@ -722,9 +743,10 @@ fn runs(
                 .map(|entry| entry.path.as_str()),
             root,
         ) {
-            report
-                .checks
-                .push(ci(&label, &format!("{UNREAD}: {}", unread.says())));
+            steps.push(Step::Said(ci(
+                &label,
+                &format!("{UNREAD}: {}", unread.says()),
+            )));
             continue;
         }
         let Ok((key, rule)) = results::run_key(
@@ -738,10 +760,46 @@ fn runs(
         ) else {
             continue;
         };
-        let latest = match here {
-            Some(_) => backend.latest(&key),
-            None => backend.latest_for_ci(&key, repository.as_deref()),
+        steps.push(Step::Ask(Ask {
+            run,
+            parts,
+            label,
+            key,
+            rule,
+        }));
+    }
+    let keys: Vec<Digest> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Ask(ask) => Some(ask.key),
+            Step::Said(_) => None,
+        })
+        .collect();
+    let mut answers = match here {
+        Some(_) => backend.latest_many(&keys),
+        None => backend.latest_many_for_ci(&keys, repository.as_deref()),
+    }
+    .into_iter();
+    for step in steps {
+        let Ask {
+            run,
+            parts,
+            label,
+            key,
+            rule,
+        } = match step {
+            Step::Said(item) => {
+                report.checks.push(item);
+                continue;
+            }
+            Step::Ask(ask) => ask,
         };
+        let Some(Ok(code)) = codes.get(&parts.scope) else {
+            continue;
+        };
+        let latest = answers
+            .next()
+            .unwrap_or_else(|| Err(anyhow::anyhow!("no answer for this check's key")));
         let recorded_by = latest.as_ref().ok().and_then(|l| l.recorded_by.clone());
         let ci_only = matches!(&latest, Ok(latest) if latest.ci_only);
         let failed = matches!(
@@ -921,6 +979,74 @@ fn runs(
     any
 }
 
+/// \[ADR 0190\] `ready`'s notes of the outbox for `repository`: one per result still waiting to be
+/// sent, and one per result that ended without the backend taking it that nobody was told, with
+/// those entries, to mark told once the notes are printed.
+fn outbox_notes(
+    backend: &Backend,
+    repository: Option<&str>,
+) -> (Vec<String>, Vec<crate::outbox::Entry>) {
+    let Some(dir) = crate::outbox::directory() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(base) = backend.base() else {
+        return (Vec::new(), Vec::new());
+    };
+    let org = backend.org().unwrap_or_default();
+    let ours = |entry: &crate::outbox::Entry| {
+        entry.base == base && entry.result.repository.as_deref() == repository
+    };
+    let now = crate::outbox::now_ms();
+    let mut notes = Vec::new();
+    let mut waiting: Vec<crate::outbox::Entry> = crate::outbox::entries(&dir)
+        .into_iter()
+        .filter(|entry| {
+            ours(entry)
+                && entry.result.result != Verdict::Skip
+                && matches!(
+                    crate::outbox::decide(entry.state, entry.created_at, now, None),
+                    crate::outbox::State::Pending | crate::outbox::State::Ran
+                )
+        })
+        .collect();
+    waiting.sort_by_key(|entry| entry.created_at);
+    for entry in &waiting {
+        let why = entry
+            .last_error
+            .as_deref()
+            .map(|why| format!(" ({why})"))
+            .unwrap_or_default();
+        notes.push(format!(
+            "{}: its last result here waits on this machine to be sent to {org}{why}",
+            entry.result.check
+        ));
+    }
+    let untold = crate::outbox::untold(&dir, &ours);
+    for entry in &untold {
+        notes.push(format!(
+            "{}: {}",
+            entry.result.check,
+            results::outcome_line(entry, &org)
+        ));
+    }
+    (notes, untold)
+}
+
+/// \[ADR 0183\] A check of `ready`'s, between its key and its lookup: said already, or to ask for.
+enum Step<'a> {
+    Said(Item),
+    Ask(Ask<'a>),
+}
+
+/// \[ADR 0183\] A check whose key is known, waiting for its lookup's answer.
+struct Ask<'a> {
+    run: &'a WrappedRun,
+    parts: &'a setup::RunKey,
+    label: String,
+    key: Digest,
+    rule: Option<hushrun_core::counts_from::Rule>,
+}
+
 /// \[ADR 0175\] What this machine remembers of the check `parts` runs in `scope` of `repository`
 /// (C-175), never in CI.
 fn remembered(
@@ -1043,6 +1169,7 @@ fn tests_note(told: &TestsTold<'_>) -> Option<String> {
         counts: &counts,
         root,
         cwd: &root.join(&parts.cwd),
+        audit: crate::units::audit_rule(),
     })?;
     Some(crate::units::previewed_line(
         &previewed, told.label, told.here,

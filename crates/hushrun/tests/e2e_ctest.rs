@@ -191,6 +191,7 @@ impl Project {
 
     fn hushrun(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("PATH", &self.path)
             .env("HUSHRUN_CACHE_DIR", &self.cache)
@@ -2486,6 +2487,7 @@ fn a_ctest_that_ignores_every_filter_runs_the_command_unchanged() {
     let mut was = std::ffi::OsString::from("=");
     was.push(&path);
     let out = Command::new(env!("CARGO_BIN_EXE_hushrun"))
+        .env("HUSHRUN_TEST_AUDIT", "at-least-one")
         .current_dir(root.join("repo"))
         .env("PATH", &path)
         .env("HUSHRUN_UNITS", &units)

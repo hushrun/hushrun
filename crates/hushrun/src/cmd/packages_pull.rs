@@ -77,6 +77,7 @@ pub fn run(global: &GlobalOpts, args: &PackagesPullArgs) -> CmdResult {
         state: State::Resolved,
         downloaded: 0,
         trust: Trust::NotChecked,
+        carried: 0,
     };
     if args.resolve {
         return said(global, &pulled);
@@ -96,7 +97,7 @@ pub fn run(global: &GlobalOpts, args: &PackagesPullArgs) -> CmdResult {
         modes_and_links: Some(&keeps),
     };
     let wanted_platform = args.tag.is_none().then_some(platform.as_str());
-    let (downloaded, trust) = source
+    let (downloaded, trust, carried) = source
         .pull_into(&tag, &manifest, &dest, &unpack, |folder| {
             let packages = checked(folder, label.as_ref(), wanted_platform)
                 .map_err(|why| format!("{tag}: {why}"))?;
@@ -106,6 +107,7 @@ pub fn run(global: &GlobalOpts, args: &PackagesPullArgs) -> CmdResult {
     pulled.state = State::Pulled;
     pulled.downloaded = downloaded;
     pulled.trust = trust;
+    pulled.carried = carried;
     said(global, &pulled)
 }
 
@@ -305,6 +307,8 @@ struct Pulled {
     state: State,
     downloaded: u64,
     trust: Trust,
+    /// \[ADR 0191\] Layers already on disk, linked and not downloaded.
+    carried: usize,
 }
 
 /// What the line says of a store when `hushrun.yaml` names no signer of baked stores.
@@ -375,6 +379,7 @@ fn json_of(pulled: &Pulled) -> serde_json::Value {
     if pulled.state != State::Resolved {
         value["to"] = pulled.to.display().to_string().into();
         value["downloaded_bytes"] = pulled.downloaded.into();
+        value["layers_on_disk"] = pulled.carried.into();
         let (word, signer) = match &pulled.trust {
             Trust::Signed(signer) => ("named", Some(signer.clone())),
             Trust::Lockfiles => ("lockfiles", None),
@@ -649,6 +654,7 @@ mod tests {
                 state,
                 downloaded: 10,
                 trust,
+                carried: 1,
             });
             let wrong = hushrun_testkit::schema::violations(&schema, &value);
             assert!(wrong.is_empty(), "{wrong:?} in {value}");

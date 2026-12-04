@@ -15,7 +15,20 @@
 //! | `pending` | `refused` | the server refused it for good (4xx but 408 and 429) |
 //! | `pending` | `expired` | 7 days passed, by this machine's clock when read |
 //!
-//! `sent`, `refused` and `expired` stay as they are. An entry is written whole, through a
+//! `sent`, `refused` and `expired` stay as they are.
+//!
+//! \[ADR 0190\] What came of an entry is told once to a person: `untold` says it is still to tell.
+//! A `refused`, `dropped` or `expired` entry that is `untold` is what [`untold`] reads, which marks
+//! nothing; whoever printed it then calls [`told`], which clears it under the lock only if the
+//! entry is still the one printed. A flush a person runs (`hushrun flush`, the stop hook) prints
+//! each entry it settled so, by check, and tells it; any later run in the repository, and `hushrun
+//! ready`, tell the rest.
+//!
+//! \[ADR 0190\] A server that refused a record for the org's plan (402) leaves a stamp,
+//! `refused/<server>.json`, until the end of the plan's period or for an hour: evaluated when read
+//! ([`refused_until`]), never kept as a verdict, and removed by the next record a server takes. While
+//! it holds, a run records its result itself instead of leaving it for after it (C-173), so the
+//! refusal is said in the run. An entry is written whole, through a
 //! temporary file and a rename, and every read-change-write holds `outbox.lock`, so two runs at
 //! once never lose an entry. One flush runs at a time, holding `flush.lock`; it takes
 //! `outbox.lock` only to settle an entry, never across a request, and settles one only if it is
@@ -327,31 +340,46 @@ fn keep_as(
     )
 }
 
-/// \[ADR 0173\] What came of the results earlier runs of this check left (C-173) that nobody was
-/// told: each entry `dropped` or `refused` and still `untold` that `mine` takes, marked told
-/// under the lock, so that one run says it once.
-pub fn tell(dir: &Path, mine: &dyn Fn(&Entry) -> bool) -> Vec<Entry> {
-    let untold = |entry: &Entry| {
-        entry.untold && matches!(entry.state, State::Dropped | State::Refused) && mine(entry)
-    };
-    // Most runs find nothing: no lock for that.
-    if !entries(dir).iter().any(untold) {
-        return Vec::new();
+/// \[ADR 0173, ADR 0190\] What came of results earlier runs left (C-173) that nobody was told:
+/// each entry `dropped`, `refused` or `expired` and still `untold` that `mine` takes, oldest
+/// first. It marks nothing: whoever prints them calls [`told`] after.
+pub fn untold(dir: &Path, mine: &dyn Fn(&Entry) -> bool) -> Vec<Entry> {
+    let mut found: Vec<Entry> = entries(dir)
+        .into_iter()
+        .filter(|entry| entry.untold && is_settled_badly(entry.state) && mine(entry))
+        .collect();
+    found.sort_by_key(|entry| entry.created_at);
+    found
+}
+
+/// Whether an entry in `state` ended without the server taking it: what a person must hear.
+fn is_settled_badly(state: State) -> bool {
+    matches!(state, State::Dropped | State::Refused | State::Expired)
+}
+
+/// \[ADR 0190\] Marks `printed` told, under the lock: each only if the entry on disk is still the
+/// one printed (the same body, state and time), so a newer result kept meanwhile stays to tell.
+pub fn told(dir: &Path, printed: &[Entry]) {
+    if printed.iter().all(|entry| !entry.untold) {
+        return;
     }
     let Ok(_lock) = Lock::take(dir) else {
-        return Vec::new();
+        return;
     };
-    let mut told = Vec::new();
-    for mut entry in entries(dir) {
-        if !untold(&entry) {
+    for seen in printed {
+        let Some(mut entry) = read(dir, &seen.key, &seen.base).filter(|entry| {
+            entry.untold
+                && entry.id == seen.id
+                && entry.state == seen.state
+                && entry.created_at == seen.created_at
+        }) else {
             continue;
-        }
+        };
         entry.untold = false;
-        if write(dir, &entry).is_ok() {
-            told.push(entry);
+        if let Err(err) = write(dir, &entry) {
+            tracing::debug!("an entry told stays untold: {err}");
         }
     }
-    told
 }
 
 /// Every entry that reads, in no order.
@@ -393,7 +421,7 @@ pub fn local(
 }
 
 /// What a flush did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct Flushed {
     pub sent: usize,
     pub refused: usize,
@@ -401,6 +429,9 @@ pub struct Flushed {
     pub pending: usize,
     /// \[ADR 0173\] Results of runs whose files changed, which are never sent.
     pub dropped: usize,
+    /// \[ADR 0190\] Each entry this flush refused, dropped or gave up, as it is now: what a
+    /// person who ran the flush is told, by check.
+    pub settled: Vec<Entry>,
 }
 
 /// Holds `flush.lock` in `dir` while it lives: one flush at a time. It is another lock than
@@ -452,21 +483,22 @@ pub struct Sender<'a> {
     pub check: &'a mut dyn FnMut(&Entry) -> Outcome,
     /// Sends one entry, and says what the try found.
     pub send: &'a mut dyn FnMut(&Entry) -> Tried,
-    /// Sends several skips in one request, and says what the server made of each, in order;
-    /// `None` when the server has no such request, and each then goes alone.
-    pub send_skips: &'a mut dyn FnMut(&[Entry]) -> Option<Vec<Tried>>,
+    /// Sends several skips in one request, and says what the server made of each, in order:
+    /// `None` for each the request didn't settle, such as where the server has no such request,
+    /// which then goes alone.
+    pub send_skips: &'a mut dyn FnMut(&[Entry]) -> Vec<Option<Tried>>,
 }
 
 /// Settles `seen` by [`decide`] with what a try to send it found, holding the lock only for
 /// this: the entry is read again, and changed only if it is still the one that was sent (the
-/// same body, state and time), so a newer result kept meanwhile stays as it is. The state before
-/// and after; `None` when the entry is another by now.
+/// same body, state and time), so a newer result kept meanwhile stays as it is. The state before,
+/// and the entry after; `None` when the entry is another by now.
 fn settle(
     dir: &Path,
     seen: &Entry,
     tried: Option<(Outcome, Option<String>)>,
     now: i64,
-) -> io::Result<Option<(State, State)>> {
+) -> io::Result<Option<(State, Entry)>> {
     let _lock = Lock::take(dir)?;
     let Some(mut entry) = read(dir, &seen.key, &seen.base).filter(|entry| {
         entry.id == seen.id && entry.state == seen.state && entry.created_at == seen.created_at
@@ -494,7 +526,7 @@ fn settle(
     } else if outcome.is_some() || state != before {
         write(dir, &entry)?;
     }
-    Ok(Some((before, state)))
+    Ok(Some((before, entry)))
 }
 
 /// Sends the entries pending for `base` with `credential`, each with `send`, which says what the
@@ -515,7 +547,7 @@ pub fn flush(
             wait: None,
             check: &mut |_| Outcome::Changed,
             send,
-            send_skips: &mut |_| None,
+            send_skips: &mut |skips| vec![None; skips.len()],
         },
     )
 }
@@ -534,14 +566,30 @@ pub fn flush_with(
     };
     let mut flushed = Flushed::default();
     let now = now_ms();
-    let mut count = |settled: Option<(State, State)>, ours: bool| match settled {
-        Some((before, State::Sent)) if before != State::Sent => flushed.sent += 1,
-        Some((before, State::Refused)) if before != State::Refused => flushed.refused += 1,
-        Some((before, State::Expired)) if before != State::Expired => flushed.expired += 1,
-        Some((before, State::Dropped)) if before != State::Dropped => flushed.dropped += 1,
-        // Still pending; or another entry by now, which a newer run kept, pending too.
-        Some((_, State::Pending)) | None if ours => flushed.pending += 1,
-        _ => {}
+    let mut count = |settled: Option<(State, Entry)>, ours: bool| {
+        let after = settled.as_ref().map(|(_, entry)| entry.state);
+        match (settled.as_ref().map(|(before, _)| *before), after) {
+            (Some(before), Some(State::Sent)) if before != State::Sent => flushed.sent += 1,
+            (Some(before), Some(State::Refused)) if before != State::Refused => {
+                flushed.refused += 1
+            }
+            (Some(before), Some(State::Expired)) if before != State::Expired => {
+                flushed.expired += 1
+            }
+            (Some(before), Some(State::Dropped)) if before != State::Dropped => {
+                flushed.dropped += 1
+            }
+            // Still pending; or another entry by now, which a newer run kept, pending too.
+            (_, Some(State::Pending)) | (_, None) if ours => flushed.pending += 1,
+            _ => {}
+        }
+        // \[ADR 0190\] Each one that ended without the server taking it, to tell by check.
+        if let Some((before, entry)) = settled
+            && before != entry.state
+            && is_settled_badly(entry.state)
+        {
+            flushed.settled.push(entry);
+        }
     };
     // A server out of reach is out of reach for the rest: the others wait for the next flush.
     let mut down = false;
@@ -555,10 +603,12 @@ pub fn flush_with(
             let why = (found == Outcome::Changed)
                 .then(|| "the files changed while it ran, or right after".to_string());
             match settle(dir, &entry, Some((found, why)), now)? {
-                Some((_, State::Pending)) => match read(dir, &entry.key, &entry.base) {
-                    Some(now_pending) => entry = now_pending,
-                    None => continue,
-                },
+                Some((_, after)) if after.state == State::Pending => {
+                    match read(dir, &entry.key, &entry.base) {
+                        Some(now_pending) => entry = now_pending,
+                        None => continue,
+                    }
+                }
                 settled => {
                     count(settled, ours);
                     continue;
@@ -575,19 +625,19 @@ pub fn flush_with(
         count(settle(dir, &entry, tried, now)?, ours);
     }
     if !sender.skips || down {
-        for _ in &skips {
-            count(Some((State::Pending, State::Pending)), true);
+        for entry in &skips {
+            count(Some((State::Pending, entry.clone())), true);
         }
     } else {
-        let together = if skips.len() > 1 {
-            (sender.send_skips)(&skips).filter(|found| found.len() == skips.len())
+        let mut together = if skips.len() > 1 {
+            (sender.send_skips)(&skips)
         } else {
-            None
-        };
-        let mut together = together.map(Vec::into_iter);
+            Vec::new()
+        }
+        .into_iter();
         for entry in &skips {
-            let tried = match together.as_mut() {
-                Some(found) => found.next(),
+            let tried = match together.next().flatten() {
+                Some(found) => Some(found),
                 None if down => None,
                 None => Some((sender.send)(entry)),
             };
@@ -598,6 +648,79 @@ pub fn flush_with(
     let _lock = Lock::take(dir)?;
     prune(dir, now);
     Ok(Some(flushed))
+}
+
+/// \[ADR 0190\] The schema of the stamp a refusal for the org's plan leaves.
+const REFUSED_SCHEMA: &str = "hushrun.refused-until/v1";
+
+/// \[ADR 0190\] How long a refusal for the org's plan holds when the server says no period's end.
+pub const REFUSED_MS: i64 = 60 * 60 * 1000;
+
+/// \[ADR 0190\] A server refused a record for the org's plan (402): until when that holds, by this
+/// machine's clock, and its words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub schema: String,
+    pub base: String,
+    /// Milliseconds since the epoch.
+    pub until: i64,
+    pub why: String,
+}
+
+/// `<outbox>/refused/<16 hex of the server>.json`: beside the entries, never one of them.
+fn refused_path(dir: &Path, base: &str) -> PathBuf {
+    dir.join("refused")
+        .join(format!("{}.json", &Digest::of(base.as_bytes()).hex()[..16]))
+}
+
+/// \[ADR 0190\] Leaves the stamp of a 402 from `base`, `why` in its words, until `until` (ms), or
+/// [`REFUSED_MS`] from `now` when that is `None` or past: written whole, under the lock.
+pub fn refuse(dir: &Path, base: &str, why: &str, until: Option<i64>, now: i64) -> io::Result<()> {
+    let until = until
+        .filter(|until| *until > now)
+        .unwrap_or(now + REFUSED_MS);
+    let stamp = Refused {
+        schema: REFUSED_SCHEMA.to_string(),
+        base: base.to_string(),
+        until,
+        why: why.to_string(),
+    };
+    let _lock = Lock::take(dir)?;
+    let path = refused_path(dir, base);
+    let folder = path.parent().unwrap_or(dir);
+    std::fs::create_dir_all(folder)?;
+    let temp = temp_in(folder, "refused");
+    let written = (|| -> io::Result<()> {
+        let mut file = crate::credentials::create_private(&temp)?;
+        file.write_all(&serde_json::to_vec_pretty(&stamp)?)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// \[ADR 0190\] The refusal for the org's plan `base` last answered, while it holds at `now`:
+/// evaluated each time it is read, never kept as a verdict.
+pub fn refused_until(dir: &Path, base: &str, now: i64) -> Option<Refused> {
+    let bytes = std::fs::read(refused_path(dir, base)).ok()?;
+    serde_json::from_slice::<Refused>(&bytes)
+        .ok()
+        .filter(|stamp| stamp.schema == REFUSED_SCHEMA && stamp.base == base && now < stamp.until)
+}
+
+/// \[ADR 0190\] `base` took a record: no refusal for the org's plan holds any more.
+pub fn accepted(dir: &Path, base: &str) {
+    let path = refused_path(dir, base);
+    if !path.exists() {
+        return;
+    }
+    let Ok(_lock) = Lock::take(dir) else {
+        return;
+    };
+    let _ = std::fs::remove_file(path);
 }
 
 /// How long a settled entry, or a temporary file a writer left, stays: 7 days.
@@ -634,7 +757,7 @@ fn prune(dir: &Path, now: i64) {
 mod tests {
     use super::*;
 
-    fn result() -> RunResult {
+    pub(super) fn result() -> RunResult {
         serde_json::from_value(serde_json::json!({
             "schema": "hushrun.run-result/v0",
             "check": "unit",
@@ -714,7 +837,7 @@ mod tests {
                     tries += 1;
                     (Outcome::Accepted, None)
                 },
-                send_skips: &mut |_| None,
+                send_skips: &mut |skips| vec![None; skips.len()],
             },
         )
         .unwrap()
@@ -817,7 +940,7 @@ mod tests {
                 },
                 send_skips: &mut |skips| {
                     together += skips.len();
-                    Some(vec![(Outcome::Accepted, None); skips.len()])
+                    vec![Some((Outcome::Accepted, None)); skips.len()]
                 },
             },
         )
@@ -829,6 +952,48 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].state, State::Sent);
         assert!(local(dir.path(), &fail, base, &|_| true).is_some());
+    }
+
+    // covers: C-143
+    #[test]
+    fn a_skip_the_request_of_several_didnt_settle_goes_alone_and_only_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let mut skip = result();
+        skip.result = crate::results::Verdict::Skip;
+        let keys: Vec<Digest> = (0..3).map(|n| Digest::of(&[n])).collect();
+        for key in &keys {
+            keep(dir.path(), key, base, "token", &skip).unwrap();
+        }
+        let mut alone = Vec::new();
+        let flushed = flush_with(
+            dir.path(),
+            base,
+            "token",
+            Sender {
+                skips: true,
+                wait: None,
+                check: &mut |_| Outcome::Changed,
+                send: &mut |entry| {
+                    alone.push(entry.key.clone());
+                    (Outcome::Accepted, None)
+                },
+                // The request of several took the first and the last; a later request of the
+                // batch, the middle one's, wasn't taken (413).
+                send_skips: &mut |skips| {
+                    let mut found = vec![Some((Outcome::Accepted, None)); skips.len()];
+                    found[1] = None;
+                    found
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut sent = entries(dir.path());
+        sent.retain(|entry| entry.state == State::Pending);
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(flushed.sent, 3);
+        assert_eq!(alone.len(), 1, "{alone:?}");
     }
 
     // covers: C-173
@@ -881,7 +1046,7 @@ mod tests {
                     sent.push(entry.key.clone());
                     (Outcome::Refused, Some("the plan's limit".into()))
                 },
-                send_skips: &mut |_| None,
+                send_skips: &mut |skips| vec![None; skips.len()],
             },
         )
         .unwrap()
@@ -891,11 +1056,14 @@ mod tests {
         let dropped = read(dir.path(), &changed.hex(), base).unwrap();
         assert_eq!(dropped.state, State::Dropped);
         assert_eq!(dropped.attempts, 0);
-        // What came of both is told once, to whoever they are of.
-        assert!(tell(dir.path(), &|_| false).is_empty());
-        let told = tell(dir.path(), &|_| true);
-        assert_eq!(told.len(), 2);
-        assert!(tell(dir.path(), &|_| true).is_empty());
+        // What came of both is told once, to whoever they are of: read until printed, then told.
+        assert!(untold(dir.path(), &|_| false).is_empty());
+        let printed = untold(dir.path(), &|_| true);
+        assert_eq!(printed.len(), 2);
+        assert_eq!(flushed.settled.len(), 2);
+        assert_eq!(untold(dir.path(), &|_| true).len(), 2);
+        told(dir.path(), &printed);
+        assert!(untold(dir.path(), &|_| true).is_empty());
         // A dropped result is never sent, by any later flush.
         let mut tries = 0;
         flush(dir.path(), base, "token", &mut |_| {
@@ -1177,6 +1345,10 @@ pub fn fetched(
 mod fetched_tests {
     use super::*;
 
+    fn result() -> RunResult {
+        super::tests::result()
+    }
+
     // covers: C-144
     #[test]
     fn what_fetch_saved_is_read_for_its_server_for_a_day_and_whole() {
@@ -1208,5 +1380,60 @@ mod fetched_tests {
         entry["fetched_at"] = serde_json::json!(now_ms() - FETCHED_MS);
         std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
         assert!(fetched(dir.path(), &key, "https://a/o/acme", &|_| true).is_none());
+    }
+
+    // covers: C-173
+    #[test]
+    fn an_entry_kept_again_since_it_was_printed_stays_to_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let key = Digest::of(b"k");
+        leave(dir.path(), &key, base, "token", &result(), None).unwrap();
+        flush(dir.path(), base, "token", &mut |_| {
+            (Outcome::Refused, Some("no".into()))
+        })
+        .unwrap()
+        .unwrap();
+        let printed = untold(dir.path(), &|_| true);
+        assert_eq!(printed.len(), 1);
+        // A newer result of the key is left, and refused, before the first is marked told.
+        let mut newer = result();
+        newer.duration_ms = 99;
+        leave(dir.path(), &key, base, "token", &newer, None).unwrap();
+        flush(dir.path(), base, "token", &mut |_| {
+            (Outcome::Refused, Some("no".into()))
+        })
+        .unwrap()
+        .unwrap();
+        told(dir.path(), &printed);
+        let left = untold(dir.path(), &|_| true);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].result.duration_ms, 99);
+    }
+
+    // covers: C-173
+    #[test]
+    fn a_refusal_for_the_plan_holds_until_its_time_or_a_record_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let now = 1_000_000;
+        assert!(refused_until(dir.path(), base, now).is_none());
+        refuse(dir.path(), base, "the plan's limit", Some(now + 10), now).unwrap();
+        assert_eq!(
+            refused_until(dir.path(), base, now + 9).map(|r| r.why),
+            Some("the plan's limit".to_string())
+        );
+        // Evaluated when read: past its time it holds no more, though the file stays.
+        assert!(refused_until(dir.path(), base, now + 10).is_none());
+        assert!(refused_until(dir.path(), "https://b/o/acme", now).is_none());
+        // No end, or one already past: an hour.
+        refuse(dir.path(), base, "again", Some(now - 1), now).unwrap();
+        assert!(refused_until(dir.path(), base, now + REFUSED_MS - 1).is_some());
+        assert!(refused_until(dir.path(), base, now + REFUSED_MS).is_none());
+        // A record the server took ends it.
+        accepted(dir.path(), base);
+        assert!(refused_until(dir.path(), base, now).is_none());
+        // It is no entry.
+        assert!(entries(dir.path()).is_empty());
     }
 }

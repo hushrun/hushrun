@@ -960,8 +960,49 @@ pub fn plan_mode(predicted_saving_ms: Option<u64>, cost: Option<PlanCost>) -> Pl
     }
 }
 
-/// \[C-34, ADR 0069\] How many of `reusable` units an audit runs anyway: 2%, rounded up, and at
-/// least one when there is any (RFC 0003 D5).
+/// \[C-34, ADR 0189\] How a run draws the units it audits among those it could reuse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Audit {
+    /// Every run's: each unit on its own, audited when its draw falls under 2%
+    /// ([`audit_draw`]). A run with few units it could reuse often audits none, and pays no audit.
+    #[default]
+    EachUnit,
+    /// For hushrun's own tests, which count what runs: 2% of the units, rounded up and at least
+    /// one, those whose draws are lowest ([`audit_share`]). A release build never draws so
+    /// (`HUSHRUN_TEST_AUDIT`, read in a debug build only).
+    AtLeastOne,
+}
+
+impl Audit {
+    /// The rule a test asks for by `HUSHRUN_TEST_AUDIT=at-least-one`, in a debug build only;
+    /// [`Audit::EachUnit`] otherwise, whatever the variable says.
+    pub fn of(var: Option<&str>) -> Audit {
+        match var {
+            Some("at-least-one") if cfg!(debug_assertions) => Audit::AtLeastOne,
+            _ => Audit::EachUnit,
+        }
+    }
+}
+
+/// The variable a test of hushrun sets for [`Audit::AtLeastOne`]; read in a debug build only.
+pub const TEST_AUDIT_VAR: &str = "HUSHRUN_TEST_AUDIT";
+
+/// \[C-34, ADR 0189\] A unit's audit draw: the SHA-256 of `<key hex>\n<run start, RFC 3339>`.
+/// Nobody picks: the key holds what the unit read, and the start is the run's own.
+pub fn audit_draw(key: &Digest, started: &str) -> Digest {
+    Digest::of(format!("{}\n{started}", key.hex()).as_bytes())
+}
+
+/// \[C-34, ADR 0189\] Whether a draw falls under 2%: its first eight bytes, read as a big-endian
+/// number, below a fiftieth of all such numbers.
+pub fn draw_audits(draw: &Digest) -> bool {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&draw.as_bytes()[..8]);
+    u64::from_be_bytes(first) < u64::MAX / 50
+}
+
+/// \[ADR 0069, for [`Audit::AtLeastOne`] only\] How many of `reusable` units that rule audits:
+/// 2%, rounded up, and at least one when there is any.
 pub fn audit_share(reusable: usize) -> usize {
     if reusable == 0 {
         0
@@ -970,30 +1011,35 @@ pub fn audit_share(reusable: usize) -> usize {
     }
 }
 
-/// \[C-34, ADR 0069\] The one function that chooses a run's audited units among those the plan
-/// could reuse, each named with the key whose pass would reuse it: [`audit_share`] of them, those
-/// whose SHA-256 of `<key hex>\n<run start, RFC 3339>` is lowest. Nobody picks: the key holds what
-/// the unit read, and the start is the run's own.
+/// \[C-34, ADR 0189\] The one function that chooses a run's audited units among those the plan
+/// could reuse, each named with the key whose pass would reuse it, by `audit`: with
+/// [`Audit::EachUnit`], every unit whose [`audit_draw`] [`draw_audits`], so about 2% and perhaps
+/// none; with [`Audit::AtLeastOne`], the [`audit_share`] whose draws are lowest.
 pub fn audited<'a>(
     reusable: impl IntoIterator<Item = (&'a str, &'a Digest)>,
     started: &str,
+    audit: Audit,
 ) -> BTreeSet<String> {
     let mut ranked: Vec<(Digest, &str)> = reusable
         .into_iter()
-        .map(|(unit, key)| {
-            (
-                Digest::of(format!("{}\n{started}", key.hex()).as_bytes()),
-                unit,
-            )
-        })
+        .map(|(unit, key)| (audit_draw(key, started), unit))
         .collect();
-    ranked.sort();
-    let take = audit_share(ranked.len());
-    ranked
-        .into_iter()
-        .take(take)
-        .map(|(_, unit)| unit.to_string())
-        .collect()
+    match audit {
+        Audit::EachUnit => ranked
+            .into_iter()
+            .filter(|(draw, _)| draw_audits(draw))
+            .map(|(_, unit)| unit.to_string())
+            .collect(),
+        Audit::AtLeastOne => {
+            ranked.sort();
+            let take = audit_share(ranked.len());
+            ranked
+                .into_iter()
+                .take(take)
+                .map(|(_, unit)| unit.to_string())
+                .collect()
+        }
+    }
 }
 
 #[cfg(test)]

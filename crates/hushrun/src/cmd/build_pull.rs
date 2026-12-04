@@ -105,15 +105,21 @@ impl Source {
     /// B-240, K-15: downloads the layers of `manifest` (what `tag` named) beside `dest`, unpacks
     /// what `unpack` takes of each into a folder there, and hands `check` the store's folder in
     /// it. Only when `check` passes does the store replace `dest`, by renames. Nothing is left
-    /// behind either way. The bytes downloaded, and what `check` said.
+    /// behind either way. The bytes downloaded, what `check` said, and how many layers were
+    /// already on disk.
+    ///
+    /// \[ADR 0191\] A layer `dest` was unpacked from, as this machine's record of the last pull
+    /// there says, isn't downloaded: its files are linked from `dest` (copied where a link can't
+    /// be made). `check` reads every byte all the same; a store that doesn't pass it so is pulled
+    /// again whole, downloading every layer.
     pub(crate) fn pull_into<T>(
         &self,
         tag: &str,
         manifest: &hushrun_artifact::Manifest,
         dest: &Path,
         unpack: &Unpack<'_>,
-        check: impl FnOnce(&Path) -> Result<T, String>,
-    ) -> Result<(u64, T), String> {
+        check: impl Fn(&Path) -> Result<T, String>,
+    ) -> Result<(u64, T, usize), String> {
         let image = &self.image;
         // Unpacked beside the destination, so the swap is a rename on one file system; the
         // layers go to files there as they arrive, and each goes once it is unpacked.
@@ -133,35 +139,196 @@ impl Source {
             let _ = fs::remove_dir_all(&staging);
             let _ = fs::remove_dir_all(&downloads);
         };
-        clean();
-        let result = (|| -> Result<(u64, T), String> {
-            let layers = self
-                .artifacts
-                .pull_layers(image, manifest, MOST_LAYER, &downloads)
-                .map_err(|e| self.refused(tag, e))?;
+        let digests = hushrun_artifact::Artifacts::layer_digests(image, manifest)
+            .map_err(|e| self.refused(tag, e))?;
+        let record = pulled::read(dest);
+        let attempt = |carry: bool| -> Result<(u64, T, pulled::Record), String> {
+            clean();
             let mut downloaded = 0;
-            for layer in &layers {
-                downloaded += fs::metadata(layer).map(|m| m.len()).unwrap_or(0);
-                let file = fs::File::open(layer)
+            let mut layers = Vec::new();
+            for digest in &digests {
+                if carry
+                    && let Some(files) = record.as_ref().and_then(|r| r.files_of(digest))
+                    && pulled::carry(dest, &staging, unpack.root, files).is_ok()
+                {
+                    layers.push(pulled::Layer {
+                        digest: digest.to_string(),
+                        files: files.to_vec(),
+                        carried: true,
+                    });
+                    continue;
+                }
+                let layer = downloads.join(digest.hex());
+                self.artifacts
+                    .pull_layer(image, digest, MOST_LAYER, &layer)
+                    .map_err(|e| self.refused(tag, e))?;
+                downloaded += fs::metadata(&layer).map(|m| m.len()).unwrap_or(0);
+                let file = fs::File::open(&layer)
                     .map_err(|e| format!("reading {}: {e}", layer.display()))?;
-                untar(io::BufReader::new(file), &staging, unpack)
+                let files = untar(io::BufReader::new(file), &staging, unpack)
                     .map_err(|e| format!("unpacking {image}:{tag}: {e}"))?;
-                let _ = fs::remove_file(layer);
+                let _ = fs::remove_file(&layer);
+                layers.push(pulled::Layer {
+                    digest: digest.to_string(),
+                    files: files
+                        .iter()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .collect(),
+                    carried: false,
+                });
             }
             let said = check(&staging.join(unpack.root))?;
-            Ok((downloaded, said))
-        })();
-        let done = match result {
+            Ok((downloaded, said, pulled::Record::new(dest, layers)))
+        };
+        let result = match attempt(true) {
+            Err(why) if record.is_some() => {
+                tracing::debug!(
+                    "a pull from the layers on disk didn't check out ({why}): pulling it whole"
+                );
+                attempt(false)
+            }
+            result => result,
+        };
+        let (downloaded, said, record) = match result {
             Ok(done) => done,
             Err(why) => {
                 clean();
                 return Err(why);
             }
         };
+        let carried = record.layers.iter().filter(|l| l.carried).count();
         let swapped = swap(&staging.join(unpack.root), dest)
             .map_err(|e| format!("putting it at {}: {e}", dest.display()));
         clean();
-        swapped.map(|()| done)
+        swapped?;
+        pulled::write(&record);
+        Ok((downloaded, said, carried))
+    }
+}
+
+/// \[ADR 0191\] This machine's record of the last pull into a folder: each layer of the image it
+/// came from, by digest, with the files and links it unpacked there. One home, `<cache
+/// dir>/pulled/<the folder's SHA-256>.json`, written whole after a pull swapped the store in;
+/// never trusted for bytes, which the store's check reads.
+pub(crate) mod pulled {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    const SCHEMA: &str = "hushrun.pulled/v1";
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub(crate) struct Layer {
+        pub(crate) digest: String,
+        /// From the image's root, as the layer holds them.
+        pub(crate) files: Vec<String>,
+        /// Linked from the folder this pull replaced, not downloaded: said, never kept.
+        #[serde(skip)]
+        pub(crate) carried: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub(crate) struct Record {
+        schema: String,
+        dest: PathBuf,
+        pub(crate) layers: Vec<Layer>,
+    }
+
+    impl Record {
+        pub(crate) fn new(dest: &Path, layers: Vec<Layer>) -> Record {
+            Record {
+                schema: SCHEMA.to_string(),
+                dest: absolute(dest),
+                layers,
+            }
+        }
+
+        /// The files of the layer `digest`, when the folder came from it.
+        pub(crate) fn files_of(&self, digest: &hushrun_core::digest::Digest) -> Option<&[String]> {
+            let digest = digest.to_string();
+            self.layers
+                .iter()
+                .find(|layer| layer.digest == digest)
+                .map(|layer| layer.files.as_slice())
+        }
+    }
+
+    fn absolute(dest: &Path) -> PathBuf {
+        std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf())
+    }
+
+    fn path_of(dest: &Path) -> Option<PathBuf> {
+        let cache = crate::context::cache_dir()?;
+        let id = hushrun_core::digest::Digest::of(absolute(dest).to_string_lossy().as_bytes());
+        Some(cache.join("pulled").join(format!("{}.json", id.hex())))
+    }
+
+    /// The record of the last pull into `dest`, when there is one that reads and is of `dest`.
+    pub(crate) fn read(dest: &Path) -> Option<Record> {
+        let bytes = fs::read(path_of(dest)?).ok()?;
+        serde_json::from_slice::<Record>(&bytes)
+            .ok()
+            .filter(|record| record.schema == SCHEMA && record.dest == absolute(dest))
+    }
+
+    /// Writes `record` whole, through a temporary file and a rename. A record that can't be
+    /// written costs the next pull its downloads, nothing more.
+    pub(crate) fn write(record: &Record) {
+        let Some(path) = path_of(&record.dest) else {
+            return;
+        };
+        let written = (|| -> io::Result<()> {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            fs::create_dir_all(dir)?;
+            let temp = crate::outbox::temp_in(dir, "pulled");
+            let done = fs::write(&temp, serde_json::to_vec(record)?)
+                .and_then(|()| fs::rename(&temp, &path));
+            if done.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            done
+        })();
+        if let Err(err) = written {
+            tracing::debug!("the pull's record wasn't kept: {err}");
+        }
+    }
+
+    /// Puts each of `files` (from the image's root, under `root`) of the folder `dest` into
+    /// `staging` at the same place: a hard link, else a copy; a symbolic link made again. Any
+    /// that is missing or isn't under `root` fails it, and the layer is downloaded.
+    pub(crate) fn carry(
+        dest: &Path,
+        staging: &Path,
+        root: &str,
+        files: &[String],
+    ) -> io::Result<()> {
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "a file of the layer");
+        for file in files {
+            let relative = super::safe(file).ok_or_else(missing)?;
+            let inside = relative.strip_prefix(root).map_err(|_| missing())?;
+            let from = dest.join(inside);
+            let to = staging.join(&relative);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(&to).is_ok() {
+                fs::remove_file(&to)?;
+            }
+            let meta = fs::symlink_metadata(&from)?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&from)?;
+                super::make_link(&target.to_string_lossy(), &to)?;
+            } else if meta.is_file() {
+                if fs::hard_link(&from, &to).is_err() {
+                    fs::copy(&from, &to)?;
+                }
+            } else {
+                return Err(missing());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -209,6 +376,7 @@ pub fn run(global: &GlobalOpts, args: &BuildPullArgs) -> CmdResult {
         state: State::Resolved,
         downloaded: 0,
         signer: None,
+        carried: 0,
     };
     if args.resolve {
         return said(global, &pulled);
@@ -226,7 +394,7 @@ pub fn run(global: &GlobalOpts, args: &BuildPullArgs) -> CmdResult {
         root: STORE_ROOT,
         modes_and_links: None,
     };
-    let (downloaded, signer) = source
+    let (downloaded, signer, carried) = source
         .pull_into(&tag, &manifest, &dest, &unpack, |store| {
             let baked = Baked::read(store).map_err(|why| format!("{tag}: {}", why.0))?;
             baked::check_contents(store, Some(&baked), Depth::Bytes)
@@ -237,6 +405,7 @@ pub fn run(global: &GlobalOpts, args: &BuildPullArgs) -> CmdResult {
     pulled.state = State::Pulled;
     pulled.downloaded = downloaded;
     pulled.signer = signer;
+    pulled.carried = carried;
     said(global, &pulled)
 }
 
@@ -261,6 +430,8 @@ struct Pulled {
     downloaded: u64,
     /// Who signed the store, when `hushrun.yaml` names signers; `None` when it names none.
     signer: Option<String>,
+    /// \[ADR 0191\] Layers already on disk, linked and not downloaded.
+    carried: usize,
 }
 
 /// Whether `dest` holds the store whose manifest identity is `manifest`: its `baked.json` says so,
@@ -309,6 +480,7 @@ fn said(global: &GlobalOpts, pulled: &Pulled) -> CmdResult {
         if pulled.state != State::Resolved {
             value["to"] = to.to_string().into();
             value["downloaded_bytes"] = pulled.downloaded.into();
+            value["layers_on_disk"] = pulled.carried.into();
             value["signature"] = if pulled.signer.is_some() {
                 "named"
             } else {
@@ -502,9 +674,16 @@ pub(crate) struct Unpack<'a> {
 /// Unpacks the tar read from `from` into `into`, a file at a time: regular files and folders
 /// under `unpack.root` only (and links where `unpack` keeps them), with no `..`, no absolute path
 /// and nothing else (hard links, devices); ustar's prefix, GNU's long names and PAX's `path` read.
-pub(crate) fn untar(mut from: impl io::Read, into: &Path, unpack: &Unpack<'_>) -> io::Result<()> {
+/// The files and links it made, from the image's root. \[ADR 0191\] A file it writes over is
+/// removed first, never written through: it may be a link to another store's file.
+pub(crate) fn untar(
+    mut from: impl io::Read,
+    into: &Path,
+    unpack: &Unpack<'_>,
+) -> io::Result<Vec<PathBuf>> {
     let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
     let mut links: Vec<(PathBuf, String)> = Vec::new();
+    let mut made: Vec<PathBuf> = Vec::new();
     // A long name or a PAX header is read whole, and none is larger than this.
     const MOST_HEADER: u64 = 1 << 20;
     let mut long_name: Option<String> = None;
@@ -574,8 +753,12 @@ pub(crate) fn untar(mut from: impl io::Read, into: &Path, unpack: &Unpack<'_>) -
                 if let Some(parent) = path.parent() {
                     make_dirs(parent)?;
                 }
+                if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+                    fs::remove_file(&path)?;
+                }
                 let mut file = fs::File::create(&path)?;
                 io::copy(&mut data, &mut file)?;
+                made.push(relative);
                 // Whatever the umask: a baked store others could write isn't one (B-63, K-11).
                 let runs = unpack.modes_and_links.is_some()
                     && u32::from_str_radix(field(100, 8).trim(), 8).is_ok_and(|m| m & 0o100 != 0);
@@ -625,8 +808,9 @@ pub(crate) fn untar(mut from: impl io::Read, into: &Path, unpack: &Unpack<'_>) -
             return Err(bad("a link where an entry is already"));
         }
         make_link(&target, &path)?;
+        made.push(relative);
     }
-    Ok(())
+    Ok(made)
 }
 
 #[cfg(unix)]
@@ -790,5 +974,48 @@ mod tests {
         // From nowhere: what was there stays.
         assert!(swap(&dir.path().join("missing"), &to).is_err());
         assert_eq!(fs::read(to.join("baked.json")).unwrap(), b"new");
+    }
+
+    // covers: K-15
+    #[test]
+    fn a_file_unpacked_over_a_linked_one_never_writes_through_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(staging.join("hushrun")).unwrap();
+        fs::write(old.join("baked.json"), b"the old store's").unwrap();
+        // ADR 0191: a layer on disk is linked from the store it replaces.
+        fs::hard_link(old.join("baked.json"), staging.join("hushrun/baked.json")).unwrap();
+        let mut tar = Vec::new();
+        tar.extend(entry("hushrun/baked.json", b'0', b"{}"));
+        tar.extend([0u8; 1024]);
+        let made = untar(&tar[..], &staging, &BUILD).unwrap();
+        assert_eq!(made, [PathBuf::from("hushrun/baked.json")]);
+        assert_eq!(fs::read(staging.join("hushrun/baked.json")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(old.join("baked.json")).unwrap(),
+            b"the old store's"
+        );
+    }
+
+    // covers: B-240
+    #[test]
+    fn a_layer_whose_files_are_missing_isnt_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(dest.join("packs")).unwrap();
+        fs::write(dest.join("packs/a.pack"), b"a").unwrap();
+        let files = ["hushrun/packs/a.pack".to_string()];
+        pulled::carry(&dest, &staging, STORE_ROOT, &files).unwrap();
+        assert_eq!(
+            fs::read(staging.join("hushrun/packs/a.pack")).unwrap(),
+            b"a"
+        );
+        let gone = ["hushrun/packs/b.pack".to_string()];
+        assert!(pulled::carry(&dest, &staging, STORE_ROOT, &gone).is_err());
+        let outside = ["etc/passwd".to_string()];
+        assert!(pulled::carry(&dest, &staging, STORE_ROOT, &outside).is_err());
     }
 }

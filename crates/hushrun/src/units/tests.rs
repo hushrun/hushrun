@@ -1219,6 +1219,7 @@ fn past_50000_tests_a_check_reuses_by_test_file() {
             store: &results,
             counts: &|_| true,
             started: "2026-11-11T12:00:00Z",
+            audit: units::Audit::AtLeastOne,
         })
         .map(|_| ())
         .map_err(|TooMany(n)| n)
@@ -1597,6 +1598,7 @@ fn a_test_its_adapter_listed_is_keyed_though_this_machine_never_ran_it() {
             store: &AllPassed,
             counts: &|_| true,
             started: "2026-11-27T12:00:00Z",
+            audit: units::Audit::AtLeastOne,
         })
         .map_err(|TooMany(n)| n)
         .unwrap()

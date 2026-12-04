@@ -777,6 +777,7 @@ impl Repo {
     /// The same, as a `std` command, to give it a terminal.
     fn command(&self, cache: &Path) -> std::process::Command {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("HUSHRUN_CACHE_DIR", cache)
             .env("HUSHRUN_CREDENTIALS", self.credentials())

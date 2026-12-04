@@ -150,6 +150,7 @@ impl Repo {
     /// `hushrun` here, as a local run with no inherited configuration.
     fn hushrun(&self) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         let path = std::env::var_os("PATH").expect("PATH");
         let path = std::env::join_paths(
             std::iter::once(self.root.join("bin")).chain(std::env::split_paths(&path)),
