@@ -6,6 +6,29 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **`hushrun ready` asks for every check's result in one request** ([ADR 0183](docs/adr/0183-ready-asks-for-its-checks-at-once.md),
+  C-12): `POST {base}/v0/lookup`, 100 keys a request, so the pre-push hook, session start and
+  `hushrun fetch` make one round trip where they made one per check. A server from before it
+  answers 404 and is asked one key at a time, for the rest of the process. Results sent several at
+  once (`POST v0/results:batch`) no longer send again what an earlier request of the batch settled.
+- **Per-test reuse audits each unit on its own, 2%, with no floor of one** ([ADR 0189](docs/adr/0189-an-audit-drawn-unit-by-unit.md),
+  C-34, C-39): a check with a few test files it could reuse keeps all of them on most runs.
+- **What came of a result is told where a person looks** ([ADR 0190](docs/adr/0190-what-came-of-a-result-told-where-a-person-looks.md),
+  C-173): the next `hushrun run` of any check in the repository says what came of a result nobody
+  was told, `hushrun flush` and the stop hook name each check and why (`outcomes` in
+  `hushrun.flush/v1`), and `hushrun ready` notes each result that waits to be sent. After a 402
+  for the org's plan, runs record their results themselves until the period ends, so the refusal
+  is in their own line.
+- **A pull downloads only the layers it lacks** ([ADR 0191](docs/adr/0191-a-pull-downloads-only-the-layers-it-lacks.md),
+  B-240, K-15): `hushrun build pull` and `hushrun packages pull` link a layer the folder was
+  unpacked from instead of downloading it, and check every byte as before; `layers_on_disk` in
+  their JSON.
+- **A run starts git five times on a dirty tree, not seven** ([ADR 0184](docs/adr/0184-a-runs-second-digest-from-its-first-index.md),
+  D-10): gix says where the index is, and the digest after COMMAND starts from the one before's
+  index while the real index is unchanged.
+
 ## [0.24.0] - 2026-12-04
 
 ### Changed
