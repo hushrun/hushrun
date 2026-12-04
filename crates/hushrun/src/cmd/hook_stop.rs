@@ -24,7 +24,8 @@ pub fn run(global: &GlobalOpts) -> Exit {
         }
         let flushed = crate::cmd::flush::send(global);
         if global.quiet == 0 {
-            eprintln!("hushrun: {}", crate::cmd::flush::said(&flushed));
+            // \[ADR 0190\] Each check whose result the backend didn't take, and why.
+            crate::cmd::flush::print(&flushed);
         }
     }));
     if caught.is_err() {

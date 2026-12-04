@@ -104,9 +104,20 @@ pub struct Report {
     /// `--strict`: every check has to have passed.
     #[serde(skip)]
     strict: bool,
+    /// \[ADR 0190\] The outbox's entries whose outcome a note says: marked told by whoever
+    /// prints the report ([`Report::told`]).
+    #[serde(skip)]
+    pub telling: Vec<crate::outbox::Entry>,
 }
 
 impl Report {
+    /// \[ADR 0190\] Once the report is printed: the outcomes its notes said are told.
+    pub fn told(&self) {
+        if let Some(dir) = crate::outbox::directory() {
+            crate::outbox::told(&dir, &self.telling);
+        }
+    }
+
     /// The checks left to run here.
     pub fn missing(&self) -> impl Iterator<Item = &Item> {
         self.checks.iter().filter(|i| i.state == State::Missing)
@@ -283,6 +294,7 @@ pub fn run(global: &GlobalOpts, args: &ReadyArgs) -> CmdResult {
         }
         _ => output::print(&report.text(args.worktree))?,
     }
+    report.told();
     Ok(if report.ready {
         Exit::Ok
     } else {
@@ -307,6 +319,7 @@ pub fn evaluate(global: &GlobalOpts, target: &Target<'_>) -> Result<Report, Fail
         results: None,
         runs_outside: false,
         strict: false,
+        telling: Vec::new(),
     };
     let mut in_place = false;
     // \[ADR 0062\] A repository that deploys with hushrun requires its checks' evidence: `deploy`
@@ -653,6 +666,11 @@ fn runs(
         Ok(Selection::On(backend)) => {
             // \[ADR 0142\] What waited while the backend was out of reach (C-143).
             let _ = backend.flush_waiting(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry));
+            // \[ADR 0190\] A note per result of this repository the outbox still holds, or
+            // that ended without the backend taking it and nobody was told.
+            let (notes, telling) = outbox_notes(&backend, repository_of(content).as_deref());
+            report.notes.extend(notes);
+            report.telling = telling;
             backend
         }
         Ok(Selection::Off(off)) => {
@@ -959,6 +977,59 @@ fn runs(
         report.notes.push(local_note(here));
     }
     any
+}
+
+/// \[ADR 0190\] `ready`'s notes of the outbox for `repository`: one per result still waiting to be
+/// sent, and one per result that ended without the backend taking it that nobody was told, with
+/// those entries, to mark told once the notes are printed.
+fn outbox_notes(
+    backend: &Backend,
+    repository: Option<&str>,
+) -> (Vec<String>, Vec<crate::outbox::Entry>) {
+    let Some(dir) = crate::outbox::directory() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(base) = backend.base() else {
+        return (Vec::new(), Vec::new());
+    };
+    let org = backend.org().unwrap_or_default();
+    let ours = |entry: &crate::outbox::Entry| {
+        entry.base == base && entry.result.repository.as_deref() == repository
+    };
+    let now = crate::outbox::now_ms();
+    let mut notes = Vec::new();
+    let mut waiting: Vec<crate::outbox::Entry> = crate::outbox::entries(&dir)
+        .into_iter()
+        .filter(|entry| {
+            ours(entry)
+                && entry.result.result != Verdict::Skip
+                && matches!(
+                    crate::outbox::decide(entry.state, entry.created_at, now, None),
+                    crate::outbox::State::Pending | crate::outbox::State::Ran
+                )
+        })
+        .collect();
+    waiting.sort_by_key(|entry| entry.created_at);
+    for entry in &waiting {
+        let why = entry
+            .last_error
+            .as_deref()
+            .map(|why| format!(" ({why})"))
+            .unwrap_or_default();
+        notes.push(format!(
+            "{}: its last result here waits on this machine to be sent to {org}{why}",
+            entry.result.check
+        ));
+    }
+    let untold = crate::outbox::untold(&dir, &ours);
+    for entry in &untold {
+        notes.push(format!(
+            "{}: {}",
+            entry.result.check,
+            results::outcome_line(entry, &org)
+        ));
+    }
+    (notes, untold)
 }
 
 /// \[ADR 0183\] A check of `ready`'s, between its key and its lookup: said already, or to ask for.

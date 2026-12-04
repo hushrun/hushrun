@@ -164,6 +164,10 @@ impl Repo {
     }
 }
 
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -883,28 +887,23 @@ fn a_check_that_changes_its_files_is_dropped_and_the_next_run_says_so() {
     // `hushrun ready` reads that the pass can't be recorded, and doesn't ask for it for ever.
     let key = outbox(&r)[0]["key"].as_str().expect("key").to_string();
     assert!(r.cache().join("unrecorded").join(&key).exists());
-    // The next run of the check says what came of the last one, once.
+    // The next run says what came of the last one, once, whether or not it leaves anything
+    // itself (ADR 0190).
     std::fs::remove_file(r.repo.join("out.txt")).expect("remove");
     let line = "unit: its last run here passed, but files changed while it ran or right after, so it wasn't recorded. If unit writes files, list them in .gitignore";
     let next = r.unit(&[IN_THE_RUN]);
-    assert!(
-        !next.contains(line),
-        "a run that leaves nothing tells nothing: {next}"
-    );
+    assert!(next.contains(line), "{next}");
     std::fs::remove_file(r.repo.join("out.txt")).expect("remove");
     let next = r.unit(&[DETACHED]);
-    assert!(next.contains(line), "{next}");
+    assert!(!next.contains(line), "told twice: {next}");
     eventually("that run's result was dropped too", || {
         outbox(&r).iter().all(|entry| entry["state"] == "dropped")
             && outbox(&r).iter().any(|entry| entry["untold"] == true)
     });
-    // A flush never sends it, and says nothing waits.
-    let flushed = r.hushrun(&["flush"], &[DETACHED]);
-    assert!(
-        stderr(&flushed).contains("nothing waits to be sent"),
-        "{}",
-        stderr(&flushed)
-    );
+    // A flush never sends it, says nothing waits, and names what came of it.
+    let flushed = stderr(&r.hushrun(&["flush"], &[DETACHED]));
+    assert!(flushed.contains("nothing waits to be sent"), "{flushed}");
+    assert!(flushed.contains(&format!("hushrun: {line}")), "{flushed}");
     assert_eq!(passes_recorded(&fake, "unit"), 0);
 }
 
@@ -1184,4 +1183,113 @@ fn a_pass_this_machine_recorded_past_its_window_waits_for_the_servers_answer() {
     );
     assert_eq!(runs(), 2);
     fake.answer_lookups();
+}
+
+// covers: C-173
+#[test]
+fn a_refusal_after_one_checks_run_is_told_by_the_next_run_of_any_check_once() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    fake.answer(
+        "POST",
+        "v0/results",
+        400,
+        json!({"error": {"code": "invalid", "message": "the result is malformed"}}),
+        1,
+    );
+    run_check(&r, "lint", &[DETACHED]);
+    eventually("the server refused lint's pass", || {
+        outbox(&r)
+            .first()
+            .is_some_and(|entry| entry["state"] == "refused")
+    });
+    let line = "lint: its last run here passed, and acme didn't record it: the result is malformed";
+    let other = run_check(&r, "build", &[DETACHED]);
+    assert!(other.contains(line), "{other}");
+    let again = run_check(&r, "test", &[DETACHED]);
+    assert!(!again.contains("didn't record it"), "{again}");
+}
+
+// covers: C-143
+#[test]
+fn a_flush_names_each_check_it_couldnt_record_and_why() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // Out of reach: the pass waits on this machine.
+    fake.answer("POST", "v0/results", 503, json!({}), 4);
+    r.unit(&[IN_THE_RUN]);
+    fake.forget_answers();
+    fake.answer(
+        "POST",
+        "v0/results",
+        403,
+        json!({"error": {"code": "forbidden", "message": "this token records nothing"}}),
+        1,
+    );
+    let flushed = stderr(&r.hushrun(&["flush"], &[IN_THE_RUN]));
+    assert!(
+        flushed.contains("1 result refused by the backend"),
+        "{flushed}"
+    );
+    assert!(
+        flushed.contains(
+            "hushrun: unit: its last run here passed, and acme didn't record it: this token records nothing"
+        ),
+        "{flushed}"
+    );
+    // Told once: the next flush and the next run say nothing of it.
+    let again = stderr(&r.hushrun(&["flush"], &[IN_THE_RUN]));
+    assert!(!again.contains("didn't record it"), "{again}");
+}
+
+// covers: C-143, C-22
+#[test]
+fn ready_says_each_result_that_waits_to_be_sent() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // Out of reach for the run, and still for `ready`'s flush.
+    fake.answer("POST", "v0/results", 503, json!({}), 40);
+    r.unit(&[IN_THE_RUN]);
+    let ready = stdout(&r.hushrun(&["ready"], &[IN_THE_RUN]));
+    assert!(
+        ready.contains("unit: its last result here waits on this machine to be sent to acme"),
+        "{ready}"
+    );
+}
+
+// covers: C-173
+#[test]
+fn after_a_refusal_for_the_plan_a_run_records_its_result_itself_and_says_so() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let quota = hushrun_testkit::fake_results::quota_exceeded(
+        "acme recorded its 2,000 checks this period",
+        "https://hushrun.example/acme/billing",
+    );
+    fake.answer("POST", "v0/results", 402, quota.clone(), 1);
+    r.unit(&[DETACHED]);
+    eventually("the server refused it", || {
+        outbox(&r)
+            .first()
+            .is_some_and(|entry| entry["state"] == "refused")
+    });
+    // Another version of the code, while the plan still refuses: the run doesn't leave its
+    // record for after it, so the refusal is in its own last line.
+    std::fs::write(r.repo.join("lib.txt"), "two\n").expect("write");
+    fake.answer("POST", "v0/results", 402, quota, 1);
+    let next = r.unit(&[DETACHED]);
+    assert!(
+        next.contains("not recorded: acme recorded its 2,000 checks this period"),
+        "{next}"
+    );
+    // A record the server takes ends it: the run after leaves its record again.
+    std::fs::write(r.repo.join("lib.txt"), "three\n").expect("write");
+    let taken = r.unit(&[IN_THE_RUN]);
+    assert!(taken.contains("unit passed in "), "{taken}");
+    std::fs::write(r.repo.join("lib.txt"), "four\n").expect("write");
+    let left = r.unit(&[DETACHED]);
+    assert!(!left.contains("not recorded"), "{left}");
+    eventually("the left record was taken", || {
+        passes_recorded(&fake, "unit") == 2
+    });
 }

@@ -26,15 +26,46 @@ pub struct Flushed {
     pub waiting: usize,
     /// \[ADR 0173\] Results of runs whose files changed while they ran, or right after.
     pub dropped: usize,
+    /// \[ADR 0190\] Each result that ended without the backend taking it, whoever's run left it,
+    /// with what came of it in a line's words: what this flush settled, and what earlier ones
+    /// settled that nobody was told yet. Told once printed ([`told`]).
+    pub outcomes: Vec<(crate::outbox::Entry, String)>,
 }
 
 /// Sends what the outbox holds for the backend `hushrun run` records to here, and prints
 /// nothing.
 pub fn send(global: &GlobalOpts) -> Flushed {
     let root = repository_root(global);
+    let mut outcomes = Vec::new();
     let flushed = match Backend::select(root.as_deref()) {
         Ok(Selection::On(backend)) => {
-            backend.flush_waiting(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry))
+            let flushed =
+                backend.flush_waiting(&mut |entry| crate::cmd::wrap::as_it_ran(global, entry));
+            // \[ADR 0190\] What this flush settled so, then what earlier ones left untold.
+            let org = backend.org().unwrap_or_default();
+            if let Some(dir) = crate::outbox::directory() {
+                let settled = flushed
+                    .as_ref()
+                    .map(|f| f.settled.clone())
+                    .unwrap_or_default();
+                let base = settled.first().map(|entry| entry.base.clone());
+                let mut seen: Vec<(String, String)> = Vec::new();
+                for entry in settled
+                    .into_iter()
+                    .chain(crate::outbox::untold(&dir, &|entry| {
+                        base.as_deref().is_none_or(|base| entry.base == base)
+                    }))
+                {
+                    let id = (entry.key.clone(), entry.base.clone());
+                    if seen.contains(&id) {
+                        continue;
+                    }
+                    seen.push(id);
+                    let line = crate::results::outcome_line(&entry, &org);
+                    outcomes.push((entry, line));
+                }
+            }
+            flushed
         }
         _ => None,
     };
@@ -63,6 +94,29 @@ pub fn send(global: &GlobalOpts) -> Flushed {
         expired: flushed.expired,
         waiting,
         dropped: flushed.dropped,
+        outcomes,
+    }
+}
+
+/// \[ADR 0190\] Prints what a flush did, `hushrun: ` and its line, then each result that ended
+/// without the backend taking it, by check, and marks those told once printed.
+pub fn print(flushed: &Flushed) {
+    eprintln!("hushrun: {}", said(flushed));
+    for (entry, line) in &flushed.outcomes {
+        eprintln!("hushrun: {}: {line}", entry.result.check);
+    }
+    told(flushed);
+}
+
+/// \[ADR 0190\] Marks told each result of `flushed` that ended without the backend taking it.
+pub fn told(flushed: &Flushed) {
+    if let Some(dir) = crate::outbox::directory() {
+        let printed: Vec<_> = flushed
+            .outcomes
+            .iter()
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        crate::outbox::told(&dir, &printed);
     }
 }
 
@@ -73,6 +127,17 @@ pub fn run(global: &GlobalOpts, args: &FlushArgs) -> CmdResult {
     }
     let flushed = send(global);
     if global.format == Format::Json {
+        let outcomes: Vec<serde_json::Value> = flushed
+            .outcomes
+            .iter()
+            .map(|(entry, line)| {
+                serde_json::json!({
+                    "check": entry.result.check,
+                    "state": entry.state,
+                    "why": line,
+                })
+            })
+            .collect();
         output::print_json(&serde_json::json!({
             "schema": "hushrun.flush/v1",
             "sent": flushed.sent,
@@ -80,11 +145,13 @@ pub fn run(global: &GlobalOpts, args: &FlushArgs) -> CmdResult {
             "expired": flushed.expired,
             "waiting": flushed.waiting,
             "dropped": flushed.dropped,
+            "outcomes": outcomes,
         }))?;
+        told(&flushed);
         return Ok(Exit::Ok);
     }
     if global.quiet == 0 {
-        eprintln!("hushrun: {}", said(&flushed));
+        print(&flushed);
     }
     Ok(Exit::Ok)
 }

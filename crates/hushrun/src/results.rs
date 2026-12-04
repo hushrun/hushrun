@@ -1896,8 +1896,10 @@ impl Backend {
                         Err(err) => return Err(self.kept_for_later(key, &result, err)),
                     };
                     if (200..300).contains(&status) {
+                        server.took_a_record();
                         return Ok(());
                     }
+                    server.refused_for_the_plan(status, &answer);
                     if retryable(status) && status != 429 {
                         let err = server.refused(status, &answer, "recording the result");
                         let err = anyhow::Error::new(Unreachable(format!("{err:#}")));
@@ -2126,6 +2128,13 @@ impl Backend {
         if server.in_ci || server.reads_as.is_some() || server.credential == Credential::Nothing {
             return false;
         }
+        // \[ADR 0190\] The server refused a record for the org's plan, and that still holds: the
+        // run records its result itself, and says what the server answers.
+        if let Some(dir) = crate::outbox::directory()
+            && crate::outbox::refused_until(&dir, &server.base, crate::outbox::now_ms()).is_some()
+        {
+            return false;
+        }
         match (server.signer(), server.key()) {
             (Signer::Nobody, _) | (Signer::Agent, Ok(Some(_))) => true,
             (Signer::Person, Ok(Some(machine))) => server.registered(&machine),
@@ -2164,9 +2173,10 @@ impl Backend {
         }
     }
 
-    /// \[ADR 0173\] What came of the results earlier runs of `like`'s check left for this server
-    /// (C-173) that nobody was told: each said once, in a line's words.
-    pub fn untold(&self, like: &RunResult) -> Vec<String> {
+    /// \[ADR 0173, ADR 0190\] What came of the results earlier runs in `like`'s repository left
+    /// for this server (C-173) that nobody was told, any check's: each with its line, without the
+    /// check's name. The caller prints them, then calls [`Self::told`].
+    pub fn untold(&self, like: &RunResult) -> Vec<(crate::outbox::Entry, String)> {
         let Store::Server(server) = &self.store else {
             return Vec::new();
         };
@@ -2174,33 +2184,31 @@ impl Backend {
             return Vec::new();
         };
         let mine = |entry: &crate::outbox::Entry| {
-            entry.base == server.base
-                && entry.result.check == like.check
-                && entry.result.command == like.command
-                && entry.result.cwd == like.cwd
-                && entry.result.scope == like.scope
-                && entry.result.repository == like.repository
+            entry.base == server.base && entry.result.repository == like.repository
         };
         let org = self.org().unwrap_or_default();
-        crate::outbox::tell(&dir, &mine)
+        crate::outbox::untold(&dir, &mine)
             .into_iter()
             .map(|entry| {
-                let ended = match entry.result.result {
-                    Verdict::Pass => "passed",
-                    _ => "failed",
-                };
-                match entry.state {
-                    crate::outbox::State::Dropped => format!(
-                        "its last run here {ended}, but files changed while it ran or right after, so it wasn't recorded. If {} writes files, list them in .gitignore",
-                        like.check
-                    ),
-                    _ => format!(
-                        "its last run here {ended}, and {org} didn't record it: {}",
-                        entry.last_error.unwrap_or_else(|| "it refused the result".into())
-                    ),
-                }
+                let line = outcome_line(&entry, &org);
+                (entry, line)
             })
             .collect()
+    }
+
+    /// The server's org URL, for a backend that is a server.
+    pub fn base(&self) -> Option<String> {
+        match &self.store {
+            Store::Server(server) => Some(server.base.clone()),
+            Store::File(..) => None,
+        }
+    }
+
+    /// \[ADR 0190\] Marks told what [`Self::untold`] gave, once it was printed.
+    pub fn told(&self, printed: &[crate::outbox::Entry]) {
+        if let Some(dir) = crate::outbox::directory() {
+            crate::outbox::told(&dir, printed);
+        }
     }
 
     /// Whether the outbox holds anything a flush for this server would send (C-143): what a run
@@ -2254,6 +2262,7 @@ impl Backend {
             let pass = entry.result.result == Verdict::Pass;
             match self.post_result(server, &key, &path, &entry.result) {
                 Ok((status, _)) if (200..300).contains(&status) => {
+                    server.took_a_record();
                     if entry.result.result != Verdict::Skip {
                         let _ = ran_here(&key, Ended::Recorded);
                     }
@@ -2264,6 +2273,7 @@ impl Backend {
                     Some(error_message(&answer).unwrap_or_else(|| format!("{status}"))),
                 ),
                 Ok((status, answer)) => {
+                    server.refused_for_the_plan(status, &answer);
                     if pass {
                         let _ = ran_here(&key, Ended::Unrecorded);
                     }
@@ -2489,6 +2499,32 @@ pub fn known_duration(like: &RunResult, now: i64) -> Option<u64> {
 /// \[ADR 0173\] Whether the files of an outbox entry a run left are still the ones the run
 /// started on: what a flush asks before it sends the entry (C-173).
 pub type Check<'a> = &'a mut dyn FnMut(&crate::outbox::Entry) -> crate::outbox::Outcome;
+
+/// \[ADR 0173, ADR 0190\] What came of an outbox entry that ended without `org` taking it, as a
+/// line says it after the check's name.
+pub fn outcome_line(entry: &crate::outbox::Entry, org: &str) -> String {
+    let ended = match entry.result.result {
+        Verdict::Pass => "passed",
+        Verdict::Skip => "was skipped",
+        _ => "failed",
+    };
+    match entry.state {
+        crate::outbox::State::Dropped => format!(
+            "its last run here {ended}, but files changed while it ran or right after, so it wasn't recorded. If {} writes files, list them in .gitignore",
+            entry.result.check
+        ),
+        crate::outbox::State::Expired => format!(
+            "its last run here {ended}, and its record waited 7 days for {org} and was given up"
+        ),
+        _ => format!(
+            "its last run here {ended}, and {org} didn't record it: {}",
+            entry
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "it refused the result".into())
+        ),
+    }
+}
 
 /// How long `hushrun ready` and `hushrun flush` wait for a flush under way: what a process a
 /// run left behind may take (C-172), and a little more.
@@ -3197,6 +3233,41 @@ impl Backend {
 }
 
 impl Server {
+    /// \[ADR 0190\] It took a record: a refusal for the org's plan no longer holds.
+    fn took_a_record(&self) {
+        if let Some(dir) = crate::outbox::directory() {
+            crate::outbox::accepted(&dir, &self.base);
+        }
+    }
+
+    /// \[ADR 0190\] An answer to a record that refuses it for the org's plan (402
+    /// `quota_exceeded`) leaves its stamp, until the period's end the server states.
+    fn refused_for_the_plan(&self, status: u16, answer: &[u8]) {
+        let Some(quota) = Quota::from_answer(status, answer) else {
+            return;
+        };
+        if self.in_ci {
+            return;
+        }
+        let Some(dir) = crate::outbox::directory() else {
+            return;
+        };
+        let until = quota
+            .period_end
+            .as_deref()
+            .and_then(|end| end.parse::<jiff::Timestamp>().ok())
+            .map(|end| end.as_millisecond());
+        if let Err(err) = crate::outbox::refuse(
+            &dir,
+            &self.base,
+            &quota.line(),
+            until,
+            crate::outbox::now_ms(),
+        ) {
+            tracing::debug!("the refusal's stamp wasn't kept: {err}");
+        }
+    }
+
     /// \[C-38\] What an answer to a request about hints is: as [`Backend::units_request`]'s, and
     /// 404 or 405 marks the server as keeping none, for the rest of the run.
     fn hints_answer(&self, status: u16, answer: &[u8]) -> anyhow::Result<UnitsCall> {

@@ -334,12 +334,16 @@ fn skip_or_run(
     if let (Some(code), Some(backend)) = (code, backend) {
         // B-31: a token's lookup from CI names the repository the run is of.
         backend.names_repository(code.repository_here().as_deref());
-        // \[ADR 0173\] What came of this check's last runs here, which ended before their
-        // results were recorded, when nobody was told yet (C-173).
-        if !inside_run() && crate::detach::mode() == crate::detach::Mode::Detached {
-            for line in backend.untold(&like(code, check, command, global)) {
-                say.line(format_args!("{check}: {line}"));
+        // \[ADR 0173, ADR 0190\] What came of the last runs here of this check, or of any other
+        // of the repository, whose results ended without the server taking them, when nobody
+        // was told yet (C-173): said, then marked told.
+        if !inside_run() {
+            let untold = backend.untold(&like(code, check, command, global));
+            for (entry, line) in &untold {
+                say.line(format_args!("{}: {line}", entry.result.check));
             }
+            let printed: Vec<_> = untold.into_iter().map(|(entry, _)| entry).collect();
+            backend.told(&printed);
         }
         // \[ADR 0049\] The newest result that counts in this job, and this variant (C-10).
         let variant = code.variant.as_ref().map(|variant| variant.key.as_str());
