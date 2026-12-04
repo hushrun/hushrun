@@ -740,6 +740,517 @@ fn a_test_binary_built_with_another_value_of_a_variable_it_read_runs_again() {
     );
 }
 
+/// \[ADR 0180\] `cargo` and `rustc` on a `PATH` of their own, each of which writes down, in
+/// `<root>/starts.log`, every start that hushrun itself made of it (its parent is hushrun: not
+/// Cargo's own starts of `rustc`), then hands over to the real one. A start of `cargo` that is
+/// COMMAND's (`test` without `--no-run`) touches `$HUSHRUN_FIXTURE_TOUCH` first when it is set,
+/// as a COMMAND that touches a source before it builds, and when `$HUSHRUN_FIXTURE_COMMAND_MS`
+/// names a file, writes there how many milliseconds the real `cargo` of COMMAND took. A start of
+/// `cargo test --no-run` hushrun made sleeps `$HUSHRUN_FIXTURE_BUILD_SLEEP` seconds first when it
+/// is set, as a slow build. The `PATH` to give hushrun.
+#[cfg(unix)]
+fn counting_shims(r: &Repo) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let shims = r.root.join("counting");
+    std::fs::create_dir_all(&shims).unwrap();
+    let log = r.root.join("starts.log");
+    for tool in ["cargo", "rustc"] {
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join(tool))
+            .find(|found| found.is_file())
+            .unwrap_or_else(|| panic!("{tool} on PATH"));
+        let real = real.display();
+        let now = "perl -MTime::HiRes=time -e 'printf \"%d\", time * 1000'";
+        let cargo = if tool == "cargo" {
+            format!(
+                "case \" $* \" in\n\
+                 *\" --no-run \"*) [ -n \"$by\" ] && [ -n \"$HUSHRUN_FIXTURE_BUILD_SLEEP\" ] && sleep \"$HUSHRUN_FIXTURE_BUILD_SLEEP\" ;;\n\
+                 \" test \"*)\n\
+                 [ -n \"$HUSHRUN_FIXTURE_TOUCH\" ] && touch \"$HUSHRUN_FIXTURE_TOUCH\"\n\
+                 if [ -n \"$HUSHRUN_FIXTURE_COMMAND_MS\" ]; then\n\
+                 start=$({now}); '{real}' \"$@\"; code=$?; end=$({now})\n\
+                 echo $((end - start)) > \"$HUSHRUN_FIXTURE_COMMAND_MS\"; exit $code\n\
+                 fi ;;\n\
+                 esac\n"
+            )
+        } else {
+            String::new()
+        };
+        let shim = shims.join(tool);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nby=\ncase \"$(ps -o comm= -p $PPID)\" in *hushrun) by=1; printf '%s %s\\n' {tool} \"$*\" >> '{}' ;; esac\n{cargo}exec '{real}' \"$@\"\n",
+                log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut dirs = vec![shims];
+    dirs.extend(std::env::split_paths(&path));
+    std::env::join_paths(dirs)
+        .unwrap()
+        .into_string()
+        .expect("a PATH in UTF-8")
+}
+
+/// The starts of `cargo` and `rustc` hushrun made since the last call, each `<tool> <args>`, in
+/// order ([`counting_shims`]).
+#[cfg(unix)]
+fn hushrun_starts(r: &Repo) -> Vec<String> {
+    let log = r.root.join("starts.log");
+    let starts = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let _ = std::fs::remove_file(&log);
+    starts
+}
+
+/// How many of `starts` begin with `prefix`.
+#[cfg(unix)]
+fn count(starts: &[String], prefix: &str) -> usize {
+    starts.iter().filter(|s| s.starts_with(prefix)).count()
+}
+
+// covers: C-180
+// \[ADR 0180\] A run with reuse reads the build once: the plan's build and `cargo metadata` are
+// asked once, before COMMAND, and nothing of the toolchain after it, while no file the plan's
+// reading went by changed. A COMMAND whose build rewrote one (it touched a source first) gets the
+// build read again, in full, after it.
+#[cfg(unix)]
+#[test]
+fn a_run_with_reuse_reads_the_build_once_unless_command_rebuilt_it() {
+    let r = env_repo();
+    // A doctest, which `cargo test` has rustdoc start through the target runner too: a binary of
+    // rustdoc's, outside Cargo's build, that the plan's reading has nothing to say of.
+    r.write(
+        "crates/steady/src/lib.rs",
+        "/// ```\n/// assert_eq!(steady::one(), 1);\n/// ```\npub fn one() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() { assert_eq!(super::one(), 1); }\n}\n",
+    );
+    // A binary that an integration test starts: Cargo builds it for the tests and copies it out
+    // of `deps/` again on every build, fresh or not.
+    r.write(
+        "crates/steady/src/main.rs",
+        "fn main() {\n    println!(\"{}\", steady::one());\n}\n",
+    );
+    r.write(
+        "crates/steady/tests/runs.rs",
+        "#[test]\nfn runs() {\n    let out = std::process::Command::new(env!(\"CARGO_BIN_EXE_steady\")).output().unwrap();\n    assert!(out.status.success());\n}\n",
+    );
+    let path = counting_shims(&r);
+    let cargo_test = [
+        "run",
+        "test",
+        "--",
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+    ];
+    let env = [("PATH", path.as_str())];
+    for n in 1..=2 {
+        edit_other(&r, n);
+        let ran = r.run(&cargo_test, &env);
+        assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+        let starts = hushrun_starts(&r);
+        assert_eq!(count(&starts, "cargo metadata"), 1, "{n}: {starts:#?}");
+        assert_eq!(count(&starts, "cargo test --no-run"), 1, "{n}: {starts:#?}");
+        // \[ADR 0180\] And the toolchain once a process: its host for the runner's variables,
+        // which the plan's `cargo metadata` needs too, and its sysroot for the keys' roots.
+        assert_eq!(count(&starts, "rustc -vV"), 1, "{n}: {starts:#?}");
+        assert_eq!(
+            count(&starts, "rustc --print sysroot"),
+            1,
+            "{n}: {starts:#?}"
+        );
+        // COMMAND is the last: nothing of the toolchain is asked after it.
+        assert_eq!(
+            starts.last().map(String::as_str),
+            Some("cargo test --workspace --locked"),
+            "{n}: {starts:#?}"
+        );
+        assert_eq!(
+            count(&starts, "cargo test --workspace"),
+            1,
+            "{n}: {starts:#?}"
+        );
+    }
+    // The second run planned on the first one's results, and the reading it kept recorded them.
+    assert_eq!(
+        r.newest_result()["units"]["total"],
+        json!(6),
+        "{}",
+        r.newest_result()
+    );
+
+    // COMMAND touches a source before it builds: its build is another than the plan's, and the
+    // build is read again after it, as it always was.
+    edit_other(&r, 3);
+    let touched = r.repo.join("crates/steady/src/lib.rs");
+    let touch = touched.to_str().unwrap();
+    let ran = r.run(
+        &[
+            "-v",
+            "run",
+            "test",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+            "--locked",
+        ],
+        &[("PATH", path.as_str()), ("HUSHRUN_FIXTURE_TOUCH", touch)],
+    );
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let starts = hushrun_starts(&r);
+    let command = starts
+        .iter()
+        .position(|s| s == "cargo test --workspace --locked")
+        .unwrap_or_else(|| panic!("{starts:#?}"));
+    let after = &starts[command + 1..];
+    assert_eq!(count(after, "cargo test --no-run"), 1, "{starts:#?}");
+    // \[ADR 0180\] `cargo metadata` isn't asked again while the manifests and lockfile it read
+    // are as they were, and the toolchain's answers don't change in a process.
+    assert_eq!(count(&starts, "cargo metadata"), 1, "{starts:#?}");
+    assert_eq!(count(&starts, "rustc -vV"), 1, "{starts:#?}");
+    assert_eq!(count(&starts, "rustc --print sysroot"), 1, "{starts:#?}");
+    assert!(
+        ran.stderr.contains("phase: read after COMMAND: ")
+            && ran.stderr.contains("(read again: ")
+            && ran.stderr.contains("changed since the plan read it)"),
+        "{}",
+        ran.stderr
+    );
+    // What it read again is recorded as before.
+    assert_eq!(
+        r.newest_result()["units"]["total"],
+        json!(6),
+        "{}",
+        r.newest_result()
+    );
+}
+
+// covers: C-180
+// \[ADR 0180\] With reuse, a run's time and its record's `durationMs` hold the plan's build, which
+// is COMMAND's made first, so that they mean what they mean without reuse: here the plan's build
+// sleeps 2 s first, and the run's time is at least COMMAND's own and those 2 s. A run whose
+// reuse cost more than it saved says so in its last line: here the build read again after a
+// COMMAND that rebuilt it, which sleeps too, against two binaries that take no time.
+#[cfg(unix)]
+#[test]
+fn a_runs_time_holds_the_plans_build_and_says_when_reuse_cost_more_than_it_saved() {
+    let r = env_repo();
+    let path = counting_shims(&r);
+    let command_ms = r.root.join("command-ms");
+    let cargo_test = [
+        "run",
+        "test",
+        "--",
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+    ];
+    let first = r.run(&cargo_test, &[("PATH", path.as_str())]);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    hushrun_starts(&r);
+    edit_other(&r, 1);
+    let slow = r.run(
+        &cargo_test,
+        &[
+            ("PATH", path.as_str()),
+            ("HUSHRUN_FIXTURE_BUILD_SLEEP", "2"),
+            ("HUSHRUN_FIXTURE_COMMAND_MS", command_ms.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(slow.code, 0, "{}\n{}", slow.stdout, slow.stderr);
+    let starts = hushrun_starts(&r);
+    assert_eq!(count(&starts, "cargo test --no-run"), 1, "{starts:#?}");
+    let command: u64 = std::fs::read_to_string(&command_ms)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let recorded = r.newest_result()["durationMs"].as_u64().unwrap();
+    assert!(
+        recorded >= command + 2_000,
+        "{recorded} ms recorded, COMMAND took {command} ms and the plan's build slept 2 s:\n{}",
+        slow.stderr
+    );
+    // The last line says the same time as the record.
+    let said = format!(
+        "hushrun: test passed in {}",
+        hushrun::units::words::took(recorded)
+    );
+    assert!(
+        slow.stderr.lines().any(|line| line.starts_with(&said)),
+        "{said}\n{}",
+        slow.stderr
+    );
+
+    // COMMAND rebuilds: the build is read again after it, which sleeps 2 s, more than the reused
+    // binaries ever took.
+    edit_other(&r, 2);
+    let touched = r.repo.join("crates/steady/src/lib.rs");
+    let costly = r.run(
+        &cargo_test,
+        &[
+            ("PATH", path.as_str()),
+            ("HUSHRUN_FIXTURE_BUILD_SLEEP", "2"),
+            ("HUSHRUN_FIXTURE_TOUCH", touched.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(costly.code, 0, "{}\n{}", costly.stdout, costly.stderr);
+    let starts = hushrun_starts(&r);
+    assert_eq!(count(&starts, "cargo test --no-run"), 2, "{starts:#?}");
+    assert!(
+        costly
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("hushrun: test passed in ")
+                && line.contains("; reuse saved about ")
+                && line.contains(" and cost about ")),
+        "{}",
+        costly.stderr
+    );
+}
+
+// covers: C-180
+// \[ADR 0180\] With the target runner set, `cargo test` has rustdoc start its doctests through
+// it, and rustdoc then doesn't tell a merged doctest binary its path: each doctest ran in one
+// process, with a warning. The runner tells it, as rustdoc does without one: each doctest runs in
+// a process of its own, which this doctest checks, and nothing warns.
+#[test]
+fn doctests_started_through_the_runner_each_run_in_a_process_of_their_own() {
+    let r = new_repo(&[
+        (
+            "hushrun.yaml",
+            "version: 1\nrepository: example.com/acme/ws\nchecks:\n  test:\n    tests: reuse\n",
+        ),
+        (".gitignore", "target/\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"docs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "/// ```\n/// assert!(std::env::var_os(\"RUSTDOC_DOCTEST_RUN_NB_TEST\").is_some(), \"not in a process of its own\");\n/// ```\npub fn one() {}\n\n/// ```\n/// assert_eq!(2, 1 + 1);\n/// ```\npub fn two() {}\n",
+        ),
+    ]);
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline", "-q"])
+        .current_dir(&r.repo)
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .expect("cargo");
+    assert!(lock.success());
+    git::commit_all(&r.repo, "lock");
+    let ran = r.run(&["run", "test", "--", "cargo", "test", "--locked"], &[]);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(
+        !ran.stderr
+            .contains("No rustdoc doctest environment variable provided"),
+        "{}",
+        ran.stderr
+    );
+}
+
+// covers: C-180
+// \[ADR 0180\] Before its build, a run decides whether planning pays, from what this machine
+// recorded and the files now: a change that reaches every test binary predicts no saving against a
+// plan that cost a second here, so it stands down, says so, and makes no plan's build; `hushrun
+// why` says the same; and the next small change predicts a saving again and plans, with nothing
+// kept that said it stood down. The times are set in the store, as a slower machine records them.
+#[cfg(unix)]
+#[test]
+fn a_run_stands_down_from_a_plan_that_would_cost_more_than_it_saves_and_plans_again() {
+    let r = env_repo();
+    let path = counting_shims(&r);
+    let cargo_test = [
+        "run",
+        "test",
+        "--",
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+    ];
+    // The rule's own times, not the suite's (`.cargo/config.toml`).
+    let env = [("PATH", path.as_str()), ("HUSHRUN_PLAN_COST_MS", "")];
+    let first = r.run(&cargo_test, &env);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    hushrun_starts(&r);
+    // The run planned: what its plan cost is kept, and how long each test binary took.
+    assert_eq!(store::times_kept(&r.cache), (1, 4));
+
+    // Every crate changes: nothing may be reused.
+    for name in ["flavored", "scripted", "steady"] {
+        let file = format!("crates/{name}/src/lib.rs");
+        let text = std::fs::read_to_string(r.repo.join(&file)).unwrap();
+        r.write(&file, &format!("{text}// changed\n"));
+    }
+    edit_other(&r, 1);
+    store::set_times(&r.cache, 5_000, 1_000);
+    let why = r.run(&["why", "test", "crates/steady/src/lib.rs"], &env);
+    assert!(
+        why.stdout.starts_with(
+            "crates/steady/src/lib.rs runs: reuse would save less than it costs here, so the next run here plans nothing and every one of its test binaries runs"
+        ),
+        "{}\n{}",
+        why.stdout,
+        why.stderr
+    );
+    let wide = r.run(&cargo_test, &env);
+    assert_eq!(wide.code, 0, "{}\n{}", wide.stdout, wide.stderr);
+    assert!(
+        wide.stderr.contains(
+            "hushrun: test: every test binary runs: reuse would save less than it costs here\n"
+        ),
+        "{}",
+        wide.stderr
+    );
+    let starts = hushrun_starts(&r);
+    let command = starts
+        .iter()
+        .position(|s| s == "cargo test --workspace --locked")
+        .unwrap_or_else(|| panic!("{starts:#?}"));
+    // No plan's build before COMMAND; the build is read after it, as any run reads it.
+    assert_eq!(
+        count(&starts[..command], "cargo test --no-run"),
+        0,
+        "{starts:#?}"
+    );
+    assert_eq!(
+        count(&starts[command..], "cargo test --no-run"),
+        1,
+        "{starts:#?}"
+    );
+    // And what ran is recorded, for the next prediction.
+    assert_eq!(
+        r.newest_result()["units"],
+        json!({"total": 4, "ran": 4, "reused": 0})
+    );
+
+    // A small change: three binaries may be reused, which took 5 s each here; it plans again.
+    edit_other(&r, 2);
+    store::set_times(&r.cache, 5_000, 1_000);
+    let small = r.run(&cargo_test, &env);
+    assert_eq!(small.code, 0, "{}\n{}", small.stdout, small.stderr);
+    assert!(
+        small.plan_line().starts_with("hushrun: test: ")
+            && small.plan_line().contains("already passed on the files"),
+        "{}",
+        small.stderr
+    );
+    let starts = hushrun_starts(&r);
+    let command = starts
+        .iter()
+        .position(|s| s == "cargo test --workspace --locked")
+        .unwrap_or_else(|| panic!("{starts:#?}"));
+    assert_eq!(
+        count(&starts[..command], "cargo test --no-run"),
+        1,
+        "{starts:#?}"
+    );
+}
+
+// covers: C-180
+// \[ADR 0180\] Under `-v`, a run with reuse says how long each of its own phases took, in the
+// order they happen: the plan's build, `cargo metadata`, the dep-info read, the lookup, then after
+// COMMAND the reading and the store's write. Names and order only: never how long.
+#[test]
+fn each_phase_of_reuse_says_how_long_it_took_under_v() {
+    let r = env_repo();
+    let ran = r.run(
+        &[
+            "-v",
+            "run",
+            "test",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+            "--locked",
+        ],
+        &[],
+    );
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let phases: Vec<&str> = ran
+        .stderr
+        .lines()
+        .filter_map(|line| line.split_once("phase: ")?.1.split_once(':'))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "plan build",
+            "metadata",
+            "dep-info read",
+            "lookup",
+            "read after COMMAND",
+            "store write"
+        ],
+        "{}",
+        ran.stderr
+    );
+    // Without `-v`, none.
+    edit_other(&r, 1);
+    let quiet = r.run(
+        &[
+            "run",
+            "test",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+            "--locked",
+        ],
+        &[],
+    );
+    assert!(!quiet.stderr.contains("phase: "), "{}", quiet.stderr);
+}
+
+// covers: C-31, C-32, C-34
+// \[ADR 0178\] `env -u NAME cargo …` is Cargo's, and a variable the launcher unsets is unset for
+// the plan's build, the reading after COMMAND and every key: a run with it set in hushrun's
+// environment keys as a run with it unset, so the next run, without it, reuses what passed.
+#[test]
+fn a_variable_env_unsets_before_cargo_keys_as_unset() {
+    if !tools("cargo-nextest", has_nextest()) {
+        return;
+    }
+    let r = env_repo();
+    let unset: Vec<&str> = ["run", "test", "--", "env", "-u", "HUSHRUN_FIXTURE_FLAVOR"]
+        .into_iter()
+        .chain(NEXTEST[3..].iter().copied())
+        .collect();
+    let first = r.run(&unset, &[("HUSHRUN_FIXTURE_FLAVOR", "sour")]);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    assert_eq!(
+        first.plan_line(),
+        "hushrun: test: all 4 test binaries run: none had passed here yet on the files it read"
+    );
+    assert_eq!(
+        r.newest_result()["units"],
+        json!({"total": 4, "ran": 4, "reused": 0})
+    );
+    let before = store::env_of(&r.cache);
+    edit_other(&r, 1);
+    let second = r.run(&unset, &[]);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    assert_eq!(
+        second.plan_line(),
+        "hushrun: test: 2 of 4 test binaries run; 2 already passed on the files they read, and 1 more that already passed runs anyway, as a check"
+    );
+    assert_ran(&second, &["other"], &["flavored", "scripted", "steady"], 1);
+    assert_env_changed(&before, &store::env_of(&r.cache), &[]);
+}
+
 // covers: C-31, C-34
 // A build script that sets another value with `cargo:rustc-env` reruns the test binary that reads
 // it, though no file it was built from changed: here the script sets what it read from the

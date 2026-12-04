@@ -584,6 +584,9 @@ fn skip_or_run(
         session.compile_with(build.env());
     }
     let started_at = now(global);
+    // \[C-180\] When the run plans, its clock starts before the plan's build, which is COMMAND's
+    // made first: how long the run took means the same with reuse as without.
+    let mut planned_since: Option<Instant> = None;
     // \[ADR 0069\] With `tests: reuse`, the plan: which test files already passed on the files they
     // read, and aren't run again (C-34); or why every test file runs.
     let mut units_anyway: Option<String> = None;
@@ -620,34 +623,38 @@ fn skip_or_run(
                 say.line(format_args!("{check}: every {noun} runs: {why}"));
                 units_anyway = Some(word.to_string());
             }
-            None => match plan_units(
-                global,
-                session,
-                code,
-                backend,
-                command,
-                dir,
-                job.as_deref(),
-                started_at,
-            ) {
-                Some(units::Planned::Plan(line)) => {
-                    // \[C-39\] What the plan says once, before its line: past the limit of tests.
-                    for note in session.plan_notes() {
-                        say.line(format_args!("{note}"));
+            None => {
+                planned_since = Some(Instant::now());
+                let planned = plan_units(
+                    global,
+                    session,
+                    code,
+                    backend,
+                    command,
+                    dir,
+                    job.as_deref(),
+                    started_at,
+                );
+                match planned {
+                    Some(units::Planned::Plan(line)) => {
+                        // \[C-39\] What the plan says once, before its line: past the limit of tests.
+                        for note in session.plan_notes() {
+                            say.line(format_args!("{note}"));
+                        }
+                        if !line.is_empty() {
+                            say.line(format_args!("{line}"));
+                        }
                     }
-                    if !line.is_empty() {
-                        say.line(format_args!("{line}"));
+                    Some(units::Planned::Everything(why)) => {
+                        let noun = session.test_file();
+                        say.line(format_args!("{check}: every {noun} runs: {why}"));
+                        if why.contains("suspended") {
+                            units_anyway = Some("suspended".to_string());
+                        }
                     }
+                    None => {}
                 }
-                Some(units::Planned::Everything(why)) => {
-                    let noun = session.test_file();
-                    say.line(format_args!("{check}: every {noun} runs: {why}"));
-                    if why.contains("suspended") {
-                        units_anyway = Some("suspended".to_string());
-                    }
-                }
-                None => {}
-            },
+            }
         }
     }
 
@@ -661,7 +668,7 @@ fn skip_or_run(
         // \[C-27\] The report files as they are before COMMAND starts: one it leaves as it was
         // is none of its own, however recent.
         let before = code.map(|code| code.reports_before(dir, command, reader_paths));
-        let clock = Instant::now();
+        let clock = planned_since.take().unwrap_or_else(Instant::now);
         let started = SystemTime::now();
         let mut child = Command::new(program(&command[0], dir, &path));
         child
@@ -814,6 +821,20 @@ fn skip_or_run(
         } else {
             summary.push_str(&format!("; {files} reused"));
         }
+    }
+    // \[C-180\] What reuse cost here, when that was more than what it saved: nothing when it reused
+    // something whose saving isn't known (no run that reused nothing was kept here).
+    let saved = if reused > 0 || reused_tests > 0 {
+        observed
+            .as_ref()
+            .and_then(|(o, _)| o.counts.as_ref()?.saved_ms)
+    } else {
+        Some(0)
+    };
+    if let (Some(saved), Some(cost)) = (saved, observed.as_ref().and_then(|(o, _)| o.cost))
+        && let Some(words) = crate::units::words::cost_more_than_saved(saved, cost)
+    {
+        summary.push_str(&words);
     }
     let ended = if verdict == Verdict::Pass {
         "passed"

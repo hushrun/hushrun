@@ -45,6 +45,47 @@ codes, environment variables, event formats, the ledger layout) are listed first
   or `off` says whether a run leaves work behind; never in CI or on Windows.
   `hushrun flush --format json` adds `dropped`.
 
+### Fixed
+
+- **A run with `tests: reuse` reads Cargo's build once**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180). The reading after
+  COMMAND takes the plan's while no file it went by changed and every binary that started is one
+  the plan bound: one `cargo metadata` and one `cargo test --no-run` a run, where there were two
+  of each. A COMMAND whose build differs from the plan's gets the build read again, as before.
+  The toolchain's host and sysroot are asked once a process: one `rustc -vV` and one
+  `rustc --print sysroot` a run, where there were up to three and two. Under `-v`, each phase
+  of reuse logs what it took: `phase: plan build: 812 ms`, then `metadata`, `dep-info read`,
+  `lookup`, `read after COMMAND` and `store write`.
+- **With reuse, a run's time holds its plan's build**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180): `passed in <time>`
+  and the record's `durationMs` start before the plan, whose build is COMMAND's made first, so
+  they mean the same with reuse as without; they left it out, and reuse looked faster than it
+  was. A run whose reuse cost more than it saved says so at the end of its last line: `; reuse
+  saved about 0s and cost about 1.4s`.
+- **Doctests run each in its own process again with `tests` on**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180). `cargo test` had
+  rustdoc start them through hushrun's target runner, so a merged doctest binary ran them all in
+  one process and warned `No rustdoc doctest environment variable provided`. The runner now
+  gives it `RUSTDOC_DOCTEST_BIN_PATH`, as rustdoc does with no runner, unless it chains to a runner
+  of the environment's.
+- **A run with reuse decides before its build whether planning pays**
+  ([ADR 0180](docs/adr/0180-per-test-reuse-that-pays-for-itself.md), C-180, C-36): from how
+  long each test binary took here and what the check's last plan cost, when the binaries whose
+  files didn't change would save less than that, it makes no plan and says `<NAME>: every test
+  binary runs: reuse would save less than it costs here`; `hushrun why` says the same. Nothing
+  is kept that says so: the next small change plans by itself. `HUSHRUN_PLAN_COST_MS` sets the
+  cost; 0 always plans. The store gets `unit_duration` and `check_cost`, added in place.
+- **`tests` sees through a launcher before the test runner**
+  ([ADR 0178](docs/adr/0178-a-launcher-before-the-test-runner.md), C-32). `env -u NAME cargo
+  test`, `nice -n 10 cargo test`, `timeout 30m go test ./...` and the like got no adapter and
+  `tests: reuse` was silently off. hushrun now reads through `env` (`NAME=value`, `-u NAME`,
+  `--unset=NAME`, `--`), `nice`, `time`, `timeout`, `nohup`, `stdbuf`, `command` and `exec`, one
+  before another too, and a variable `env -u` unsets is unset for Cargo's plan build and in every
+  key. `env -i`, `env -S`, `env -C`, an option hushrun doesn't know, and `env -u` of a variable
+  hushrun gives the runner say why test files aren't observed. A run whose runner no adapter knows
+  says `<NAME>: test files weren't observed: hushrun doesn't know the test runner <program>
+  starts, so tests: reuse reuses nothing here`.
+
 ### Added
 
 - `cargo xtask bench-run` times `hushrun run NAME -- COMMAND` against COMMAND run plainly, for

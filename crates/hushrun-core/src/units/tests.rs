@@ -639,6 +639,27 @@ fn audits_take_two_percent_at_least_one_chosen_by_key_and_start() {
     assert!(audited([], "x").is_empty());
 }
 
+// covers: C-180
+#[test]
+fn planning_stands_down_only_when_a_known_saving_is_less_than_a_known_cost() {
+    let cost = |plan_ms, read_ms| Some(PlanCost { plan_ms, read_ms });
+    let down = PlanMode::StandDown {
+        why: STANDS_DOWN.to_string(),
+    };
+    // A change that reaches most binaries: little to save, a plan that costs.
+    assert_eq!(plan_mode(Some(40), cost(900, 500)), down);
+    assert_eq!(plan_mode(Some(0), cost(1, 0)), down);
+    // A small change: much to save.
+    assert_eq!(plan_mode(Some(8_000), cost(900, 500)), PlanMode::Plan);
+    assert_eq!(plan_mode(Some(1_400), cost(900, 500)), PlanMode::Plan);
+    // What isn't known plans, so that the next run knows: no cost measured here yet, or a saving
+    // that can't be told.
+    assert_eq!(plan_mode(Some(0), None), PlanMode::Plan);
+    assert_eq!(plan_mode(None, cost(900, 500)), PlanMode::Plan);
+    // A plan that costs nothing always pays.
+    assert_eq!(plan_mode(Some(0), cost(0, 0)), PlanMode::Plan);
+}
+
 fn set(paths: &[&str]) -> BTreeSet<String> {
     paths.iter().map(|p| p.to_string()).collect()
 }

@@ -441,7 +441,11 @@ impl Adapter for Unittest {
     }
 
     fn variables(&self, at: &StartAt<'_>) -> Result<Vec<(String, OsString)>, String> {
-        if at.assigned.iter().any(|(name, _)| name == "PYTHONPATH") {
+        if at
+            .assigned
+            .iter()
+            .any(|edit| matches!(edit, super::command::Edit::Set(name, _) if name == "PYTHONPATH"))
+        {
             return Err(ASSIGNED.into());
         }
         install(at.cache)

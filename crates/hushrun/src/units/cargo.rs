@@ -18,12 +18,15 @@
 //!   unit's executable (C-74 to C-76). nextest's archives and partitions by count are refused,
 //!   with why (C-77).
 
+use super::command::Edit;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 
@@ -31,8 +34,8 @@ use hushrun_core::digest::Digest;
 use hushrun_core::units::{self, Facts, NotFollowed, Sets, Sources};
 
 use super::adapter::{
-    Adapter, Hints, KeysOutside, KnowsTests, PlanAt, Planning, Read, ReadAt, RunExtras, StartAt,
-    TestLists, WhyAt,
+    Adapter, Hints, KeysOutside, KnowsTests, PlanAt, Planning, Read, ReadAt, RunExtras, Spent,
+    StartAt, TestLists, WhyAt, phase,
 };
 use super::facts::{FactsFile, Invocation};
 use super::runner;
@@ -45,7 +48,7 @@ pub const SOURCE_KINDS: &[&str] = &[".rs"];
 const BUILD_BUDGET: Duration = Duration::from_secs(120);
 
 /// COMMAND, when it runs a Cargo workspace's tests in a way hushrun can read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Recognized {
     /// `cargo`, or what COMMAND starts it as.
     pub cargo: String,
@@ -65,6 +68,9 @@ pub struct Recognized {
     /// \[ADR 0112\] Why hushrun can't load for this COMMAND, though it runs Cargo's tests (C-77):
     /// nextest runs an archive's binaries, or splits the tests by their count.
     pub refused: Option<String>,
+    /// \[ADR 0180\] The plan's reading of the build, which the reading after COMMAND takes when
+    /// nothing it read changed: one run's, held by the adapter that run chose.
+    pub reading: Reading,
 }
 
 /// Cargo's build options that take no value.
@@ -232,6 +238,7 @@ pub fn recognize(command: &[String]) -> Option<Recognized> {
         ignored,
         doc,
         refused,
+        reading: Reading::default(),
     })
 }
 
@@ -264,7 +271,7 @@ pub fn runner_variables(
     exe: &Path,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Vec<(String, String)>, String> {
     let exe_text = exe
         .to_str()
@@ -311,7 +318,7 @@ fn triples(
     recognized: &Recognized,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<BTreeSet<String>, String> {
     let mut triples: BTreeSet<String> = recognized.targets.iter().cloned().collect();
     if let Some(target) = env("CARGO_BUILD_TARGET").filter(|t| !t.is_empty()) {
@@ -328,7 +335,7 @@ fn rustc(
     recognized: &Recognized,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> (Command, String) {
     match env("RUSTC").filter(|r| !r.is_empty()) {
         Some(rustc) => (super::command::tool(&rustc, cwd, assigned), rustc),
@@ -347,7 +354,25 @@ fn host(
     recognized: &Recognized,
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
+) -> Result<String, String> {
+    // \[ADR 0180\] Asked once a process.
+    let with = rustc_asked_with(recognized, cwd, env, assigned);
+    let mut asked = asked();
+    if let Some(host) = asked.hosts.get(&with) {
+        return host.clone();
+    }
+    let host = ask_host(recognized, cwd, env, assigned);
+    asked.hosts.insert(with, host.clone());
+    host
+}
+
+/// [`host`], asked of the toolchain.
+fn ask_host(
+    recognized: &Recognized,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    assigned: &[Edit],
 ) -> Result<String, String> {
     let (mut command, rustc) = rustc(recognized, cwd, env, assigned);
     let output = command
@@ -361,6 +386,85 @@ fn host(
         .find_map(|line| line.strip_prefix("host: "))
         .map(|host| host.trim().to_string())
         .ok_or_else(|| format!("{rustc} -vV names no host"))
+}
+
+/// \[ADR 0180\] What this process asked of COMMAND's toolchain, each answer by what it was asked
+/// with ([`rustc_asked_with`], [`cargo_asked_with`]): the host triple and the sysroot, which don't
+/// change while it runs, once a process; `cargo metadata` once while the workspace's manifests and
+/// lockfile it read keep their stamps. A process is one run, or one `hushrun why`.
+#[derive(Default)]
+struct Asked {
+    hosts: BTreeMap<String, Result<String, String>>,
+    sysroots: BTreeMap<String, Option<String>>,
+    metadata: BTreeMap<String, (Metadata, BTreeMap<PathBuf, Option<Stamp>>)>,
+}
+
+/// [`Asked`], this process's, held while one question is asked and answered.
+fn asked() -> std::sync::MutexGuard<'static, Asked> {
+    static ASKED: std::sync::OnceLock<Mutex<Asked>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// \[ADR 0180\] What decides `rustc`'s answers for COMMAND: the `rustc` [`rustc`] starts, its
+/// toolchain, where, and COMMAND's environment's changes over this process's, which doesn't change.
+fn rustc_asked_with(
+    recognized: &Recognized,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    assigned: &[Edit],
+) -> String {
+    format!(
+        "{:?}\0{:?}\0{}\0{assigned:?}",
+        env("RUSTC").filter(|r| !r.is_empty()),
+        recognized.toolchain,
+        cwd.display()
+    )
+}
+
+/// \[ADR 0180\] What decides `cargo metadata`'s answer for COMMAND, besides the files it reads:
+/// the `cargo` COMMAND starts, its toolchain, its build options, where, and COMMAND's environment's
+/// changes.
+fn cargo_asked_with(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> String {
+    format!(
+        "{}\0{:?}\0{:?}\0{}\0{assigned:?}",
+        recognized.cargo,
+        recognized.toolchain,
+        recognized.build,
+        cwd.display()
+    )
+}
+
+/// \[ADR 0180\] Whether `file` is named as Cargo names what it builds, with its hash after the last
+/// `-` (`deps/core-1a2b3c4d5e6f7a8b`, `libcore-1a2b3c4d5e6f7a8b.rlib`), not a copy of one.
+fn hashed(file: &Path) -> bool {
+    file.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The workspace's manifests and lockfile, as `metadata` names them: what `cargo metadata` read.
+fn manifests(metadata: &Metadata) -> Vec<PathBuf> {
+    let members: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut files = vec![
+        metadata.workspace_root.join("Cargo.toml"),
+        metadata.workspace_root.join("Cargo.lock"),
+    ];
+    files.extend(
+        metadata
+            .packages
+            .iter()
+            .filter(|p| members.contains(p.id.as_str()))
+            .map(|p| p.manifest_path.clone()),
+    );
+    files
 }
 
 /// A Cargo configuration file that sets a runner, from `cwd` up and in Cargo's home.
@@ -418,7 +522,7 @@ pub type Mapping = (
 );
 
 /// \[ADR 0069\] What a build says of its test binaries before any runs: the plan's.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Built {
     /// Each test binary, by its root file: its executable, what it read, and what can't be told.
     pub units: BTreeMap<String, BuiltUnit>,
@@ -500,6 +604,130 @@ impl BuiltUnit {
     }
 }
 
+/// \[ADR 0180\] A file as a reading of the build found it, before it read it: its size, its
+/// modification time and, on Unix, its device and inode. A file rewritten, replaced or touched
+/// since has another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    inode: (u64, u64),
+}
+
+/// \[ADR 0180\] The stamp of the file at `path`, `None` when there is none.
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let inode = (0, 0);
+    Some(Stamp {
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        inode,
+    })
+}
+
+/// \[ADR 0180\] Every file a reading of the build read or went by, each with its stamp as it was
+/// before the reading read it (or `None`: it wasn't there).
+#[derive(Debug, Default)]
+struct Stamps(RefCell<BTreeMap<PathBuf, Option<Stamp>>>);
+
+impl Stamps {
+    /// Notes `path` as read, with its stamp now, before the reading reads it: its first.
+    fn note(&self, path: &Path) {
+        self.0
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| stamp(path));
+    }
+
+    /// Every file noted, with its stamp then.
+    fn into_inner(self) -> BTreeMap<PathBuf, Option<Stamp>> {
+        self.0.into_inner()
+    }
+}
+
+/// \[ADR 0180\] The plan's reading of the build, kept for the reading after COMMAND: what it was
+/// made for, what it read, with each file's stamp, and the executables the plan bound.
+#[derive(Debug)]
+struct Kept {
+    root: PathBuf,
+    cwd: PathBuf,
+    tree: units::Tree,
+    assigned: Vec<Edit>,
+    built: Built,
+    stamps: BTreeMap<PathBuf, Option<Stamp>>,
+    /// The real path of every test binary's executable the plan bound to its unit.
+    bound: BTreeSet<PathBuf>,
+    /// The folders Cargo builds in, real: a binary started from outside them (a doctest rustdoc
+    /// built in a folder of its own, which `cargo test` starts through the runner too) is none of
+    /// the build's, and the reading says nothing of it.
+    made_in: Vec<PathBuf>,
+}
+
+/// \[ADR 0180\] Where an adapter keeps the plan's reading for the reading after COMMAND: one run's,
+/// since the run's one adapter makes both. Empty until a plan read the build.
+#[derive(Debug, Clone, Default)]
+pub struct Reading(Arc<Mutex<Option<Arc<Kept>>>>);
+
+impl Reading {
+    fn keep(&self, kept: Kept) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(Arc::new(kept));
+        }
+    }
+
+    /// The plan's reading, when it holds for a reading after COMMAND of `root`, `cwd`, `tree`
+    /// and `assigned` whose runner started `started`: the same root, directory, scope's files and
+    /// environment, every file it read as it was (no build since rewrote, replaced or touched one),
+    /// and every binary that started one the plan bound. `Err` says why not, for `-v`; any doubt is
+    /// a no, and the build is read again in full.
+    fn holding(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        tree: &units::Tree,
+        assigned: &[Edit],
+        started: &[&Invocation],
+    ) -> Result<Arc<Kept>, String> {
+        let kept = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or("no plan read the build")?;
+        if kept.root != root || kept.cwd != cwd || kept.assigned != assigned {
+            return Err("it was read for another COMMAND".into());
+        }
+        if kept.tree != *tree {
+            return Err("the scope's files changed".into());
+        }
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(other) = started
+            .iter()
+            .map(|start| real(&start.binary))
+            .filter(|binary| kept.made_in.iter().any(|dir| binary.starts_with(dir)))
+            .find(|binary| !kept.bound.contains(binary))
+        {
+            return Err(format!(
+                "the runner started {}, which the plan didn't bind",
+                other.display()
+            ));
+        }
+        if let Some((changed, _)) = kept.stamps.iter().find(|(path, was)| stamp(path) != **was) {
+            return Err(format!(
+                "{} changed since the plan read it",
+                changed.display()
+            ));
+        }
+        Ok(kept)
+    }
+}
+
 /// \[ADR 0069\] The plan's build (RFC 0003 §3.9): the build COMMAND makes, made first, so that
 /// COMMAND's own finds it done and the binaries' dep-info is there before any test runs. Cargo's
 /// progress goes to stderr as COMMAND's would. `Err` when it fails: then nothing is reused, and
@@ -512,21 +740,78 @@ pub fn plan_build(
     cwd: &Path,
     tree: &units::Tree,
     env: &[(OsString, OsString)],
-    assigned: &[(String, String)],
-) -> Result<Built, String> {
+    assigned: &[Edit],
+) -> Result<(Built, Spent), String> {
     // \[ADR 0095\] The build first: the graph `cargo metadata` gives is asked offline, from what
     // the build fetched.
+    let started = Instant::now();
     let compiled = build(recognized, cwd, true, env, assigned)?;
+    let build_ms = phase("plan build", started, None);
+    let reading = Instant::now();
     let metadata = metadata(recognized, cwd, assigned)?;
+    phase("metadata", reading, None);
+    let read = Instant::now();
     let roots = checkout_roots(recognized, root, cwd, &metadata, assigned);
     let keying = Keying::new(roots.as_ref(), assigned, Some(tree), &compiled.scripts);
-    Ok(read_build(
-        &metadata,
-        compiled,
-        root,
-        &keying,
-        recognized.doc,
+    // \[ADR 0180\] Each file the reading goes by, stamped before it is read, so that the reading
+    // after COMMAND can keep it while none changed.
+    let stamps = Stamps::default();
+    note_build(&stamps, &metadata, &compiled);
+    let built = read_build_noting(&metadata, compiled, root, &keying, recognized.doc, &stamps);
+    phase("dep-info read", read, None);
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    recognized.reading.keep(Kept {
+        root: root.to_path_buf(),
+        cwd: cwd.to_path_buf(),
+        tree: tree.clone(),
+        assigned: assigned.to_vec(),
+        bound: built.units.values().map(|b| real(&b.executable)).collect(),
+        made_in: [&metadata.target_directory, &metadata.build_directory]
+            .into_iter()
+            .flatten()
+            .map(|dir| real(dir))
+            .collect(),
+        built: built.clone(),
+        stamps: stamps.into_inner(),
+    });
+    let reading_ms = u64::try_from(reading.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok((
+        built,
+        Spent {
+            build_ms,
+            reading_ms,
+        },
     ))
+}
+
+/// \[ADR 0180\] Notes what a reading of the build goes by besides what [`read_build_noting`]
+/// reads: every artifact's dep-info, executable and linkable file, every build script run's saved
+/// output, and the workspace's manifests and lockfile, which `cargo metadata` read. A build that
+/// rewrote any of them since is another build.
+fn note_build(stamps: &Stamps, metadata: &Metadata, compiled: &Compiled) {
+    for artifact in &compiled.artifacts {
+        if let Some(depinfo) = &artifact.depinfo {
+            stamps.note(depinfo);
+        }
+        // Cargo's own outputs, named with its hash; never the copy it makes of one out of
+        // `deps/` (a binary an integration test starts), which it makes again on every build.
+        for file in [&artifact.executable, &artifact.linkable]
+            .into_iter()
+            .flatten()
+            .filter(|file| hashed(file))
+        {
+            stamps.note(file);
+        }
+    }
+    for run in &compiled.scripts {
+        match hushrun_build::script::saved_output(&run.out_dir) {
+            Some(saved) => stamps.note(&saved),
+            None => stamps.note(&run.out_dir),
+        }
+    }
+    for file in manifests(metadata) {
+        stamps.note(&file);
+    }
 }
 
 /// \[ADR 0095, 0096\] What a build's keys take from beyond its files: the checkout's roots
@@ -537,7 +822,7 @@ pub fn plan_build(
 /// ([`run_stand_in`]). The plan and the reading after COMMAND make it alike ([`Keying::new`]).
 struct Keying<'a> {
     roots: Option<&'a hushrun_build::roots::Roots>,
-    assigned: &'a [(String, String)],
+    assigned: &'a [Edit],
     tree: Option<&'a units::Tree>,
     /// Each run's folder as [`Keying::text`] has it with the roots replaced, longest first, and
     /// its stand-in.
@@ -547,7 +832,7 @@ struct Keying<'a> {
 impl<'a> Keying<'a> {
     fn new(
         roots: Option<&'a hushrun_build::roots::Roots>,
-        assigned: &'a [(String, String)],
+        assigned: &'a [Edit],
         tree: Option<&'a units::Tree>,
         scripts: &[ScriptRun],
     ) -> Keying<'a> {
@@ -661,7 +946,7 @@ fn replace_folder(text: &str, folder: &str, with: &str) -> String {
     out
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
     /// \[ADR 0095\] Cargo's target folder, absolute.
@@ -679,26 +964,26 @@ struct Metadata {
 }
 
 /// \[ADR 0095\] `cargo metadata`'s dependency graph, by package id.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Resolve {
     nodes: Vec<Node>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Node {
     id: String,
     #[serde(default)]
     deps: Vec<NodeDep>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct NodeDep {
     pkg: String,
     #[serde(default)]
     dep_kinds: Vec<DepKind>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DepKind {
     #[serde(default)]
     kind: Option<String>,
@@ -734,7 +1019,7 @@ impl Resolve {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Package {
     id: String,
     /// \[C-146\] Its name and version, as rust-analyzer's symbols name its crates.
@@ -752,7 +1037,7 @@ struct Package {
     targets: Vec<Target>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Dependency {
     #[serde(default)]
     path: Option<PathBuf>,
@@ -865,18 +1150,48 @@ pub fn observe(
     cwd: &Path,
     tree: &units::Tree,
     command_passed: bool,
-    assigned: &[(String, String)],
-) -> Result<Observed, String> {
+    assigned: &[Edit],
+) -> Result<(Observed, Spent), String> {
     let invocations: Vec<&Invocation> = files
         .iter()
         .filter(|f| f.adapter == ADAPTER)
         .filter_map(|f| f.invocation.as_ref())
         .collect();
-    let metadata = metadata(recognized, cwd, assigned)?;
-    let compiled = build(recognized, cwd, false, &[], assigned)?;
-    let roots = checkout_roots(recognized, root, cwd, &metadata, assigned);
-    let keying = Keying::new(roots.as_ref(), assigned, Some(tree), &compiled.scripts);
-    let built = read_build(&metadata, compiled, root, &keying, recognized.doc);
+    // \[ADR 0180\] The plan's reading, while nothing it read changed and every binary that
+    // started is one it bound; else the build is read again, in full, as it always was.
+    let started = Instant::now();
+    let (built, spent) = match recognized
+        .reading
+        .holding(root, cwd, tree, assigned, &invocations)
+    {
+        Ok(kept) => {
+            phase(
+                "read after COMMAND",
+                started,
+                Some("the plan's reading: nothing it read changed"),
+            );
+            (kept.built.clone(), Spent::default())
+        }
+        Err(why) => {
+            let metadata = metadata(recognized, cwd, assigned)?;
+            let compiled = build(recognized, cwd, false, &[], assigned)?;
+            let roots = checkout_roots(recognized, root, cwd, &metadata, assigned);
+            let keying = Keying::new(roots.as_ref(), assigned, Some(tree), &compiled.scripts);
+            let built = read_build(&metadata, compiled, root, &keying, recognized.doc);
+            let reading_ms = phase(
+                "read after COMMAND",
+                started,
+                Some(&format!("read again: {why}")),
+            );
+            (
+                built,
+                Spent {
+                    build_ms: 0,
+                    reading_ms,
+                },
+            )
+        }
+    };
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // How each binary the runner started ended, by its real path.
     let mut started: BTreeMap<PathBuf, Vec<&Invocation>> = BTreeMap::new();
@@ -926,14 +1241,17 @@ pub fn observe(
         );
         executables.insert(unit, b.executable);
     }
-    Ok(Observed {
-        units,
-        unit_files: built.unit_files,
-        named: built.named,
-        executables,
-        mapping,
-        workspace: built.workspace,
-    })
+    Ok((
+        Observed {
+            units,
+            unit_files: built.unit_files,
+            named: built.named,
+            executables,
+            mapping,
+            workspace: built.workspace,
+        },
+        spent,
+    ))
 }
 
 /// \[C-146\] A binary's tests, from nextest's starts of it: each test a start ran with
@@ -1007,7 +1325,7 @@ pub struct Listed {
 pub fn listed_tests(
     recognized: &Recognized,
     binaries: &[(String, PathBuf, PathBuf)],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Listed {
     let started = Instant::now();
     let next = std::sync::Mutex::new(binaries.iter());
@@ -1063,7 +1381,7 @@ type ListOf = Result<BTreeSet<String>, String>;
 
 /// \[ADR 0162\] The tests the test binary `exe` lists in `dir`, less its ignored ones when
 /// `drop_ignored`.
-fn list_of(exe: &Path, dir: &Path, drop_ignored: bool, assigned: &[(String, String)]) -> ListOf {
+fn list_of(exe: &Path, dir: &Path, drop_ignored: bool, assigned: &[Edit]) -> ListOf {
     let mut tests = list_once(exe, dir, &["--list", "--format", "terse"], assigned)?;
     if drop_ignored {
         let ignored = list_once(
@@ -1083,7 +1401,7 @@ fn list_once(
     exe: &Path,
     dir: &Path,
     args: &[&str],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<BTreeSet<String>, String> {
     use std::io::Read as _;
     let mut command = super::command::tool(exe, dir, assigned);
@@ -1103,12 +1421,7 @@ fn list_once(
             "LD_LIBRARY_PATH"
         };
         let mut paths = vec![deps.to_path_buf()];
-        let had = assigned
-            .iter()
-            .rev()
-            .find(|(name, _)| name == var)
-            .map(|(_, value)| OsString::from(value))
-            .or_else(|| std::env::var_os(var));
+        let had = super::command::variable_os(assigned, var);
         paths.extend(had.iter().flat_map(std::env::split_paths));
         if let Ok(joined) = std::env::join_paths(paths) {
             command.env(var, joined);
@@ -1172,6 +1485,18 @@ fn read_build(
     root: &Path,
     keying: &Keying<'_>,
     doc: bool,
+) -> Built {
+    read_build_noting(metadata, compiled, root, keying, doc, &Stamps::default())
+}
+
+/// [`read_build`], noting in `stamps` each file it reads before it reads it (\[ADR 0180\]).
+fn read_build_noting(
+    metadata: &Metadata,
+    compiled: Compiled,
+    root: &Path,
+    keying: &Keying<'_>,
+    doc: bool,
+    stamps: &Stamps,
 ) -> Built {
     let Compiled { artifacts, scripts } = compiled;
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1290,7 +1615,10 @@ fn read_build(
     let mut read_depinfo = |path: &Path| -> Option<DepInfo> {
         cache
             .entry(path.to_path_buf())
-            .or_insert_with(|| parse_depinfo(path, &metadata.workspace_root))
+            .or_insert_with(|| {
+                stamps.note(path);
+                parse_depinfo(path, &metadata.workspace_root)
+            })
             .clone()
     };
     for artifact in &artifacts {
@@ -1487,7 +1815,10 @@ fn read_build(
                                 && relative(f).is_some_and(|path| !keying.in_scope(&path))
                                 && !keying.under_a_base(f))
                     })
-                    .map(|file| (file.clone(), generated_entry(file, keying)))
+                    .map(|file| {
+                        stamps.note(file);
+                        (file.clone(), generated_entry(file, keying))
+                    })
                     .collect()
             });
             for (file, entry) in made_files.iter() {
@@ -1543,7 +1874,7 @@ fn read_build(
                     output
                         .rerun_if_changed
                         .iter()
-                        .flat_map(|watched| watched_files(&dir.join(watched)))
+                        .flat_map(|watched| watched_files(&dir.join(watched), stamps))
                         .filter_map(|file| relative(&file))
                         .collect()
                 });
@@ -1706,7 +2037,9 @@ fn script_output(out_dir: &Path) -> Option<hushrun_build::script::Script> {
 
 /// \[ADR 0096\] The files a `rerun-if-changed` path names: the file, or every file below the
 /// folder, as Cargo watches them; none when it is gone.
-fn watched_files(path: &Path) -> Vec<PathBuf> {
+fn watched_files(path: &Path, stamps: &Stamps) -> Vec<PathBuf> {
+    // \[ADR 0180\] A file or folder that appears, goes or changes is another reading.
+    stamps.note(path);
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
     };
@@ -1722,7 +2055,10 @@ fn watched_files(path: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             match entry.file_type() {
-                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(kind) if kind.is_dir() => {
+                    stamps.note(&path);
+                    pending.push(path);
+                }
                 Ok(kind) if kind.is_file() => out.push(path),
                 _ => {}
             }
@@ -1787,25 +2123,40 @@ fn ended(
 /// (`--filter-platform`), so it needs no package only another platform does: what the build
 /// fetched is all it reads. When that fails, at once, `--no-deps` resolves nothing and reads no
 /// network either, and every library outside the workspace counts for every binary.
-fn metadata(
-    recognized: &Recognized,
-    cwd: &Path,
-    assigned: &[(String, String)],
-) -> Result<Metadata, String> {
+fn metadata(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Result<Metadata, String> {
+    // \[ADR 0180\] Asked once a process, while the files it read are as they were.
+    let with = cargo_asked_with(recognized, cwd, assigned);
+    if let Some((metadata, stamps)) = asked().metadata.get(&with)
+        && stamps.iter().all(|(file, was)| stamp(file) == *was)
+    {
+        return Ok(metadata.clone());
+    }
     // \[ADR 0095\] With the dependency graph, resolved with COMMAND's features, so that each
     // binary's crates outside the workspace are known; without it when that fails, and then every
     // such crate of the build counts for every binary.
     let var = |name: &str| super::command::variable(assigned, name);
-    triples(recognized, cwd, &var, assigned)
-        .and_then(|triples| metadata_of(recognized, cwd, assigned, Some(&triples)))
-        .or_else(|_| metadata_of(recognized, cwd, assigned, None))
+    let stamps = Stamps::default();
+    let asked_now = |metadata: Result<Metadata, String>| {
+        let metadata = metadata?;
+        for file in manifests(&metadata) {
+            stamps.note(&file);
+        }
+        Ok::<_, String>(metadata)
+    };
+    let metadata = triples(recognized, cwd, &var, assigned)
+        .and_then(|triples| asked_now(metadata_of(recognized, cwd, assigned, Some(&triples))))
+        .or_else(|_| asked_now(metadata_of(recognized, cwd, assigned, None)))?;
+    asked()
+        .metadata
+        .insert(with, (metadata.clone(), stamps.into_inner()));
+    Ok(metadata)
 }
 
 /// `cargo metadata` with the graph for `platforms`, or with `--no-deps` for `None`.
 fn metadata_of(
     recognized: &Recognized,
     cwd: &Path,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
     platforms: Option<&BTreeSet<String>>,
 ) -> Result<Metadata, String> {
     let resolve = platforms.is_some();
@@ -1859,7 +2210,7 @@ fn metadata_of(
 
 /// \[C-32\] A `cargo` command hushrun asks, as COMMAND's `cargo` will run: in `cwd`, with COMMAND's
 /// own `env NAME=value` assignments (`assigned`), and none of hushrun's own variables.
-fn cargo(recognized: &Recognized, cwd: &Path, assigned: &[(String, String)]) -> Command {
+fn cargo(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Command {
     let mut command = super::command::tool(&recognized.cargo, cwd, assigned);
     if let Some(tc) = &recognized.toolchain {
         command.arg(format!("+{tc}"));
@@ -1876,7 +2227,7 @@ fn build(
     cwd: &Path,
     plan: bool,
     env: &[(OsString, OsString)],
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Compiled, String> {
     let mut command = cargo(recognized, cwd, assigned);
     command.envs(env.iter().map(|(name, value)| (name, value)));
@@ -2075,7 +2426,7 @@ fn checkout_roots(
     root: &Path,
     cwd: &Path,
     metadata: &Metadata,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Option<hushrun_build::roots::Roots> {
     let var = |name: &str| super::command::variable(assigned, name);
     let toolchain = sysroot(recognized, cwd, &var, assigned);
@@ -2127,7 +2478,25 @@ fn sysroot(
     recognized: &Recognized,
     cwd: &Path,
     var: &dyn Fn(&str) -> Option<String>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
+) -> Option<String> {
+    // \[ADR 0180\] Asked once a process.
+    let with = rustc_asked_with(recognized, cwd, var, assigned);
+    let mut asked = asked();
+    if let Some(sysroot) = asked.sysroots.get(&with) {
+        return sysroot.clone();
+    }
+    let sysroot = ask_sysroot(recognized, cwd, var, assigned);
+    asked.sysroots.insert(with, sysroot.clone());
+    sysroot
+}
+
+/// [`sysroot`], asked of the toolchain.
+fn ask_sysroot(
+    recognized: &Recognized,
+    cwd: &Path,
+    var: &dyn Fn(&str) -> Option<String>,
+    assigned: &[Edit],
 ) -> Option<String> {
     let (mut command, _) = rustc(recognized, cwd, var, assigned);
     let output = command
@@ -2350,7 +2719,7 @@ impl Adapter for Recognized {
     }
 
     fn plan(&self, at: &PlanAt<'_>) -> Result<Option<Planning>, String> {
-        let b = plan_build(self, at.root, at.cwd, at.tree, at.compile_env, at.assigned)?;
+        let (b, spent) = plan_build(self, at.root, at.cwd, at.tree, at.compile_env, at.assigned)?;
         let sets = units::classify(
             at.tree.paths(),
             &|path| b.unit_files.contains(path),
@@ -2433,6 +2802,7 @@ impl Adapter for Recognized {
             test_lists,
             listed,
             notes,
+            spent,
             ..Planning::default()
         }))
     }
@@ -2441,7 +2811,7 @@ impl Adapter for Recognized {
         if !at.files.iter().any(|f| f.adapter == ADAPTER) {
             return Ok(None);
         }
-        let observed = observe(
+        let (observed, spent) = observe(
             self,
             at.files,
             at.root,
@@ -2513,6 +2883,7 @@ impl Adapter for Recognized {
             test_lists,
             notes,
             trusted,
+            spent,
             ..Read::default()
         }))
     }
@@ -2755,12 +3126,12 @@ mod tests {
                     out_dir: PathBuf::from(run["outDir"].as_str().unwrap()),
                 })
                 .collect();
-            let assigned: Vec<(String, String)> = build
+            let assigned: Vec<Edit> = build
                 .and_then(|b| b.get("values"))
                 .and_then(serde_json::Value::as_object)
                 .into_iter()
                 .flatten()
-                .map(|(n, v)| (n.clone(), v.as_str().unwrap().to_string()))
+                .map(|(n, v)| Edit::Set(n.clone(), v.as_str().unwrap().to_string()))
                 .collect();
             let keying = Keying::new(Some(&roots), &assigned, None, &runs);
             let entries: Vec<(String, Option<String>)> = keyed_env(
@@ -2800,7 +3171,7 @@ mod tests {
             for run in build["runs"].as_array().unwrap() {
                 let output = hushrun_build::script::parse(run["output"].as_str().unwrap());
                 for name in &output.rerun_if_env_changed {
-                    if !assigned.iter().any(|(n, _)| n == name) {
+                    if !assigned.iter().any(|e| e.name() == name) {
                         assert!(std::env::var_os(name).is_none(), "{name} is set here");
                     }
                 }
@@ -3156,9 +3527,9 @@ mod tests {
         };
         let (laptop, ci) = (checkout("/home/dev/shop"), checkout("/builds/ci/shop"));
         let entry = |roots: &hushrun_build::roots::Roots, assigned: &[(&str, &str)]| {
-            let assigned: Vec<(String, String)> = assigned
+            let assigned: Vec<Edit> = assigned
                 .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .map(|(n, v)| Edit::Set(n.to_string(), v.to_string()))
                 .collect();
             script_entry(
                 Path::new("/o"),
@@ -3696,6 +4067,80 @@ mod tests {
             testlog_truncated: false,
             left_out: Vec::new(),
         }
+    }
+
+    // covers: C-180
+    #[test]
+    fn only_what_cargo_named_with_its_hash_is_stamped() {
+        assert!(hashed(Path::new("/t/debug/deps/core_lib-1a2b3c4d5e6f7a8b")));
+        assert!(hashed(Path::new(
+            "/t/debug/deps/libcore_lib-1a2b3c4d5e6f7a8b.rlib"
+        )));
+        assert!(hashed(Path::new("/t/debug/deps/app-0123456789abcdef.exe")));
+        // The copy Cargo makes out of `deps/` again on every build.
+        assert!(!hashed(Path::new("/t/debug/app")));
+        assert!(!hashed(Path::new(
+            "/t/debug/build/core-1a2b/build-script-build"
+        )));
+        assert!(!hashed(Path::new("/t/debug/my-app")));
+    }
+
+    // covers: C-180
+    #[test]
+    fn the_plans_reading_holds_only_while_nothing_it_read_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let depinfo = dir.path().join("a-1.d");
+        let exe = dir.path().join("a-1");
+        std::fs::write(&depinfo, "a: src/lib.rs\n").unwrap();
+        std::fs::write(&exe, "binary").unwrap();
+        let exe = std::fs::canonicalize(&exe).unwrap();
+        let manifest = |path: &str| {
+            let mut bytes = format!("{}\n", hushrun_core::CANONICALIZATION).into_bytes();
+            bytes.extend_from_slice(format!("f {} {path}\0", "0".repeat(64)).as_bytes());
+            units::Tree::from_manifest(&bytes).unwrap()
+        };
+        let tree = manifest("src/lib.rs");
+        let stamps = Stamps::default();
+        stamps.note(&depinfo);
+        stamps.note(&exe);
+        let assigned = vec![Edit::Unset("A".into())];
+        let reading = Reading::default();
+        reading.keep(Kept {
+            root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            tree: tree.clone(),
+            assigned: assigned.clone(),
+            built: Built::default(),
+            stamps: stamps.into_inner(),
+            bound: BTreeSet::from([exe.clone()]),
+            made_in: vec![std::fs::canonicalize(dir.path()).unwrap()],
+        });
+        let mut started = start("", None, 0);
+        started.binary = exe.clone();
+        let holding = |tree: &units::Tree, assigned: &[Edit], started: &[&Invocation]| {
+            reading.holding(dir.path(), dir.path(), tree, assigned, started)
+        };
+        assert!(holding(&tree, &assigned, &[&started]).is_ok());
+        // Another COMMAND's environment, other files, or a binary the plan didn't bind.
+        assert!(holding(&tree, &[], &[&started]).is_err());
+        assert!(holding(&manifest("src/main.rs"), &assigned, &[&started]).is_err());
+        let mut other = start("", None, 0);
+        other.binary = std::fs::canonicalize(dir.path()).unwrap().join("deps/b-2");
+        let why = holding(&tree, &assigned, &[&started, &other]).unwrap_err();
+        assert!(why.contains("which the plan didn't bind"), "{why}");
+        // One from outside Cargo's folders, as rustdoc's doctests are, is none of the build's.
+        let doctest = start("", None, 0);
+        assert!(holding(&tree, &assigned, &[&started, &doctest]).is_ok());
+        // A file it read, rewritten since, or gone.
+        std::fs::write(&depinfo, "a: src/lib.rs src/b.rs\n").unwrap();
+        let why = holding(&tree, &assigned, &[&started]).unwrap_err();
+        assert!(why.contains("changed since the plan read it"), "{why}");
+        // Nothing kept: no plan read the build.
+        assert!(
+            Reading::default()
+                .holding(dir.path(), dir.path(), &tree, &assigned, &[])
+                .is_err()
+        );
     }
 
     // covers: C-32

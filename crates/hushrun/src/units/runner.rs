@@ -390,6 +390,14 @@ fn command_for(told: &Told, go: bool, args: &[OsString]) -> (OsString, Command) 
         let runner_var = format!("CARGO_TARGET_{}_RUNNER", told.variable);
         if told.chain.is_empty() {
             command.env_remove(&runner_var);
+            // \[ADR 0180\] rustdoc tells a merged doctest binary its own path only when it starts
+            // it itself, with no runner: started through this one, the binary would run every
+            // doctest in one process, not each in its own, and say so. With no runner of the
+            // person's to chain to, it is told as rustdoc would have told it, and starts each
+            // doctest itself, as without hushrun. Not for any other binary.
+            if is_doctest(Path::new(&told.binary)) && std::env::var_os(DOCTEST_BIN_PATH).is_none() {
+                command.env(DOCTEST_BIN_PATH, &told.binary);
+            }
         } else {
             let words: Vec<String> = told
                 .chain
@@ -401,6 +409,20 @@ fn command_for(told: &Told, go: bool, args: &[OsString]) -> (OsString, Command) 
     }
     command.env_remove(UNITS_VAR);
     (program, command)
+}
+
+/// \[ADR 0180\] The variable rustdoc names a merged doctest binary's own path in, so that it
+/// starts each doctest in a process of its own.
+const DOCTEST_BIN_PATH: &str = "RUSTDOC_DOCTEST_BIN_PATH";
+
+/// \[ADR 0180\] Whether `binary` is a doctest binary rustdoc built: one in a folder rustdoc made
+/// for it, `rustdoctest…` in the temporary folder.
+fn is_doctest(binary: &Path) -> bool {
+    binary
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("rustdoctest"))
 }
 
 /// The run's `hushrun.json`, when it reads.

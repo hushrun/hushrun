@@ -148,6 +148,41 @@ pub fn forget_env(cache: &Path) {
     conn.execute("DELETE FROM unit_env", []).unwrap();
 }
 
+/// \[ADR 0180\] What the one store in `cache` keeps of the check's last plan's cost, and of how
+/// long its test files took: how many rows of each.
+#[allow(dead_code)]
+pub fn times_kept(cache: &Path) -> (i64, i64) {
+    let stores = stores(cache);
+    assert_eq!(stores.len(), 1, "one store in {}", cache.display());
+    let conn = Connection::open_with_flags(&stores[0], OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("the store opens");
+    let count = |table: &str| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    (count("check_cost"), count("unit_duration"))
+}
+
+/// \[ADR 0180\] Sets what the one store in `cache` keeps of how long each test file took when it
+/// last ran here (`unit_ms`) and of what the check's last plan cost (`plan_ms`): the facts a plan
+/// predicts from, as a slower machine would have recorded them.
+#[allow(dead_code)]
+pub fn set_times(cache: &Path, unit_ms: i64, plan_ms: i64) {
+    let stores = stores(cache);
+    assert_eq!(stores.len(), 1, "one store in {}", cache.display());
+    let conn = Connection::open(&stores[0]).expect("the store opens");
+    conn.execute("UPDATE unit_duration SET duration_ms = ?1", [unit_ms])
+        .unwrap();
+    conn.execute("UPDATE checks SET whole_ms = NULL", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO check_cost (check_ref, plan_ms, read_ms, at) SELECT id, ?1, 0, 0 FROM checks
+         WHERE true ON CONFLICT (check_ref) DO UPDATE SET plan_ms = excluded.plan_ms, read_ms = 0",
+        [plan_ms],
+    )
+    .unwrap();
+}
+
 /// \[ADR 0096\] Forgets which variables each Go package's tests read in the one store in `cache`,
 /// as in a store an older hushrun wrote: its packages' rows stay.
 #[allow(dead_code)]

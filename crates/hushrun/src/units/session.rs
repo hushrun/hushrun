@@ -100,12 +100,17 @@ impl Session {
     /// \[ADR 0069\] The plan (RFC 0003 §3.5 step 1), for a check in `reuse`, before COMMAND:
     /// [`Observer::plan_context`], the adapter's [`Adapter::plan`], and [`Observer::planned`].
     pub fn plan(&mut self, input: &PlanInput<'_>) -> Planned {
+        let started = std::time::Instant::now();
         let context = match self.observer.plan_context(input) {
             Ok(context) => context,
             Err(planned) => return planned,
         };
         let planning = self.adapter.plan(&self.observer.plan_at(input, &context));
-        self.observer.planned(input, context, planning)
+        let planned = self.observer.planned(input, context, planning);
+        // \[C-180\] What the plan's whole took, of which the run records its own part.
+        self.observer
+            .plan_took(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        planned
     }
 
     /// \[C-39\] [`Observer::plan_notes`].

@@ -62,6 +62,7 @@ pub mod why;
 pub mod words;
 pub mod xcodebuild;
 
+use command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -162,9 +163,12 @@ pub struct Observer {
     /// \[C-32\] pytest's adapter was chosen only because this machine's store said pytest last
     /// reported the check ([`adapter::choose_kept`]).
     kept: bool,
-    /// \[C-32\] COMMAND's own `env NAME=value` assignments, which every tool an adapter starts
-    /// for it gets.
-    assigned: Vec<(String, String)>,
+    /// \[C-32\] The changes COMMAND's launchers make to its program's environment (`env
+    /// NAME=value`, \[ADR 0178\] `env -u NAME`), which every tool an adapter starts for it gets.
+    assigned: Vec<Edit>,
+    /// \[ADR 0178\] The program COMMAND starts, through its launchers, as written: what the run
+    /// names when no adapter knows it.
+    program: String,
     cache: PathBuf,
     profile: Profile,
     variables: Vec<(String, OsString)>,
@@ -260,6 +264,11 @@ pub struct Plan {
     /// \[ADR 0162\] Each test file's tests as its adapter listed them before COMMAND: what a
     /// test file reused whole counts as reused, though this machine never ran it.
     listed: BTreeMap<String, BTreeSet<String>>,
+    /// \[ADR 0180\] What the adapter's own build and reading of it took, of the plan.
+    spent: adapter::Spent,
+    /// \[C-180\] The plan's own time beyond them, once the run measured the plan's whole
+    /// ([`Observer::plan_took`]).
+    plan_ms: Option<u64>,
 }
 
 /// \[C-39\] A test whose key had a pass that counts here, and nothing that failed: what its reuse
@@ -871,9 +880,13 @@ impl Observer {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("can't make {}: {err}", dir.display()));
         }
-        // \[C-32\] COMMAND's own `env NAME=value` assignments: in its environment as an adapter
+        // \[C-32\] The changes COMMAND's launchers make to its environment: in it as an adapter
         // reads it, and in every tool an adapter starts for it.
         let assigned = command::assignments(command);
+        let program = command::without_env(command)
+            .first()
+            .cloned()
+            .unwrap_or_default();
         Ok(Observer {
             unit,
             reads,
@@ -884,6 +897,7 @@ impl Observer {
             whole: false,
             kept,
             assigned,
+            program,
             dir,
             cache: cache.to_path_buf(),
             profile,
@@ -895,15 +909,10 @@ impl Observer {
         })
     }
 
-    /// \[C-32\] A variable of COMMAND's environment, as an adapter reads it: COMMAND's own `env
-    /// NAME=value` assignment, the last of that name, else this process's.
+    /// \[C-32\] A variable of COMMAND's environment, as an adapter reads it: the last change
+    /// COMMAND's launchers make to it, set or \[ADR 0178\] unset, else this process's.
     pub fn env(&self, name: &str) -> Option<OsString> {
-        self.assigned
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, value)| OsString::from(value))
-            .or_else(|| std::env::var_os(name))
+        command::variable_os(&self.assigned, name)
     }
 
     /// What [`Adapter::variables`] takes, with `env`, COMMAND's environment as the adapter reads
@@ -929,6 +938,18 @@ impl Observer {
             facts::UNITS_VAR.to_string(),
             self.dir.clone().into_os_string(),
         ));
+        // \[ADR 0178\] A launcher that unsets what hushrun gives COMMAND (`env -u PYTHONPATH`)
+        // leaves the adapter unloaded: said, as any adapter that can't load is.
+        if let Some((name, _)) = variables.iter().find(|(name, _)| {
+            matches!(
+                self.assigned.iter().rev().find(|edit| edit.name() == name),
+                Some(Edit::Unset(_))
+            )
+        }) {
+            return Err(format!(
+                "env -u {name} clears what hushrun gives the test runner; start it without -u {name}"
+            ));
+        }
         self.variables = variables;
         Ok(())
     }
@@ -1037,6 +1058,12 @@ impl Observer {
         if let Some(unread) = &loaded.unread {
             return Err(Planned::Everything(unread.why()));
         }
+        // \[C-180\] Before the plan's build: whether planning pays here.
+        if let units::PlanMode::StandDown { why } =
+            reuse_pays(&loaded.map, input.tree, &self.tests, self.profile.keys)
+        {
+            return Err(Planned::Everything(why));
+        }
         Ok(PlanContext {
             map: loaded.map,
             asker: self.asker(input.store, check_id, &input.base),
@@ -1087,6 +1114,7 @@ impl Observer {
             test_lists,
             listed,
             notes: adapter_notes,
+            spent,
         } = planning;
         let keyer = Keyer::new(input.tree, &sets, &input.base, self.profile.keys);
         let total = known.len();
@@ -1100,7 +1128,10 @@ impl Observer {
             ));
         }
         let keyed = keyed(&keyer, &known, &self.tests);
-        let lookup = match shared::lookup(input.store, all_keys(&keyed), input.counts) {
+        let looking = std::time::Instant::now();
+        let lookup = shared::lookup(input.store, all_keys(&keyed), input.counts);
+        adapter::phase("lookup", looking, None);
+        let lookup = match lookup {
             Ok(lookup) => lookup,
             Err(why) => return Planned::Everything(format!("can't read which passed ({why})")),
         };
@@ -1314,9 +1345,24 @@ impl Observer {
             tests: tested,
             audited,
             listed,
+            spent,
+            plan_ms: None,
         });
         self.plan_notes = notes;
         Planned::Plan(line)
+    }
+
+    /// \[C-180\] The plan's whole took `wall_ms`, from its context to its line: what of it was its
+    /// own, beyond the build it made for COMMAND and its reading of that build, which the run
+    /// records as the plan's cost. Nothing when no plan was made.
+    pub fn plan_took(&mut self, wall_ms: u64) {
+        if let Some(plan) = self.plan.as_mut() {
+            plan.plan_ms = Some(
+                wall_ms
+                    .saturating_sub(plan.spent.build_ms)
+                    .saturating_sub(plan.spent.reading_ms),
+            );
+        }
     }
 
     /// \[C-39\] What the plan says once, before its line, each a line after `hushrun: `.
@@ -1406,6 +1452,33 @@ impl Observer {
         })
     }
 
+    /// \[ADR 0178\] A run that pytest's adapter, which takes any COMMAND no other adapter knows,
+    /// saw nothing of: no adapter wrote any facts at all, and this machine's store never held the
+    /// check, so COMMAND's program starts a runner hushrun doesn't know (a script, `make`), and
+    /// `tests` does nothing for it. Said every such run, once, and nothing is recorded; `None`
+    /// for any other run that wrote nothing, as before.
+    fn unknown_runner(
+        &self,
+        end: &Finish<'_>,
+        files: &[facts::FactsFile],
+        map: &store::Map,
+    ) -> Option<Observed> {
+        if self.profile.word != pytest::WORD || self.kept || !files.is_empty() || map.reported() {
+            return None;
+        }
+        let does = match end.mode {
+            Mode::Reuse => "tests: reuse reuses nothing here",
+            _ => "tests: observe records nothing here",
+        };
+        Observed::unread(
+            &end.base.check,
+            &format!(
+                "hushrun doesn't know the test runner {} starts, so {does}",
+                self.program
+            ),
+        )
+    }
+
     /// How [`decide`] reads a run in `mode`, by the plan this observer made, if any.
     fn how(&self, mode: Mode) -> How<'_> {
         match (mode, &self.plan) {
@@ -1454,7 +1527,10 @@ impl Observer {
             // \[C-32\] Left out what the plan didn't list: whatever else could be read, this start
             // decides nothing.
             Ok(None) => {
-                return (unlisted.is_some() || stale.is_some()).then(|| Observed {
+                if unlisted.is_none() && stale.is_none() {
+                    return self.unknown_runner(end, &files, &map);
+                }
+                return Some(Observed {
                     left_out: unlisted,
                     stale_build: stale,
                     ..Observed::default()
@@ -1524,7 +1600,17 @@ impl Observer {
         }
         let by_unit = read.failures_by_unit;
         let failed_words = mode.words.failed.clone();
+        // \[C-180\] What this run's plan cost: its own time, and the build read again after COMMAND
+        // when its reading couldn't be kept.
+        let cost = match &how {
+            How::Plan(plan) => plan.plan_ms.map(|plan_ms| units::PlanCost {
+                plan_ms,
+                read_ms: read.spent.reading_ms,
+            }),
+            _ => None,
+        };
         let mut observed = decide(end, &self.tests, &mode, read, &map, at, how);
+        observed.cost = cost;
         // \[C-32\] What holds for the whole run, said once: a start that didn't say what it saw,
         // or, in a run that failed whose failures aren't told by unit, the adapter's words for why
         // no pass of it is kept (Maven's cases no class owns, a facts file's `notKept`).
@@ -2315,6 +2401,8 @@ pub struct Observed {
     /// \[C-41\] The test files that ran whole but for tests reused one by one: their hint is
     /// this machine's to send, as a test file that ran is.
     partly: BTreeSet<String>,
+    /// \[C-180\] What this run's plan cost, when a plan was made and measured.
+    pub cost: Option<units::PlanCost>,
 }
 
 impl Observed {
@@ -2422,8 +2510,12 @@ impl Observed {
             disagreements: &found,
             hints: &self.received,
             now_ms: now.millis(),
+            cost: self.cost,
         };
-        if let Err(err) = db::write(&at.path, &write) {
+        let writing = std::time::Instant::now();
+        let written = db::write(&at.path, &write);
+        adapter::phase("store write", writing, None);
+        if let Err(err) = written {
             tracing::debug!("what the test files read wasn't kept: {}", err.why());
         }
     }
@@ -2875,6 +2967,7 @@ fn decide(
         test_lists,
         notes: adapter_notes,
         trusted,
+        spent: _,
     } = read;
     let mut seen = seen;
     // \[C-39, C-10\] A test file reused whole whose adapter told none of its tests (it left the
@@ -3493,6 +3586,12 @@ fn decide(
                     tests: tests_rows,
                     // \[C-37\] Why it kept no result of its own, as the one function decided it.
                     not_kept: file_why,
+                    // \[ADR 0180\] How long it took, when it ran; else its row's.
+                    duration_ms: if ran {
+                        Some(seen.duration_ms)
+                    } else {
+                        map.units.get(unit).and_then(|b| b.duration_ms)
+                    },
                 },
             );
         } else if state == State::Reused
@@ -3688,7 +3787,66 @@ fn shared_row(
         origin: Origin::Shared(os),
         tests: BTreeMap::new(),
         not_kept: None,
+        duration_ms: None,
     }
+}
+
+/// \[C-180, ADR 0180\] What a plan of the check whose map is `map` is predicted to save on the
+/// files `tree` holds now: what each test file that ran here and whose files read are all as they
+/// were (so it may be reused) took when it last ran here, added up, less the audit's share, and
+/// never more than the longest a run of the check that reused nothing took here. A test file
+/// `tests.always` names, or one not followed, can't be reused and saves nothing. `None` when one
+/// that may be reused has no time kept here: then the saving can't be told.
+pub fn predicted_saving(map: &store::Map, tree: &Tree, tests: &Tests) -> Option<u64> {
+    let mut saving: u64 = 0;
+    for (unit, mapped) in &map.units {
+        if mapped.origin != Origin::SeenHere
+            || !mapped.not_followed.is_empty()
+            || tests.always_runs(unit)
+        {
+            continue;
+        }
+        let unchanged = mapped.reads.iter().all(|(path, entry)| {
+            tree.entry(path)
+                .is_some_and(|(kind, hash)| *entry == format!("{kind} {hash}"))
+        });
+        if unchanged {
+            saving = saving.saturating_add(mapped.duration_ms?);
+        }
+    }
+    let saving = saving - saving / 50;
+    Some(map.whole_ms.map_or(saving, |whole| saving.min(whole)))
+}
+
+/// \[C-180\] What the check's last plan here cost beyond its build, as its map keeps it; or what
+/// `HUSHRUN_PLAN_COST_MS` says a plan costs, in milliseconds, whatever was kept. Any other value of
+/// it, or none, is no value.
+pub fn plan_cost(map: &store::Map) -> Option<units::PlanCost> {
+    match std::env::var("HUSHRUN_PLAN_COST_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+    {
+        Some(plan_ms) => Some(units::PlanCost {
+            plan_ms,
+            read_ms: 0,
+        }),
+        None => map.cost,
+    }
+}
+
+/// \[C-180, ADR 0180\] Whether a plan pays here, for an adapter whose plan makes COMMAND's build
+/// (Cargo's), by the one function that decides it ([`units::plan_mode`]), from the map and the
+/// files now; every other adapter plans. The planner and `hushrun why` both ask it.
+pub fn reuse_pays(
+    map: &store::Map,
+    tree: &Tree,
+    tests: &Tests,
+    keys: adapter::KeysOutside,
+) -> units::PlanMode {
+    if keys != adapter::KeysOutside::Build {
+        return units::PlanMode::Plan;
+    }
+    units::plan_mode(predicted_saving(map, tree, tests), plan_cost(map))
 }
 
 /// A word an adapter wrote for what it couldn't follow, for people.

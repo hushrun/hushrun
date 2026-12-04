@@ -237,11 +237,21 @@ fn env_with_variables_before_a_command_is_read_through_for_every_adapter() {
             "{with_env}"
         );
     }
-    // An option of env's own, `-i` above all, changes what reaches the command: nothing is read
-    // through.
+    // covers: C-32
+    // \[ADR 0178\] `env -u` and the launchers that only say how they start the program are read
+    // through, for every adapter.
+    for (command, adapter) in BY_NAME {
+        let launched = format!("env -u RUST_BACKTRACE nice -n 5 timeout 10m {command}");
+        assert_eq!(
+            chosen(&words(&launched), dir.path()),
+            Ok(*adapter),
+            "{launched}"
+        );
+    }
+    // `-i` clears what hushrun gives the command: no adapter loads, and the run says why.
     assert_eq!(
         chosen(&words("env -i cargo test"), dir.path()),
-        Ok("pytest")
+        Err("env -i clears what hushrun gives the test runner; start it without -i".to_string())
     );
     assert_eq!(chosen(&words("/usr/bin/env"), dir.path()), Ok("pytest"));
     // pytest's own checks still see the Python's options.

@@ -17,6 +17,7 @@
 //! - \[ADR 0096\] The variables a package's tests read (the log's `getenv` lines) are in its key
 //!   with their values, as Go's own test cache keys them ([`Getenv`]).
 
+use super::command::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -283,7 +284,7 @@ pub fn recognize(command: &[String]) -> Option<Result<Recognized, String>> {
 
 /// \[ADR 0111\] `go env GOFLAGS` in COMMAND's environment, which holds the user's go env file:
 /// `None` when it can't be asked.
-fn goflags(recognized: &Recognized, cwd: &Path, assigned: &[(String, String)]) -> Option<String> {
+fn goflags(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Option<String> {
     let output = go(recognized, cwd, assigned)
         .args(["env", "GOFLAGS"])
         .stdin(Stdio::null())
@@ -320,7 +321,7 @@ pub fn variables(
     exe: &Path,
     cwd: &Path,
     goflags: Option<OsString>,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Vec<(String, OsString)>, String> {
     let output = go(recognized, cwd, assigned)
         .args([
@@ -441,7 +442,7 @@ pub fn split_quoted(text: &str) -> Option<Vec<String>> {
 /// \[C-32\] A `go` command hushrun asks, as COMMAND's `go` will run: in `cwd`, with COMMAND's own
 /// `env NAME=value` assignments (`assigned`: a `GOARCH`, a `GOFLAGS` with build tags), and none
 /// of hushrun's own variables.
-fn go(recognized: &Recognized, cwd: &Path, assigned: &[(String, String)]) -> Command {
+fn go(recognized: &Recognized, cwd: &Path, assigned: &[Edit]) -> Command {
     super::command::tool(&recognized.go, cwd, assigned)
 }
 
@@ -511,7 +512,7 @@ pub fn list(
     recognized: &Recognized,
     root: &Path,
     cwd: &Path,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Listed, String> {
     let mut command = go(recognized, cwd, assigned);
     command.arg("list");
@@ -764,7 +765,7 @@ pub fn observe(
     root: &Path,
     cwd: &Path,
     tree: &Tree,
-    assigned: &[(String, String)],
+    assigned: &[Edit],
 ) -> Result<Observed, String> {
     let listed = list(recognized, root, cwd, assigned)?;
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1970,10 +1971,10 @@ mod tests {
     fn a_packages_env_is_what_its_tests_read_with_the_values_now() {
         let names =
             |list: &[&str]| -> BTreeSet<String> { list.iter().map(|n| n.to_string()).collect() };
-        let assigned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        let assigned = |pairs: &[(&str, &str)]| -> Vec<Edit> {
             pairs
                 .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .map(|(n, v)| Edit::Set(n.to_string(), v.to_string()))
                 .collect()
         };
         // The environment the pairs make, the last of a name winning: nothing of this machine's.
@@ -1983,8 +1984,11 @@ mod tests {
                 pairs
                     .iter()
                     .rev()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, v)| v.clone())
+                    .find(|e| e.name() == name)
+                    .map(|e| match e {
+                        Edit::Set(_, v) => v.clone(),
+                        Edit::Unset(_) => unreachable!(),
+                    })
             })
             .outside(&names(read))
             .env

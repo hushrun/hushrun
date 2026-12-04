@@ -912,6 +912,54 @@ pub fn decided(facts: &Facts, run: &RunFacts) -> Decision {
     }
 }
 
+/// \[C-180, ADR 0180\] What planning a run's reuse cost beyond the build it made for COMMAND,
+/// which COMMAND would otherwise have made itself, in milliseconds: `plan_ms`, the plan's own
+/// time less that build and its reading of it (the lookup, the lists, the keys); `read_ms`, the
+/// build read again after COMMAND because the plan's reading couldn't be kept, 0 when it was.
+/// What a run with reuse spends that one without it doesn't: a run without a plan reads the build
+/// after COMMAND too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanCost {
+    pub plan_ms: u64,
+    pub read_ms: u64,
+}
+
+impl PlanCost {
+    /// What it cost in all.
+    pub fn total_ms(&self) -> u64 {
+        self.plan_ms.saturating_add(self.read_ms)
+    }
+}
+
+/// \[C-180, ADR 0180\] Whether a run plans its reuse or stands down from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanMode {
+    /// It plans: the plan's build, the keys, the lookup, as C-34 says.
+    Plan,
+    /// It doesn't, and why, in the words of the run's `every <unit> runs: <why>`: every unit runs,
+    /// and the run reads and records them after COMMAND as any run does.
+    StandDown { why: String },
+}
+
+/// \[C-180, ADR 0180\] Why a run stands down: what its line says after `every test binary runs: `.
+pub const STANDS_DOWN: &str = "reuse would save less than it costs here";
+
+/// \[C-180, ADR 0180\] The one function that decides, before a plan's build, whether planning
+/// pays: `predicted_saving_ms`, what the units that may be reused took when they last ran here,
+/// less the audit's share (`None`: it can't be told, as when one never ran under a hushrun that
+/// kept its time); `cost`, what the check's last plan here cost beyond its build (`None`: none
+/// measured yet). It stands down only when both are known and the saving is less than the cost.
+/// Derived each time from those facts and the files then, never kept: a small change after a run
+/// that stood down predicts a saving again, and plans by itself.
+pub fn plan_mode(predicted_saving_ms: Option<u64>, cost: Option<PlanCost>) -> PlanMode {
+    match (predicted_saving_ms, cost) {
+        (Some(saving), Some(cost)) if saving < cost.total_ms() => PlanMode::StandDown {
+            why: STANDS_DOWN.to_string(),
+        },
+        _ => PlanMode::Plan,
+    }
+}
+
 /// \[C-34, ADR 0069\] How many of `reusable` units an audit runs anyway: 2%, rounded up, and at
 /// least one when there is any (RFC 0003 D5).
 pub fn audit_share(reusable: usize) -> usize {
