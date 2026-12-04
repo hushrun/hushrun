@@ -452,9 +452,10 @@ pub struct Sender<'a> {
     pub check: &'a mut dyn FnMut(&Entry) -> Outcome,
     /// Sends one entry, and says what the try found.
     pub send: &'a mut dyn FnMut(&Entry) -> Tried,
-    /// Sends several skips in one request, and says what the server made of each, in order;
-    /// `None` when the server has no such request, and each then goes alone.
-    pub send_skips: &'a mut dyn FnMut(&[Entry]) -> Option<Vec<Tried>>,
+    /// Sends several skips in one request, and says what the server made of each, in order:
+    /// `None` for each the request didn't settle, such as where the server has no such request,
+    /// which then goes alone.
+    pub send_skips: &'a mut dyn FnMut(&[Entry]) -> Vec<Option<Tried>>,
 }
 
 /// Settles `seen` by [`decide`] with what a try to send it found, holding the lock only for
@@ -515,7 +516,7 @@ pub fn flush(
             wait: None,
             check: &mut |_| Outcome::Changed,
             send,
-            send_skips: &mut |_| None,
+            send_skips: &mut |skips| vec![None; skips.len()],
         },
     )
 }
@@ -579,15 +580,15 @@ pub fn flush_with(
             count(Some((State::Pending, State::Pending)), true);
         }
     } else {
-        let together = if skips.len() > 1 {
-            (sender.send_skips)(&skips).filter(|found| found.len() == skips.len())
+        let mut together = if skips.len() > 1 {
+            (sender.send_skips)(&skips)
         } else {
-            None
-        };
-        let mut together = together.map(Vec::into_iter);
+            Vec::new()
+        }
+        .into_iter();
         for entry in &skips {
-            let tried = match together.as_mut() {
-                Some(found) => found.next(),
+            let tried = match together.next().flatten() {
+                Some(found) => Some(found),
                 None if down => None,
                 None => Some((sender.send)(entry)),
             };
@@ -714,7 +715,7 @@ mod tests {
                     tries += 1;
                     (Outcome::Accepted, None)
                 },
-                send_skips: &mut |_| None,
+                send_skips: &mut |skips| vec![None; skips.len()],
             },
         )
         .unwrap()
@@ -817,7 +818,7 @@ mod tests {
                 },
                 send_skips: &mut |skips| {
                     together += skips.len();
-                    Some(vec![(Outcome::Accepted, None); skips.len()])
+                    vec![Some((Outcome::Accepted, None)); skips.len()]
                 },
             },
         )
@@ -829,6 +830,48 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].state, State::Sent);
         assert!(local(dir.path(), &fail, base, &|_| true).is_some());
+    }
+
+    // covers: C-143
+    #[test]
+    fn a_skip_the_request_of_several_didnt_settle_goes_alone_and_only_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "https://a/o/acme";
+        let mut skip = result();
+        skip.result = crate::results::Verdict::Skip;
+        let keys: Vec<Digest> = (0..3).map(|n| Digest::of(&[n])).collect();
+        for key in &keys {
+            keep(dir.path(), key, base, "token", &skip).unwrap();
+        }
+        let mut alone = Vec::new();
+        let flushed = flush_with(
+            dir.path(),
+            base,
+            "token",
+            Sender {
+                skips: true,
+                wait: None,
+                check: &mut |_| Outcome::Changed,
+                send: &mut |entry| {
+                    alone.push(entry.key.clone());
+                    (Outcome::Accepted, None)
+                },
+                // The request of several took the first and the last; a later request of the
+                // batch, the middle one's, wasn't taken (413).
+                send_skips: &mut |skips| {
+                    let mut found = vec![Some((Outcome::Accepted, None)); skips.len()];
+                    found[1] = None;
+                    found
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut sent = entries(dir.path());
+        sent.retain(|entry| entry.state == State::Pending);
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(flushed.sent, 3);
+        assert_eq!(alone.len(), 1, "{alone:?}");
     }
 
     // covers: C-173
@@ -881,7 +924,7 @@ mod tests {
                     sent.push(entry.key.clone());
                     (Outcome::Refused, Some("the plan's limit".into()))
                 },
-                send_skips: &mut |_| None,
+                send_skips: &mut |skips| vec![None; skips.len()],
             },
         )
         .unwrap()

@@ -687,11 +687,14 @@ fn runs(
     let mut codes: BTreeMap<Option<String>, Result<Scoped, String>> = BTreeMap::new();
     let mut marks_stay = None;
     let mut any = false;
+    // \[ADR 0183\] First each check's key, in order; then every key's lookup at once (C-12);
+    // then what each check's answer says, in the same order.
+    let mut steps: Vec<Step<'_>> = Vec::new();
     for run in &wrapped {
         let parts = match &run.key {
             Ok(parts) => parts,
             Err(why) => {
-                report.checks.push(ci(&run.check, why));
+                steps.push(Step::Said(ci(&run.check, why)));
                 continue;
             }
         };
@@ -701,7 +704,7 @@ fn runs(
         let code = match code {
             Ok(code) => &*code,
             Err(why) => {
-                report.checks.push(ci(&run.check, why));
+                steps.push(Step::Said(ci(&run.check, why)));
                 continue;
             }
         };
@@ -722,9 +725,10 @@ fn runs(
                 .map(|entry| entry.path.as_str()),
             root,
         ) {
-            report
-                .checks
-                .push(ci(&label, &format!("{UNREAD}: {}", unread.says())));
+            steps.push(Step::Said(ci(
+                &label,
+                &format!("{UNREAD}: {}", unread.says()),
+            )));
             continue;
         }
         let Ok((key, rule)) = results::run_key(
@@ -738,10 +742,46 @@ fn runs(
         ) else {
             continue;
         };
-        let latest = match here {
-            Some(_) => backend.latest(&key),
-            None => backend.latest_for_ci(&key, repository.as_deref()),
+        steps.push(Step::Ask(Ask {
+            run,
+            parts,
+            label,
+            key,
+            rule,
+        }));
+    }
+    let keys: Vec<Digest> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Ask(ask) => Some(ask.key),
+            Step::Said(_) => None,
+        })
+        .collect();
+    let mut answers = match here {
+        Some(_) => backend.latest_many(&keys),
+        None => backend.latest_many_for_ci(&keys, repository.as_deref()),
+    }
+    .into_iter();
+    for step in steps {
+        let Ask {
+            run,
+            parts,
+            label,
+            key,
+            rule,
+        } = match step {
+            Step::Said(item) => {
+                report.checks.push(item);
+                continue;
+            }
+            Step::Ask(ask) => ask,
         };
+        let Some(Ok(code)) = codes.get(&parts.scope) else {
+            continue;
+        };
+        let latest = answers
+            .next()
+            .unwrap_or_else(|| Err(anyhow::anyhow!("no answer for this check's key")));
         let recorded_by = latest.as_ref().ok().and_then(|l| l.recorded_by.clone());
         let ci_only = matches!(&latest, Ok(latest) if latest.ci_only);
         let failed = matches!(
@@ -919,6 +959,21 @@ fn runs(
         report.notes.push(local_note(here));
     }
     any
+}
+
+/// \[ADR 0183\] A check of `ready`'s, between its key and its lookup: said already, or to ask for.
+enum Step<'a> {
+    Said(Item),
+    Ask(Ask<'a>),
+}
+
+/// \[ADR 0183\] A check whose key is known, waiting for its lookup's answer.
+struct Ask<'a> {
+    run: &'a WrappedRun,
+    parts: &'a setup::RunKey,
+    label: String,
+    key: Digest,
+    rule: Option<hushrun_core::counts_from::Rule>,
 }
 
 /// \[ADR 0175\] What this machine remembers of the check `parts` runs in `scope` of `repository`

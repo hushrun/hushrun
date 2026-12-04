@@ -79,8 +79,242 @@ const KEY_SCHEMA: &str = "hushrun.run-key/v0";
 /// it, for the job's own repository.
 pub const NO_ID_TOKEN: &str = "no token: give the job `permissions: id-token: write`";
 
+/// \[C-12\] What a lookup of results sends besides its key: the query and headers every key of one
+/// lookup is asked with, whether it asks one key (`GET {base}/v0/results/{key}`) or several (`POST
+/// {base}/v0/lookup`), and whether what this machine keeps may answer it out of reach (C-143).
+struct Asking {
+    query: Option<String>,
+    headers: Vec<(&'static str, String)>,
+    /// \[ADR 0142\] What this machine keeps answers it while the server is out of reach.
+    offline: bool,
+}
+
+impl Asking {
+    fn of(server: &Server, query: Option<String>, for_ci: bool) -> Asking {
+        // \[ADR 0052\] With no credential, as the repository's CI, unless it asks so already.
+        let query = match (&server.reads_as, query) {
+            (Some(repository), query)
+                if !query.as_deref().is_some_and(|q| q.starts_with("as=ci&")) =>
+            {
+                let asked = format!("as=ci&repository={}", query_value(repository));
+                Some(match query {
+                    Some(query) => format!("{asked}&{query}"),
+                    None => asked,
+                })
+            }
+            (_, query) => query,
+        };
+        // B-31: a person's or an agent's token in CI says so, and names its repository,
+        // so the answer's `Hushrun-Build` is CI's and not the token's.
+        let says_ci = server.says_ci();
+        let query = match (server.ci_repository.borrow().as_deref(), query) {
+            (Some(repository), query)
+                if says_ci && !query.as_deref().is_some_and(|q| q.contains("repository=")) =>
+            {
+                let named = format!("repository={}", query_value(repository));
+                Some(match query {
+                    Some(query) => format!("{query}&{named}"),
+                    None => named,
+                })
+            }
+            (_, query) => query,
+        };
+        // \[ADR 0142\] What this machine keeps answers no lookup of CI's results (C-143).
+        let offline = !server.in_ci
+            && !for_ci
+            && server.reads_as.is_none()
+            && !query
+                .as_deref()
+                .is_some_and(|q| q.split('&').any(|p| p == "as=ci"));
+        let mut headers = Vec::new();
+        if says_ci {
+            headers.push((hushrun_core::blocks::CI_HEADER, "1".to_string()));
+        }
+        // B-48: a GitLab job's ID token beside the token that is the lookup's bearer, so
+        // the answer's `Hushrun-Build` is CI's for the job's project.
+        if let (Some(_), Some(token)) = (&server.token, server.gitlab_id_token()) {
+            headers.push((hushrun_core::blocks::ID_TOKEN_HEADER, token.text().into()));
+        }
+        Asking {
+            query,
+            headers,
+            offline,
+        }
+    }
+}
+
+/// When a lookup was sent: for this machine's own pass (C-171) and the wait a run set (C-174).
+struct Asked {
+    at_ms: i64,
+    at: std::time::Instant,
+}
+
+impl Asked {
+    fn now() -> Asked {
+        Asked {
+            at_ms: crate::outbox::now_ms(),
+            at: std::time::Instant::now(),
+        }
+    }
+}
+
+/// \[C-12\] The one reading of a server's answer about one key, `answer` being what `GET
+/// {base}/v0/results/{key}` answered, or what a batch lookup answered of that key in the same
+/// shape: the newest result, kept fetched (C-144) and told to this machine's own pass (C-171); or,
+/// out of reach, what this machine keeps (C-143).
+fn read_newest(
+    server: &Server,
+    key: &Digest,
+    answer: Result<(u16, Vec<u8>), LedgerError>,
+    asking: &Asking,
+    asked: &Asked,
+    for_job: bool,
+    counts: &dyn Fn(&RunResult) -> bool,
+) -> anyhow::Result<Latest> {
+    let offline = asking.offline;
+    let asked_at = asked.at_ms;
+    if match &answer {
+        Err(LedgerError::Unavailable(_)) => true,
+        Ok((status, _)) => {
+            (retryable(*status) && *status != 429) || matches!(status, 401 | 403 | 407)
+        }
+        Err(_) => false,
+    } {
+        LOOKUP_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (status, body) = match answer {
+        Ok(answer) => answer,
+        // \[ADR 0142\] Out of reach: what this machine passed and keeps for it (C-143).
+        Err(LedgerError::Unavailable(why)) if offline => {
+            // \[ADR 0174\] Given up for the wait a run set, not out of reach.
+            let gave_up = server
+                .wait
+                .get()
+                .is_some_and(|(wait, _)| asked.at.elapsed() >= wait);
+            server.gave_up.set(gave_up);
+            let kept = kept_here(key, &server.base, counts, !gave_up);
+            match kept {
+                Some(result) => {
+                    return Ok(Latest {
+                        result: Some(result),
+                        ci_only: false,
+                        recorded_by: Some("this machine".into()),
+                        for_job,
+                    });
+                }
+                None => return Err(plain(LedgerError::Unavailable(why))),
+            }
+        }
+        Err(err) => return Err(plain(err)),
+    };
+    // \[ADR 0142\] A server that fails is as out of reach (C-143).
+    if retryable(status)
+        && status != 429
+        && offline
+        && let Some(result) = kept_here(key, &server.base, counts, true)
+    {
+        return Ok(Latest {
+            result: Some(result),
+            ci_only: false,
+            recorded_by: Some("this machine".into()),
+            for_job,
+        });
+    }
+    if status != 200 {
+        return Err(server.refused(status, &body, "reading the newest result"));
+    }
+    if server.reads_as.is_some() {
+        server.answered.set(true);
+    }
+    #[derive(Deserialize)]
+    struct Newest {
+        result: Option<serde_json::Value>,
+        #[serde(default, rename = "ciOnly")]
+        ci_only: bool,
+        #[serde(default, rename = "recordedBy")]
+        recorded_by: Option<String>,
+        #[serde(default, rename = "forJob")]
+        for_job: bool,
+    }
+    let newest: Newest = serde_json::from_slice(&body)
+        .map_err(|e| anyhow!("{}: the answer isn't a result: {e}", server.base))?;
+    let result = newest
+        .result
+        .and_then(|value| serde_json::from_value::<RunResult>(value).ok())
+        .filter(|result| result.schema == RESULT_SCHEMA && result.result != Verdict::Skip);
+    // \[ADR 0171\] Whatever asked, the answer is news of this machine's own pass of the
+    // key, if it has one: checked again, or contested (C-171). Never in CI.
+    if !server.in_ci
+        && let Some(dir) = crate::passes::directory()
+    {
+        let said = crate::passes::Said {
+            newest: result.as_ref().map(|result| result.result),
+            ci_only: newest.ci_only,
+        };
+        if let Err(err) = crate::passes::observed(&dir, key, &server.base, said, asked_at) {
+            tracing::debug!("this machine's own pass wasn't updated: {err}");
+        }
+    }
+    // \[ADR 0142\] `hushrun fetch` keeps the answers, for a sandbox whose network goes
+    // (C-144). Never in CI.
+    if FETCHING.load(std::sync::atomic::Ordering::Relaxed)
+        && !server.in_ci
+        && let (Some(result), Some(dir)) = (&result, crate::outbox::fetched_directory())
+    {
+        match crate::outbox::save_fetched(&dir, &server.base, key, result) {
+            Ok(()) => {
+                FETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(err) => tracing::debug!("keeping a fetched result: {err}"),
+        }
+    }
+    Ok(Latest {
+        result,
+        ci_only: newest.ci_only,
+        recorded_by: newest.recorded_by,
+        for_job: newest.for_job,
+    })
+}
+
+/// \[ADR 0183\] The most keys one `POST {base}/v0/lookup` asks for (C-12).
+pub const MOST_LOOKUP_KEYS: usize = 100;
+/// \[ADR 0183\] The largest answer to it that is read: 100 results of 64 KiB, and room.
+const MOST_LOOKUP_ANSWER: usize = 8 << 20;
+
+/// \[ADR 0183\] Each key's answer in a `POST {base}/v0/lookup`'s `answer`, in the shape `GET
+/// {base}/v0/results/{key}` answers it: the item without its `key`, with the answer's `ciOnly`
+/// and `forJob`, which hold for every key. `None` when it doesn't read, or doesn't answer `keys`
+/// once each, in order.
+fn each_answer(keys: &[Digest], answer: &[u8]) -> Option<Vec<Vec<u8>>> {
+    #[derive(Deserialize)]
+    struct Many {
+        results: Vec<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default, rename = "ciOnly")]
+        ci_only: bool,
+        #[serde(default, rename = "forJob")]
+        for_job: bool,
+    }
+    let many: Many = serde_json::from_slice(answer).ok()?;
+    if many.results.len() != keys.len() {
+        return None;
+    }
+    keys.iter()
+        .zip(many.results)
+        .map(|(key, mut item)| {
+            (item.remove("key")?.as_str()? == key.hex()).then_some(())?;
+            if many.ci_only {
+                item.insert("ciOnly".into(), json!(true));
+            }
+            if many.for_job {
+                item.insert("forJob".into(), json!(true));
+            }
+            serde_json::to_vec(&item).ok()
+        })
+        .collect()
+}
+
 /// A lookup's answer (C-12).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Latest {
     /// The newest pass or fail recorded for the key.
     pub result: Option<RunResult>,
@@ -585,6 +819,12 @@ struct Server {
     /// \[C-38\] It answered 404 or 405 to a request about hints: a server from before them, which
     /// this run asks nothing more of them, and says so once.
     keeps_no_hints: Cell<bool>,
+    /// \[ADR 0183\] It answered 404 or 405 to a lookup of several keys: a server from before it,
+    /// which this process asks one key at a time.
+    no_batch: Cell<bool>,
+    /// \[ADR 0172\] It answered 404 or 405 to several results in one request: a server from
+    /// before it, to which this process sends each alone.
+    no_results_batch: Cell<bool>,
     /// \[ADR 0174\] The most a lookup waits for its answer now, and why, when a run set it
     /// (C-174).
     wait: Cell<Option<(Duration, WaitFor)>>,
@@ -1172,6 +1412,8 @@ impl Backend {
                 oidc,
                 gitlab,
                 keeps_no_hints: Cell::new(false),
+                no_batch: Cell::new(false),
+                no_results_batch: Cell::new(false),
                 wait: Cell::new(None),
                 gave_up: Cell::new(false),
             })),
@@ -1427,6 +1669,125 @@ impl Backend {
         self.lookup(key, query, false, true, &|_| true)
     }
 
+    /// \[ADR 0183\] The newest result recorded for each of `keys`, in order, as [`Self::latest`]
+    /// answers one, asked in as few requests as the server takes (C-12).
+    pub fn latest_many(&self, keys: &[Digest]) -> Vec<anyhow::Result<Latest>> {
+        self.lookup_many(keys, None, false, false, &|_| true)
+    }
+
+    /// \[ADR 0183\] What `repository`'s CI would find for each of `keys`, in order, as
+    /// [`Self::latest_for_ci`] answers one, asked in as few requests as the server takes (C-12).
+    pub fn latest_many_for_ci(
+        &self,
+        keys: &[Digest],
+        repository: Option<&str>,
+    ) -> Vec<anyhow::Result<Latest>> {
+        let query =
+            repository.map(|repository| format!("as=ci&repository={}", query_value(repository)));
+        self.lookup_many(keys, query, false, true, &|_| true)
+    }
+
+    /// \[ADR 0183\] [`Self::lookup`] of each of `keys`, in order: `POST {base}/v0/lookup` with up
+    /// to [`MOST_LOOKUP_KEYS`] distinct keys a request, each key's answer read by
+    /// [`read_newest`] as a `GET`'s is. One key at a time, as before, in a directory, with no
+    /// credential (ADR 0052, whose limits are per key), for one key, and once the server answered
+    /// the batch 404 or 405, for the rest of the process. A batch that fails as a whole fails each
+    /// of its keys as a `GET` that failed so would.
+    fn lookup_many(
+        &self,
+        keys: &[Digest],
+        query: Option<String>,
+        for_job: bool,
+        for_ci: bool,
+        counts: &dyn Fn(&RunResult) -> bool,
+    ) -> Vec<anyhow::Result<Latest>> {
+        let one_by_one = || {
+            keys.iter()
+                .map(|key| self.lookup(key, query.clone(), for_job, for_ci, counts))
+                .collect::<Vec<_>>()
+        };
+        let Store::Server(server) = &self.store else {
+            return one_by_one();
+        };
+        let mut distinct: Vec<Digest> = Vec::new();
+        for key in keys {
+            if !distinct.contains(key) {
+                distinct.push(*key);
+            }
+        }
+        if server.reads_as.is_some() || server.no_batch.get() || distinct.len() < 2 {
+            return one_by_one();
+        }
+        let asking = Asking::of(server, query.clone(), for_ci);
+        let mut found: BTreeMap<Digest, anyhow::Result<Latest>> = BTreeMap::new();
+        for chunk in distinct.chunks(MOST_LOOKUP_KEYS) {
+            let hex: Vec<String> = chunk.iter().map(Digest::hex).collect();
+            let body = serde_json::to_vec(&json!({ "keys": hex })).unwrap_or_default();
+            let asked = Asked::now();
+            let answer = server.ledger.json_post_with(
+                "v0/lookup",
+                asking.query.as_deref(),
+                &body,
+                &asking.headers,
+                MOST_LOOKUP_ANSWER,
+            );
+            match answer {
+                Ok((404 | 405, _)) => {
+                    server.no_batch.set(true);
+                    return one_by_one();
+                }
+                Ok((200, answer)) => match each_answer(chunk, &answer) {
+                    Some(each) => {
+                        for (key, item) in chunk.iter().zip(each) {
+                            let latest = read_newest(
+                                server,
+                                key,
+                                Ok((200, item)),
+                                &asking,
+                                &asked,
+                                for_job,
+                                counts,
+                            );
+                            found.insert(*key, latest);
+                        }
+                    }
+                    None => {
+                        for key in chunk {
+                            found.insert(
+                                *key,
+                                Err(anyhow!(
+                                    "{}: the lookup of several results didn't answer the keys asked, in order",
+                                    server.base
+                                )),
+                            );
+                        }
+                    }
+                },
+                failed => {
+                    for key in chunk {
+                        let latest = read_newest(
+                            server,
+                            key,
+                            failed.clone(),
+                            &asking,
+                            &asked,
+                            for_job,
+                            counts,
+                        );
+                        found.insert(*key, latest);
+                    }
+                }
+            }
+        }
+        keys.iter()
+            .map(|key| match found.get(key) {
+                Some(Ok(latest)) => Ok(latest.clone()),
+                Some(Err(err)) => Err(anyhow!("{err:#}")),
+                None => Err(anyhow!("{}: no answer for this key", server.base)),
+            })
+            .collect()
+    }
+
     /// The newest result for `key`, asked with `query`; in a directory, the newest of those that
     /// `counts` takes, as a server answers the query, `for_job` when it asks for a job's;
     /// `for_ci` when it asks what CI would find, which nothing this machine keeps answers.
@@ -1442,161 +1803,13 @@ impl Backend {
             Store::File(ledger, ..) => ledger,
             Store::Server(server) => {
                 let path = format!("v0/results/{}", key.hex());
-                // \[ADR 0052\] With no credential, as the repository's CI, unless it asks so already.
-                let query = match (&server.reads_as, query) {
-                    (Some(repository), query)
-                        if !query.as_deref().is_some_and(|q| q.starts_with("as=ci&")) =>
-                    {
-                        let asked = format!("as=ci&repository={}", query_value(repository));
-                        Some(match query {
-                            Some(query) => format!("{asked}&{query}"),
-                            None => asked,
-                        })
-                    }
-                    (_, query) => query,
-                };
-                // B-31: a person's or an agent's token in CI says so, and names its repository,
-                // so the answer's `Hushrun-Build` is CI's and not the token's.
-                let says_ci = server.says_ci();
-                let query = match (server.ci_repository.borrow().as_deref(), query) {
-                    (Some(repository), query)
-                        if says_ci
-                            && !query.as_deref().is_some_and(|q| q.contains("repository=")) =>
-                    {
-                        let named = format!("repository={}", query_value(repository));
-                        Some(match query {
-                            Some(query) => format!("{query}&{named}"),
-                            None => named,
-                        })
-                    }
-                    (_, query) => query,
-                };
-                // \[ADR 0142\] What this machine keeps answers no lookup of CI's results (C-143).
-                let offline = !server.in_ci
-                    && !for_ci
-                    && server.reads_as.is_none()
-                    && !query
-                        .as_deref()
-                        .is_some_and(|q| q.split('&').any(|p| p == "as=ci"));
-                let mut headers = Vec::new();
-                if says_ci {
-                    headers.push((hushrun_core::blocks::CI_HEADER, "1".to_string()));
-                }
-                // B-48: a GitLab job's ID token beside the token that is the lookup's bearer, so
-                // the answer's `Hushrun-Build` is CI's for the job's project.
-                if let (Some(_), Some(token)) = (&server.token, server.gitlab_id_token()) {
-                    headers.push((hushrun_core::blocks::ID_TOKEN_HEADER, token.text().into()));
-                }
-                let asked_at = crate::outbox::now_ms();
-                let asked = std::time::Instant::now();
-                let answer = server
-                    .ledger
-                    .json_get_with(&path, query.as_deref(), &headers);
-                if match &answer {
-                    Err(LedgerError::Unavailable(_)) => true,
-                    Ok((status, _)) => {
-                        (retryable(*status) && *status != 429) || matches!(status, 401 | 403 | 407)
-                    }
-                    Err(_) => false,
-                } {
-                    LOOKUP_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                let (status, body) = match answer {
-                    Ok(answer) => answer,
-                    // \[ADR 0142\] Out of reach: what this machine passed and keeps for it (C-143).
-                    Err(LedgerError::Unavailable(why)) if offline => {
-                        // \[ADR 0174\] Given up for the wait a run set, not out of reach.
-                        let gave_up = server
-                            .wait
-                            .get()
-                            .is_some_and(|(wait, _)| asked.elapsed() >= wait);
-                        server.gave_up.set(gave_up);
-                        let kept = kept_here(key, &server.base, counts, !gave_up);
-                        match kept {
-                            Some(result) => {
-                                return Ok(Latest {
-                                    result: Some(result),
-                                    ci_only: false,
-                                    recorded_by: Some("this machine".into()),
-                                    for_job,
-                                });
-                            }
-                            None => return Err(plain(LedgerError::Unavailable(why))),
-                        }
-                    }
-                    Err(err) => return Err(plain(err)),
-                };
-                // \[ADR 0142\] A server that fails is as out of reach (C-143).
-                if retryable(status)
-                    && status != 429
-                    && offline
-                    && let Some(result) = kept_here(key, &server.base, counts, true)
-                {
-                    return Ok(Latest {
-                        result: Some(result),
-                        ci_only: false,
-                        recorded_by: Some("this machine".into()),
-                        for_job,
-                    });
-                }
-                if status != 200 {
-                    return Err(server.refused(status, &body, "reading the newest result"));
-                }
-                if server.reads_as.is_some() {
-                    server.answered.set(true);
-                }
-                #[derive(Deserialize)]
-                struct Newest {
-                    result: Option<serde_json::Value>,
-                    #[serde(default, rename = "ciOnly")]
-                    ci_only: bool,
-                    #[serde(default, rename = "recordedBy")]
-                    recorded_by: Option<String>,
-                    #[serde(default, rename = "forJob")]
-                    for_job: bool,
-                }
-                let newest: Newest = serde_json::from_slice(&body)
-                    .map_err(|e| anyhow!("{}: the answer isn't a result: {e}", server.base))?;
-                let result = newest
-                    .result
-                    .and_then(|value| serde_json::from_value::<RunResult>(value).ok())
-                    .filter(|result| {
-                        result.schema == RESULT_SCHEMA && result.result != Verdict::Skip
-                    });
-                // \[ADR 0171\] Whatever asked, the answer is news of this machine's own pass of the
-                // key, if it has one: checked again, or contested (C-171). Never in CI.
-                if !server.in_ci
-                    && let Some(dir) = crate::passes::directory()
-                {
-                    let said = crate::passes::Said {
-                        newest: result.as_ref().map(|result| result.result),
-                        ci_only: newest.ci_only,
-                    };
-                    if let Err(err) =
-                        crate::passes::observed(&dir, key, &server.base, said, asked_at)
-                    {
-                        tracing::debug!("this machine's own pass wasn't updated: {err}");
-                    }
-                }
-                // \[ADR 0142\] `hushrun fetch` keeps the answers, for a sandbox whose network goes
-                // (C-144). Never in CI.
-                if FETCHING.load(std::sync::atomic::Ordering::Relaxed)
-                    && !server.in_ci
-                    && let (Some(result), Some(dir)) = (&result, crate::outbox::fetched_directory())
-                {
-                    match crate::outbox::save_fetched(&dir, &server.base, key, result) {
-                        Ok(()) => {
-                            FETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Err(err) => tracing::debug!("keeping a fetched result: {err}"),
-                    }
-                }
-                return Ok(Latest {
-                    result,
-                    ci_only: newest.ci_only,
-                    recorded_by: newest.recorded_by,
-                    for_job: newest.for_job,
-                });
+                let asking = Asking::of(server, query, for_ci);
+                let asked = Asked::now();
+                let answer =
+                    server
+                        .ledger
+                        .json_get_with(&path, asking.query.as_deref(), &asking.headers);
+                return read_newest(server, key, answer, &asking, &asked, for_job, counts);
             }
         };
         let objects = ledger
@@ -2289,32 +2502,29 @@ pub const MOST_IN_A_BATCH: usize = 100;
 
 impl Backend {
     /// \[ADR 0172\] `POST {base}/v0/results:batch` with `entries`' results, each as its own text
-    /// and signed as it would be alone (ADR 0028): what the server made of each, in order.
-    /// `None` when the server has no such request (404, 405), answers anything this can't read,
-    /// or a result can't be signed: each then goes alone, and says why itself.
+    /// and signed as it would be alone (ADR 0028), in requests of [`MOST_IN_A_BATCH`]: what the
+    /// server made of each, in order. `None` for each a request didn't settle, which then goes
+    /// alone and says why itself: where the server has no such request (404, 405, after which this
+    /// process asks no more), takes less than the request (413), answers anything this can't read,
+    /// or a result can't be signed. Out of reach, or failing, every one left waits.
     fn post_skips(
         &self,
         server: &Server,
         entries: &[crate::outbox::Entry],
-    ) -> Option<Vec<(crate::outbox::Outcome, Option<String>)>> {
+    ) -> Vec<Option<crate::outbox::Tried>> {
         use crate::outbox::Outcome;
-        let machine = server.machine().ok()?;
-        let mut found = Vec::with_capacity(entries.len());
-        for chunk in entries.chunks(MOST_IN_A_BATCH) {
-            let mut results = Vec::with_capacity(chunk.len());
-            for entry in chunk {
-                let body = serde_json::to_vec(&entry.result).ok()?;
-                let mut item = json!({
-                    "key": entry.key,
-                    "body": String::from_utf8(body.clone()).ok()?,
-                });
-                if let Some(machine) = machine {
-                    item["signature"] = json!(machine.result_signature(&entry.key, &body));
-                }
-                results.push(item);
-            }
-            let body =
-                serde_json::to_vec(&json!({"schema": BATCH_SCHEMA, "results": results})).ok()?;
+        let mut found: Vec<Option<crate::outbox::Tried>> = vec![None; entries.len()];
+        if server.no_results_batch.get() {
+            return found;
+        }
+        let Ok(machine) = server.machine() else {
+            return found;
+        };
+        for (n, chunk) in entries.chunks(MOST_IN_A_BATCH).enumerate() {
+            let first = n * MOST_IN_A_BATCH;
+            let Some(body) = batch_body(chunk, machine) else {
+                continue;
+            };
             let answer =
                 server
                     .ledger
@@ -2324,18 +2534,23 @@ impl Backend {
                 Err(err) => {
                     // Out of reach: every one that is left waits.
                     let why = format!("{:#}", plain_or_unreachable(err));
-                    found.resize(entries.len(), (Outcome::Unreachable, Some(why)));
-                    return Some(found);
+                    found[first..].fill(Some((Outcome::Unreachable, Some(why))));
+                    return found;
                 }
             };
             if retryable(status) {
                 let why = error_message(&answer).unwrap_or_else(|| format!("{status}"));
-                found.resize(entries.len(), (Outcome::Unreachable, Some(why)));
-                return Some(found);
+                found[first..].fill(Some((Outcome::Unreachable, Some(why))));
+                return found;
+            }
+            if matches!(status, 404 | 405) {
+                // A server from before it: each goes alone, now and for the rest of the process.
+                server.no_results_batch.set(true);
+                return found;
             }
             if status != 200 {
-                // 404 or 405: a server from before it. Anything else is said by each alone.
-                return None;
+                // A batch it takes less of (413), or anything else: each of these goes alone.
+                continue;
             }
             #[derive(Deserialize)]
             struct Item {
@@ -2347,17 +2562,19 @@ impl Backend {
             struct Answer {
                 results: Vec<Item>,
             }
-            let answer: Answer = serde_json::from_slice(&answer).ok()?;
-            if answer.results.len() != chunk.len() {
-                return None;
-            }
-            for item in answer.results {
+            let Some(answer) = serde_json::from_slice::<Answer>(&answer)
+                .ok()
+                .filter(|answer| answer.results.len() == chunk.len())
+            else {
+                continue;
+            };
+            for (i, item) in answer.results.into_iter().enumerate() {
                 let why = item
                     .error
                     .as_ref()
                     .and_then(|error| error["message"].as_str())
                     .map(str::to_string);
-                found.push(match item.status {
+                found[first + i] = Some(match item.status {
                     200..300 => (Outcome::Accepted, None),
                     status if retryable(status) => {
                         (Outcome::Unreachable, why.or(Some(format!("{status}"))))
@@ -2366,8 +2583,29 @@ impl Backend {
                 });
             }
         }
-        Some(found)
+        found
     }
+}
+
+/// \[ADR 0172\] The body of `POST {base}/v0/results:batch` for `entries`, each result as its own
+/// text with `machine`'s signature over it, when one signs; `None` when one doesn't serialize.
+fn batch_body(
+    entries: &[crate::outbox::Entry],
+    machine: Option<&crate::machine::Machine>,
+) -> Option<Vec<u8>> {
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let body = serde_json::to_vec(&entry.result).ok()?;
+        let mut item = json!({
+            "key": entry.key,
+            "body": String::from_utf8(body.clone()).ok()?,
+        });
+        if let Some(machine) = machine {
+            item["signature"] = json!(machine.result_signature(&entry.key, &body));
+        }
+        results.push(item);
+    }
+    serde_json::to_vec(&json!({"schema": BATCH_SCHEMA, "results": results})).ok()
 }
 
 /// \[RFC 0004 §3.8\] Whether a server refused a result's `savedMs` because no test file was

@@ -341,6 +341,27 @@ impl HttpLedger {
         )
     }
 
+    /// A POST of `body` to `path`, with a query when there is one and more headers, as
+    /// [`HttpLedger::json_get_with`] sends them, whose answer may be up to `max` bytes: a lookup
+    /// of several results at once (results-v0 §3).
+    pub fn json_post_with(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        body: &[u8],
+        headers: &[(&'static str, String)],
+        max: usize,
+    ) -> Result<(u16, Vec<u8>), LedgerError> {
+        self.json_call_sized(
+            Method::POST,
+            path,
+            query.map(str::to_string),
+            Some(body),
+            headers.to_vec(),
+            max,
+        )
+    }
+
     /// [`HttpLedger::json_request`] with one more header, such as a result's machine signature
     /// (ADR 0028).
     pub fn json_request_with(

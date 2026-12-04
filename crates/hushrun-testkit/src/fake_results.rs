@@ -101,6 +101,9 @@ struct State {
     sessions: Vec<(String, Value)>,
     /// \[ADR 0172\] It takes several results in one request (`POST {base}/v0/results:batch`).
     batches: bool,
+    /// \[ADR 0183\] It answers a lookup of several keys (`POST {base}/v0/lookup`) 404, as a
+    /// server from before it.
+    no_batch_lookup: bool,
     /// How long it waits before each answer, as a server some way off does.
     delay: Option<std::time::Duration>,
     /// When each request of `seen` arrived, in the same order.
@@ -182,7 +185,8 @@ impl FakeResults {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
         let server = Server::start(move |request| {
-            let lookup = request.method == "GET" && request.path.contains("/v0/results");
+            let lookup = (request.method == "GET" && request.path.contains("/v0/results"))
+                || (request.method == "POST" && request.path.ends_with("/v0/lookup"));
             let reply = handle(&shared, request);
             let held = lookup
                 .then(|| shared.lock().expect("fake results state").held.clone())
@@ -454,6 +458,12 @@ impl FakeResults {
             .unwrap_or_else(|| json!({"state": "on", "generation": 0}))
     }
 
+    /// \[ADR 0183\] From now on it answers `POST {base}/v0/lookup` 404, as a server from before it
+    /// does; until then it answers each key as `GET {base}/v0/results/{key}` would.
+    pub fn forget_batch_lookup(&self) {
+        self.state().no_batch_lookup = true;
+    }
+
     /// \[ADR 0172\] From now on it takes `POST {base}/v0/results:batch`, as a server that has the
     /// request does; until then it answers it 404, as one from before it.
     pub fn take_batches(&self) {
@@ -698,6 +708,72 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
             }),
         ));
     }
+    // \[ADR 0183\] Several keys' lookups in one request, each answered as its `GET` would be: an
+    // answer a test set for the `GET` of one of them answers the whole request.
+    if request.method == "POST" && path == "v0/lookup" {
+        if state.no_batch_lookup {
+            return error(404, "not_found", "no such endpoint");
+        }
+        let Some(keys) = serde_json::from_slice::<Value>(&request.body)
+            .ok()
+            .and_then(|body| body["keys"].as_array().cloned())
+        else {
+            return error(400, "invalid", "the body is {\"keys\": [...]}");
+        };
+        let keys: Vec<String> = keys
+            .iter()
+            .map(|key| key.as_str().unwrap_or_default().to_string())
+            .collect();
+        if keys.is_empty() || keys.len() > 100 {
+            return error(400, "invalid", "a lookup asks for 1 to 100 keys");
+        }
+        for (i, key) in keys.iter().enumerate() {
+            if !hex64(key) {
+                return error(
+                    400,
+                    "invalid",
+                    &format!("keys[{i}] is 64 lowercase hex characters"),
+                );
+            }
+            if keys[..i].contains(key) {
+                return error(400, "invalid", &format!("keys[{i}] is there twice"));
+            }
+        }
+        let set = state.injected.iter_mut().find(|i| {
+            i.times > 0
+                && i.method == "GET"
+                && keys
+                    .iter()
+                    .any(|key| format!("v0/results/{key}").contains(i.path.as_str()))
+        });
+        if let Some(set) = set {
+            set.times -= 1;
+            return Reply::Send(Response::json(set.status, &set.body));
+        }
+        let mut marks = Value::Null;
+        let results: Vec<Value> = keys
+            .iter()
+            .map(|key| {
+                let mut answer = newest(&state, key, &request, anonymous);
+                if let Some(fields) = answer.as_object_mut() {
+                    for mark in ["ciOnly", "forJob"] {
+                        if let Some(value) = fields.remove(mark) {
+                            marks[mark] = value;
+                        }
+                    }
+                }
+                answer["key"] = json!(key);
+                answer
+            })
+            .collect();
+        let mut answer = json!({"results": results});
+        if let Some(fields) = marks.as_object() {
+            for (mark, value) in fields {
+                answer[mark] = value.clone();
+            }
+        }
+        return Reply::Send(Response::json(200, &answer));
+    }
     // \[ADR 0172\] Several results in one request: each is its own text, signed as it would be
     // alone, recorded or refused on its own, and answered in order.
     if request.method == "POST" && path == "v0/results:batch" && state.batches {
@@ -782,63 +858,10 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
             }
             None => error(404, "not_found", "no such endpoint"),
         },
-        ("GET", _, Some(key)) => {
-            // What a repository's CI would find, asked from anywhere (C-12).
-            let ci_only = !anonymous
-                && query("as") == Some("ci")
-                && query("repository")
-                    .is_some_and(|repository| state.ci_only.iter().any(|r| r == repository));
-            // The newest that counts in a job, and a variant of it (results-v0 §3).
-            let job = query("job").filter(|_| !state.ignores_job);
-            let variant = query("variant");
-            let counts = |r: &Value| {
-                let Some(job) = job else {
-                    return true;
-                };
-                match (r["provider"].as_str(), r["job"].as_str()) {
-                    (Some("local"), _) => variant.is_none(),
-                    (_, Some(recorded)) => {
-                        recorded == job && r["variant"]["key"].as_str() == variant
-                    }
-                    (Some("generic"), None) => variant.is_none(),
-                    _ => false,
-                }
-            };
-            // Like a server: skips never answer a lookup (C-10), and without a token, only what CI
-            // recorded does.
-            let ci_results = ci_only || anonymous;
-            let mut newest = state
-                .results
-                .get(&key)
-                .and_then(|results| {
-                    results.iter().rev().find(|r| {
-                        r["result"] != "skip"
-                            && (!ci_results || r["provider"] != "local")
-                            && counts(r)
-                    })
-                })
-                .cloned();
-            if anonymous && let Some(fields) = newest.as_mut().and_then(Value::as_object_mut) {
-                fields.remove("invokedBy");
-            }
-            let found = newest.is_some();
-            let mut answer = json!({"result": newest});
-            let by = if anonymous {
-                Some("ci")
-            } else {
-                state.recorded_by.as_deref()
-            };
-            if let (true, Some(by)) = (found, by) {
-                answer["recordedBy"] = json!(by);
-            }
-            if ci_only {
-                answer["ciOnly"] = json!(true);
-            }
-            if job.is_some() {
-                answer["forJob"] = json!(true);
-            }
-            Reply::Send(Response::json(200, &answer))
-        }
+        ("GET", _, Some(key)) => Reply::Send(Response::json(
+            200,
+            &newest(&state, &key, &request, anonymous),
+        )),
         ("POST", _, Some(key)) => {
             if let Some(refused) = agent.and_then(|agent| agent_refusal(&agent, &key, &request)) {
                 return refused;
@@ -856,6 +879,69 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
         }
         _ => error(404, "not_found", "no such endpoint"),
     }
+}
+
+/// What `GET {base}/v0/results/{key}` answers of `key` with the request's `query`, as hushrun
+/// cloud does (results-v0 §3); `anonymous`, asked with no token as a repository's CI.
+fn newest(state: &State, key: &str, request: &Request, anonymous: bool) -> Value {
+    let query = |name: &str| {
+        request
+            .query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    // What a repository's CI would find, asked from anywhere (C-12).
+    let ci_only = !anonymous
+        && query("as") == Some("ci")
+        && query("repository")
+            .is_some_and(|repository| state.ci_only.iter().any(|r| r == repository));
+    // The newest that counts in a job, and a variant of it (results-v0 §3).
+    let job = query("job").filter(|_| !state.ignores_job);
+    let variant = query("variant");
+    let counts = |r: &Value| {
+        let Some(job) = job else {
+            return true;
+        };
+        match (r["provider"].as_str(), r["job"].as_str()) {
+            (Some("local"), _) => variant.is_none(),
+            (_, Some(recorded)) => recorded == job && r["variant"]["key"].as_str() == variant,
+            (Some("generic"), None) => variant.is_none(),
+            _ => false,
+        }
+    };
+    // Like a server: skips never answer a lookup (C-10), and without a token, only what CI
+    // recorded does.
+    let ci_results = ci_only || anonymous;
+    let mut newest = state
+        .results
+        .get(key)
+        .and_then(|results| {
+            results.iter().rev().find(|r| {
+                r["result"] != "skip" && (!ci_results || r["provider"] != "local") && counts(r)
+            })
+        })
+        .cloned();
+    if anonymous && let Some(fields) = newest.as_mut().and_then(Value::as_object_mut) {
+        fields.remove("invokedBy");
+    }
+    let found = newest.is_some();
+    let mut answer = json!({"result": newest});
+    let by = if anonymous {
+        Some("ci")
+    } else {
+        state.recorded_by.as_deref()
+    };
+    if let (true, Some(by)) = (found, by) {
+        answer["recordedBy"] = json!(by);
+    }
+    if ci_only {
+        answer["ciOnly"] = json!(true);
+    }
+    if job.is_some() {
+        answer["forJob"] = json!(true);
+    }
+    answer
 }
 
 /// What a server from before tests as the unit says of `savedMs` above 0 with `units.reused` 0.
