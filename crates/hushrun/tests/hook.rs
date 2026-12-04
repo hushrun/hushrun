@@ -3290,7 +3290,7 @@ fn doctor_says_what_the_session_start_hook_did_here() {
     assert!(said.contains(".claude/settings.json"), "{said}");
     let out = session_start(&r, CLAUDE_CODE_WEB);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    let checks = session_start_lines(doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup"));
     let said = details(&checks);
     let short = &r.head()[..7];
     assert!(
@@ -3309,7 +3309,7 @@ fn doctor_says_what_the_session_start_hook_did_here() {
     // Another commit makes it stale, decided when doctor reads it.
     r.write("src/lib.txt", "two\n");
     git::commit_all(&r.repo, "two");
-    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    let checks = session_start_lines(doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup"));
     assert_eq!(checks[0]["status"], "warning", "{}", details(&checks));
     assert_eq!(checks[0]["setup"]["state"], "stale");
     assert!(
@@ -3317,6 +3317,80 @@ fn doctor_says_what_the_session_start_hook_did_here() {
             "for another commit than HEAD ({})",
             &r.head()[..7]
         )),
+        "{}",
+        details(&checks)
+    );
+}
+
+/// The `setup` lines of the session-start hook's run, of all doctor's `setup` lines.
+fn session_start_lines(checks: Vec<Value>) -> Vec<Value> {
+    checks
+        .into_iter()
+        .filter(|check| check["setup"]["by"] == "session-start")
+        .collect()
+}
+
+// covers: C-170, C-178 (ADR 0187: Claude Code on the web's setup script records its run through
+// `hushrun hook record claude-setup`, and doctor there expects it and the session-start hook's,
+// saying how old the setup's disk is)
+#[test]
+fn doctor_in_claude_code_on_the_web_expects_the_setup_script_and_the_hook() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake.url());
+    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    let by: Vec<&str> = checks
+        .iter()
+        .map(|c| c["setup"]["by"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        by,
+        ["claude-setup", "session-start"],
+        "{}",
+        details(&checks)
+    );
+    assert_eq!(checks[0]["status"], "warning");
+    assert!(
+        details(&checks).contains(
+            "\"warning\": \"Claude Code on the web's setup script never ran hushrun here: check that the environment's Setup script holds recipes/agent-clouds/claude-code-setup.sh"
+        ),
+        "{}",
+        details(&checks)
+    );
+    let out = r.hushrun(&[
+        "hook",
+        "record",
+        "claude-setup",
+        "build-pull=0",
+        "packages-pull=12",
+        "fetch=0",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    let short = &r.head()[..7];
+    assert_eq!(checks[0]["setup"]["by"], "claude-setup");
+    assert_eq!(checks[0]["setup"]["state"], "current");
+    assert_eq!(checks[0]["status"], "ok", "{}", details(&checks));
+    assert!(
+        details(&checks).contains(&format!(
+            "\"ok\": \"Claude Code on the web's setup script ran just now, for {short}: build pull done; packages pull none published yet; fetch done; the environment's sessions start from what it left"
+        )),
+        "{}",
+        details(&checks)
+    );
+    // The setup's disk two days later, on another commit: its age, said when read, and no fault.
+    let path = r.root.join("cache/setup.json");
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("record")).expect("json");
+    let at = record["runs"]["claude-setup"]["at"].as_i64().expect("at");
+    record["runs"]["claude-setup"]["at"] = json!(at - 48 * 60 * 60 * 1000);
+    std::fs::write(&path, serde_json::to_vec(&record).expect("json")).expect("write");
+    r.write("src/lib.txt", "two\n");
+    git::commit_all(&r.repo, "two");
+    let checks = doctor_checks(&r, CLAUDE_CODE_WEB, &[], "setup");
+    assert_eq!(checks[0]["setup"]["state"], "stale");
+    assert_eq!(checks[0]["status"], "ok", "{}", details(&checks));
+    assert!(
+        details(&checks).contains("setup script ran 2 days ago"),
         "{}",
         details(&checks)
     );

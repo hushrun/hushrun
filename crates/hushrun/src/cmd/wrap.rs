@@ -32,7 +32,7 @@ use crate::ci::Ci as Runner;
 use crate::cli::{GlobalOpts, RunArgs};
 use crate::cmd::build_session::{self, system_time};
 use crate::cmd::init::origin_repository;
-use crate::cmd::setup::{checks, variants};
+use crate::cmd::setup::{checks, docs, variants};
 use crate::context::{self, Content, Source, Subject};
 use crate::exit::Exit;
 use crate::measure::{self, Judged};
@@ -211,6 +211,10 @@ pub fn run(global: &GlobalOpts, args: &RunArgs) -> ExitCode {
         if let Some(cache) = context::cache_dir() {
             units::store::sweep(&cache, SystemTime::now());
         }
+        // \[ADR 0175\] Records of checks that haven't run here for 30 days (C-175).
+        if let Some(dir) = crate::check_here::directory() {
+            crate::check_here::sweep(&dir);
+        }
     }
     // \[ADR 0067\] The repository's backend, which nobody here signed in to: this machine kept
     // the result, and the person can share it.
@@ -339,7 +343,11 @@ fn skip_or_run(
         }
         // \[ADR 0049\] The newest result that counts in this job, and this variant (C-10).
         let variant = code.variant.as_ref().map(|variant| variant.key.as_str());
-        if args.force {
+        if let Some(unread) = &code.unread {
+            // \[ADR 0181\] It reads documentation its scope leaves out: no pass under this key
+            // skips it, and nothing asks (C-14).
+            say.line(format_args!("{check} running: {}", unread.says()));
+        } else if args.force {
             say.line(format_args!("{check} running (--force)"));
             // One request, to know whether a pass would have skipped it.
             decided = counting(backend, &code.key, job.as_deref(), variant);
@@ -384,8 +392,9 @@ fn skip_or_run(
                         _ => results::Elsewhere::Unlikely,
                     };
                     backend.wait_for_lookup(
+                        &code.key,
                         elsewhere,
-                        results::known_duration(&like),
+                        results::known_duration(&like, now(global).millis()),
                         invoked.elapsed(),
                     );
                     let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
@@ -562,8 +571,11 @@ fn skip_or_run(
 
     // \[ADR 0068\] With `tests` on, an adapter records what each test file read and how it ended
     // (C-32); with it off, nothing here changes COMMAND's environment or writes a file.
+    // \[ADR 0181\] Nor one that reads documentation its scope leaves out, which reuses nothing.
     let mut session = match (code, backend) {
-        (Some(code), Some(_)) => observe_tests(say, check, code, command, dir),
+        (Some(code), Some(_)) if code.unread.is_none() => {
+            observe_tests(say, check, code, command, dir)
+        }
         _ => None,
     };
     // B-2: with reuse on, cargo in COMMAND compiles through the wrapper: one session for every
@@ -767,13 +779,12 @@ fn skip_or_run(
         write_outputs(&runner, verdict, None);
         return ExitCode::from(exit);
     };
-    // \[ADR 0174\] How long it took here, for its next run's wait (C-174).
-    let mut ran = like(code, check, command, global);
-    ran.duration_ms = duration_ms;
-    results::remember_duration(&ran);
+    // \[ADR 0175\] What this machine remembers of the check: this run, and \[ADR 0174\] how long
+    // it took, its next run's budget (C-174, C-175). What its last line adds, if anything.
+    let here = keep_here(global, code, check, command, verdict, duration_ms);
     // \[ADR 0060\] A failure here outranks an earlier pass here that nothing recorded (C-22),
     // whatever becomes of its own record.
-    if verdict == Verdict::Fail {
+    if verdict == Verdict::Fail && code.unread.is_none() {
         let _ = results::ran_here(&code.key, Ended::Failed);
     }
     let reused = observed
@@ -855,6 +866,18 @@ fn skip_or_run(
         && let Err(err) = runner.summary(&flaky_summary(check, &format!("{outcome}{flaky}")))
     {
         tracing::debug!("the step summary wasn't written: {err:#}");
+    }
+    // \[C-175\] Every last line from here ends with what this machine remembers of the check,
+    // when it says something: that it has never passed here.
+    let flaky = format!("{flaky}{}", here.unwrap_or_default());
+    // \[ADR 0181\] A check that reads documentation its scope leaves out records nothing under
+    // the scope's key: a pass there would skip it after a change to only that documentation.
+    if let Some(unread) = &code.unread {
+        say.line(format_args!(
+            "{outcome}; not recorded: {}{flaky}",
+            unread.says()
+        ));
+        return ExitCode::from(exit);
     }
     // \[ADR 0052\] With no credential at all, as in a fork's pull request, a run only reads: that
     // is said once, last.
@@ -1185,10 +1208,19 @@ fn skip_or_run(
                 ));
             }
             Some(Refusal::NoToken(_)) => say.line(format_args!("{outcome}; not recorded{flaky}")),
-            None => say.line(format_args!(
-                "{check} {ended} in {}, but it couldn't be recorded ({err:#}){flaky}",
-                took(duration_ms)
-            )),
+            None => match err.downcast_ref::<results::Delayed>() {
+                // \[ADR 0142\] Kept in the outbox: delayed, not lost, and why (C-143).
+                Some(delayed) => say.line(format_args!(
+                    "{check} {ended} in {}; its record is delayed: {} ({}){flaky}",
+                    took(duration_ms),
+                    results::Delayed::WAITS,
+                    delayed.cause(),
+                )),
+                None => say.line(format_args!(
+                    "{check} {ended} in {}, but it couldn't be recorded ({err:#}){flaky}",
+                    took(duration_ms)
+                )),
+            },
         },
     }
     ExitCode::from(exit)
@@ -1876,6 +1908,9 @@ struct Code {
     /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's: where
     /// another machine may have run the check on them (C-174).
     committed: Option<String>,
+    /// \[ADR 0175\] The git tree these files are, which this machine's record of the check keeps
+    /// with each run, for `hushrun why NAME` (C-175, C-176).
+    tree: Option<String>,
     /// `host/owner/name`, when hushrun.yaml or the `origin` remote says.
     repository: Option<String>,
     /// Whether the files can change under the command: they can in the worktree, not at a
@@ -1900,6 +1935,9 @@ struct Code {
     build_cc_maps: bool,
     /// The repository's `build: baked: signers:` (B-67).
     build_baked: hushrun_core::policy::BakedTrust,
+    /// \[ADR 0181\] Why no pass under `key` may skip the check, nor its run be recorded: its
+    /// command reads documentation its scope leaves out (C-14).
+    unread: Option<docs::Unread>,
 }
 
 impl Code {
@@ -1911,7 +1949,7 @@ impl Code {
         dir: &Path,
         invoked_by: Option<String>,
     ) -> anyhow::Result<Code> {
-        let current = current(global, args)?;
+        let current = current(global, args, command)?;
         let cwd = relative(&current.root, dir)?;
         let (key, rule) = results::run_key(
             current.policy.as_ref(),
@@ -1960,6 +1998,7 @@ impl Code {
             cwd,
             revision: current.revision,
             committed: current.committed,
+            tree: current.tree,
             repository: current.repository,
             live: args.content.rev.is_none() && args.content.digest.is_none(),
             invoked_by,
@@ -1971,6 +2010,7 @@ impl Code {
             build_env,
             build_cc_maps,
             build_baked,
+            unread: current.unread,
         })
     }
 
@@ -2097,6 +2137,46 @@ impl Code {
 
 /// What names this run's check but its code, as a result of it would: for what this machine
 /// keeps by check (C-173, C-174).
+/// \[ADR 0175\] Adds this run to what this machine remembers of the check, after COMMAND
+/// (C-175): what its last line adds, the first time a fail finds the check never passed here.
+/// Never in CI.
+fn keep_here(
+    global: &GlobalOpts,
+    code: &Code,
+    check: &CheckName,
+    command: &[String],
+    verdict: Verdict,
+    duration_ms: u64,
+) -> Option<String> {
+    if hushrun_ci::in_ci(&Env::from_process()) {
+        return None;
+    }
+    let dir = crate::check_here::directory()?;
+    let at = now(global).millis();
+    let run = crate::check_here::Run {
+        key: code.key.hex(),
+        tree: code.tree.clone(),
+        verdict,
+        at,
+        duration_ms,
+    };
+    let name = crate::check_here::Name::of(&like(code, check, command, global));
+    match crate::check_here::keep(&dir, &name, run.clone(), at) {
+        Ok((before, after)) => crate::check_here::run_note(before.as_ref(), &after, &run, at),
+        Err(err) => {
+            tracing::debug!("this machine's record of {check} wasn't kept: {err}");
+            None
+        }
+    }
+}
+
+/// \[ADR 0175\] `command` as a result keeps it, every word that holds a secret redacted (C-10):
+/// what this machine's record of a check is named by (C-175).
+pub(crate) fn as_kept(command: &[String]) -> Vec<String> {
+    let vars = variables();
+    redacted(command, vars.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+}
+
 fn like(code: &Code, check: &CheckName, command: &[String], global: &GlobalOpts) -> RunResult {
     code.result(
         check,
@@ -2474,17 +2554,33 @@ struct Current {
     revision: Option<String>,
     /// \[ADR 0174\] The commit whose files of the scope these are, when they are one's.
     committed: Option<String>,
+    /// \[ADR 0175\] The git tree of these files.
+    tree: Option<String>,
     repository: Option<String>,
     /// `hushrun.yaml` as this content reads it: the file at `--rev`, `--config`'s or
     /// `--config-ref`'s. It alone says the rule, so a key and what a run must meet can't differ.
     policy: Option<Policy>,
+    /// \[ADR 0181\] The run's guard, for its command.
+    unread: Option<docs::Unread>,
 }
 
 /// The worktree as `git add -A && git commit` would record it (D-10), or `--rev`; `--digest`
-/// as given.
-fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
+/// as given; and whether `command` reads documentation the scope leaves out.
+fn current(global: &GlobalOpts, args: &RunArgs, command: &[String]) -> anyhow::Result<Current> {
     let (content, subject) = content_now(global, args)?;
     let repository = repository_of(&content);
+    // \[ADR 0181\] The run's guard (C-14).
+    let unread = docs::unread(
+        &command.join(" "),
+        &content.scopes,
+        subject.scope.as_str(),
+        content
+            .listing
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str()),
+        content.vcs.root(),
+    );
     let external = content.external(&subject.scope)?;
     // `--digest` names code by its digest alone: no commit's.
     let committed = args
@@ -2501,8 +2597,16 @@ fn current(global: &GlobalOpts, args: &RunArgs) -> anyhow::Result<Current> {
         root: content.vcs.root().to_path_buf(),
         revision: subject.source.revision,
         committed,
+        // `--digest` names code by its digest alone: no tree's.
+        tree: args
+            .content
+            .digest
+            .is_none()
+            .then_some(subject.source.tree)
+            .flatten(),
         repository,
         policy: content.policy,
+        unread,
     })
 }
 
@@ -2665,7 +2769,7 @@ fn signaled(_: &ExitStatus) -> bool {
 }
 
 /// How long ago, rounded for people: `just now`, `12s ago`, `4 min ago`, `3 h ago`.
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     match s {
         0..10 => "just now".into(),

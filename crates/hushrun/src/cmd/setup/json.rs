@@ -3,9 +3,9 @@
 //! final newline, or the lack of one, stay as they were.
 //!
 //! It reads RFC 8259 JSON, as package.json is, or, for a file whose tool reads them, JSON with
-//! comments and trailing commas, as `turbo.json` may be. It makes three kinds of edit: replacing a
+//! comments and trailing commas, as `turbo.json` may be. It makes these kinds of edit: replacing a
 //! string, inserting members into an object and appending items to an array, laid out like the
-//! members or items around them.
+//! members or items around them, and \[ADR 0179\] renaming or removing a member.
 
 use std::ops::Range;
 
@@ -298,6 +298,30 @@ impl<'a> Editor<'a> {
     /// Replaces a value with the string `value`.
     pub fn set_string(&mut self, node: &Node, value: &str) {
         self.replaced.push((node.span.clone(), quote(value)));
+    }
+
+    /// \[ADR 0179\] Renames `member`, of this document, to `key`, its value and place kept.
+    pub fn rename(&mut self, member: &Member, key: &str) {
+        self.replaced.push((member.key_span.clone(), quote(key)));
+    }
+
+    /// \[ADR 0179\] Removes the member at `index` of `object`, a node of this document: from the end
+    /// of the value before it, so that its comma goes with it, or, for the first, to the key after
+    /// it. Nothing else may edit that stretch.
+    pub fn remove(&mut self, object: &Node, index: usize) {
+        let Some(members) = object.members() else {
+            return;
+        };
+        let range = match (index.checked_sub(1), members.get(index + 1)) {
+            _ if index >= members.len() => return,
+            (Some(before), _) => members[before].value.span.end..members[index].value.span.end,
+            (None, Some(after)) => members[index].key_span.start..after.key_span.start,
+            (None, None) => {
+                self.replaced.push((object.span.clone(), "{}".into()));
+                return;
+            }
+        };
+        self.replaced.push((range, String::new()));
     }
 
     /// Inserts `key` into `object`, a node of this document.

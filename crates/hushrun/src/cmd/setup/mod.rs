@@ -18,7 +18,7 @@ mod caches;
 mod cargo;
 pub(crate) mod checks;
 mod diff;
-mod docs;
+pub(crate) mod docs;
 mod expansions;
 mod json;
 mod ledger;
@@ -27,6 +27,7 @@ mod orgs;
 mod other_ci;
 pub(crate) mod pin;
 mod policy;
+pub(crate) mod pre_scripts;
 mod projects;
 pub(crate) mod readers;
 mod recipes;
@@ -54,7 +55,7 @@ use serde_json::json;
 
 use hushrun_core::ledger_url::LedgerUrl;
 use hushrun_core::names::CheckName;
-use hushrun_core::policy::{POLICY_FILE, Policy, ReportsCi};
+use hushrun_core::policy::{POLICY_FILE, Policy, ReportsCi, RepositoryFrom};
 
 use crate::cli::{GlobalOpts, InitArgs};
 use crate::cmd::{hook, update};
@@ -86,7 +87,13 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
     };
     // A dry run's plan as one JSON document (C-15), in place of all of its text.
     let json = args.dry_run && global.format == Format::Json;
-    let mut look = Look::at(&root)?;
+    // \[ADR 0188\] A repository that moved: a note, and the edit of hushrun.yaml's line (C-179).
+    crate::moved::in_init(global, &root, args.yes, args.dry_run, json)?;
+    let keep = Keep {
+        pre_scripts: args.keep_pre_scripts,
+        docs: args.keep_docs,
+    };
+    let mut look = Look::at(&root, keep)?;
     // \[ADR 0142\] Which agent clouds the team uses: what the flag says, else what a person at a
     // terminal answers, else what the repository already has (C-145).
     look.clouds = agents::chosen(args, &root, json)?;
@@ -139,11 +146,14 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
             if args.bake {
                 ci.add_bake(&look);
             }
-            if tools.writes() || ci.writes() {
+            let docs = look.docs_setup();
+            if tools.writes() || ci.writes() || docs.is_some() {
                 println!("It would also write:");
                 ci.print();
                 tools.print();
+                print_setup(docs.as_ref());
             }
+            look.print_docs_text();
             ci.print_manual();
             tools.print_manual();
             println!("Nothing changed (--dry-run).");
@@ -190,13 +200,17 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
             &session.backend,
             look.repository.as_deref(),
         ));
-        if promotion.writes() || tools.writes() || ci.writes() {
+        // \[ADR 0181\] The scope that leaves the documentation out.
+        let docs = look.docs_setup();
+        if promotion.writes() || tools.writes() || ci.writes() || docs.is_some() {
             println!("\nhushrun init can also write:");
             if promotion.writes() {
                 promotion.print();
             }
             ci.print();
             tools.print();
+            print_setup(docs.as_ref());
+            look.print_docs_text();
             let agreed = if args.yes {
                 true
             } else if std::io::stdin().is_terminal() {
@@ -206,6 +220,10 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
                 false
             };
             if agreed {
+                if let (Some(docs), Some(repository)) = (&docs, &look.repository) {
+                    docs.write(&look.root, repository)?;
+                    println!("Wrote {POLICY_FILE}.");
+                }
                 ci.write(&look.root)?;
                 let wrote = tools.write(global, &look.root)?;
                 // \[ADR 0168\] A raised pin, installed so that the lockfile follows.
@@ -223,7 +241,8 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
                 }
                 if ((promotion.writes() && promotion.finish(&look, ledger.as_ref()))
                     || wrote
-                    || ci.writes())
+                    || ci.writes()
+                    || docs.is_some())
                     && !is_moved
                 {
                     println!("\n{}", next_step(&look));
@@ -402,9 +421,19 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
     Ok(Exit::Ok)
 }
 
+/// What a person asked init to leave as it is.
+#[derive(Debug, Clone, Copy, Default)]
+struct Keep {
+    /// \[ADR 0179\] `--keep-pre-scripts`.
+    pre_scripts: bool,
+    /// \[ADR 0181\] `--keep-docs`.
+    docs: bool,
+}
+
 /// What init finds in the repository.
 struct Look {
     root: PathBuf,
+    keep: Keep,
     /// `host/owner/name`, as run results name it.
     repository: Option<String>,
     package: Option<Package>,
@@ -445,10 +474,18 @@ struct Look {
     jest_line: Option<String>,
     /// \[C-38\] Some check of hushrun.yaml has `tests` on (`observe` or `reuse`).
     tests_on: bool,
-    /// \[ADR 0170\] What a person could leave out of the one scope: the documentation nothing
-    /// init can read names or runs, as `exclude` patterns. Empty where hushrun.yaml has scopes, a
-    /// deploy or artifacts, which init doesn't change, or where init splits the repository.
-    leave_out: Vec<String>,
+    /// \[ADR 0181\] What init does with the documentation nothing names, in a repository of one
+    /// scope whose hushrun.yaml has no scopes, deploy or artifacts, which init doesn't change.
+    docs: docs::OneScope,
+    /// \[ADR 0177\] The id a hushrun.yaml that names no repository gets, and where `hushrun run`
+    /// takes it from until then.
+    adds_repository: Option<(String, RepositoryFrom)>,
+    /// \[ADR 0179\] The package manager that runs a script's `pre` and `post` scripts here, when
+    /// one does.
+    pre_runner: Option<&'static str>,
+    /// \[ADR 0179\] Each wrapped script's `pre` and `post` scripts, by its package.json, and what
+    /// init does with them.
+    pre_scripts: Vec<(String, pre_scripts::Found)>,
 }
 
 /// The scripts each CI job starts, by its file's index and its id.
@@ -480,7 +517,7 @@ impl Check {
 }
 
 impl Look {
-    fn at(root: &Path) -> Result<Look, Failure> {
+    fn at(root: &Path, keep: Keep) -> Result<Look, Failure> {
         let workflows = workflows::pipelines(root);
         // \[ADR 0050\] What a tool's remote cache keeps is the tool's, in scripts too.
         let caches = caches::Caches::read(root, &workflows);
@@ -500,10 +537,16 @@ impl Look {
                 ));
             }
         };
+        // \[ADR 0177\] As `hushrun run` reads it: a file that names no repository takes the CI
+        // provider's id, else the origin remote's, which init then writes into it.
         let policy = std::fs::read(root.join(POLICY_FILE))
             .ok()
-            .and_then(|bytes| Policy::parse(POLICY_FILE, &bytes).ok());
+            .and_then(|bytes| context::parse_policy(POLICY_FILE, &bytes, root).ok());
         let unreadable_policy = policy.is_none() && root.join(POLICY_FILE).exists();
+        let adds_repository = policy
+            .as_ref()
+            .filter(|policy| policy.repository_from != RepositoryFrom::File)
+            .map(|policy| (policy.repository.clone(), policy.repository_from));
         let reports_skip = reports_skip(policy.as_ref());
         // \[ADR 0071\] A check that looks at its test files, in a repository with Vitest, needs
         // one line in Vitest's config, which init proposes and never writes.
@@ -633,7 +676,11 @@ impl Look {
             job_runs: BTreeMap::new(),
             turbo_runs: BTreeMap::new(),
             turbo: turbo::Edit::None,
-            leave_out: Vec::new(),
+            docs: docs::OneScope::Nothing,
+            adds_repository,
+            pre_runner: None,
+            pre_scripts: Vec::new(),
+            keep,
         };
         // \[ADR 0170\] A repository of one scope, whose hushrun.yaml has none of its own.
         let theirs = policy.as_ref().is_some_and(|policy| {
@@ -641,18 +688,42 @@ impl Look {
                 || policy.deploys()
                 || !policy.artifacts.is_empty()
         });
-        if matches!(look.proposal.layout, projects::Layout::One(_))
-            && !theirs
-            && !look.unreadable_policy
-        {
-            look.leave_out = docs::left_out(root);
-        }
-        look.scope_scripts();
-        (look.job_runs, look.turbo_runs) = look.job_runs_of();
-        look.turbo = look.turbo_edit();
+        // What a repository set up already gets of CI's files: the commands its wrapped scripts run.
         if look.set_up() {
             look.proposal.keep_script_runs(&look.workflows);
         }
+        // \[ADR 0181\] Where init can write hushrun.yaml, it leaves the documentation out.
+        if matches!(look.proposal.layout, projects::Layout::One(_))
+            && !theirs
+            && !look.unreadable_policy
+            && look.repository.is_some()
+        {
+            let (wrapping, running) = look.doc_commands();
+            look.docs = docs::decide(
+                docs::left_out(root),
+                &wrapping,
+                &running,
+                &docs::Readers::of(root),
+                keep.docs,
+            );
+            if let docs::OneScope::Write(written) = &look.docs {
+                look.proposal.leave_docs_out(written.clone());
+            }
+        }
+        look.scope_scripts();
+        // \[ADR 0179\] What init does with the wrapped scripts' `pre` and `post` scripts, from their
+        // commands as init leaves them.
+        look.pre_runner = look.package.as_ref().and_then(|package| {
+            let declared = package
+                .doc
+                .root()
+                .get("packageManager")
+                .and_then(json::Node::as_str);
+            pre_scripts::runner(root, &package.manager, declared)
+        });
+        look.pre_scripts = look.find_pre_scripts();
+        (look.job_runs, look.turbo_runs) = look.job_runs_of();
+        look.turbo = look.turbo_edit();
         look.proposal.scripts = look.wrapped();
         look.proposal.script_jobs = look.script_jobs();
         Ok(look)
@@ -662,12 +733,21 @@ impl Look {
     /// repository has several: or leaves it, when no one scope holds its package.
     fn scope_scripts(&mut self) {
         let layout = &self.proposal.layout;
+        let docs = match &self.docs {
+            docs::OneScope::Write(written) => Some(written),
+            _ => None,
+        };
         let scoped = |dir: &str, package: &mut Package| {
             for check in &mut package.checks {
                 let Decision::Wrap { command, .. } = &mut check.decision else {
                     continue;
                 };
-                match layout.scope_of(dir) {
+                // \[ADR 0181\] In a repository of one scope that leaves the documentation out,
+                // each check says which of its scopes it runs under.
+                let scope = layout.scope_of(dir).map(|scope| {
+                    scope.or_else(|| docs.map(|docs| docs.scope_for(&check.command).to_string()))
+                });
+                match scope {
                     Ok(None) => {}
                     Ok(Some(scope)) => {
                         *command = command.replace(
@@ -685,6 +765,113 @@ impl Look {
         for (dir, member) in &mut self.members {
             scoped(dir, member);
         }
+    }
+
+    /// \[ADR 0181\] The commands of the checks init wraps now, package.json's scripts' and CI's
+    /// lines', and those it suggests, then those that run through hushrun already, which it
+    /// leaves as they are.
+    fn doc_commands(&self) -> (Vec<String>, Vec<String>) {
+        let packages: Vec<&Package> = self
+            .package
+            .iter()
+            .chain(self.members.iter().map(|(_, member)| member))
+            .collect();
+        let mut wrapping: Vec<String> = Vec::new();
+        let mut running: Vec<String> = Vec::new();
+        // \[ADR 0179\] A script that runs through hushrun whatever its name, which init leaves.
+        for package in &packages {
+            for entry in script_entries(package, false) {
+                if !package.checks.iter().any(|check| check.name == entry.name) {
+                    match scripts::runs(entry.original) {
+                        Some(runs) => {
+                            running.extend(runs.iter().map(|run| run.command.join(" ")));
+                        }
+                        None => running.push(entry.original.to_string()),
+                    }
+                }
+            }
+        }
+        for check in packages.iter().flat_map(|package| &package.checks) {
+            match &check.decision {
+                Decision::Wrap { .. } => wrapping.push(check.command.clone()),
+                Decision::Wrapped => match scripts::runs(&check.command) {
+                    Some(runs) => running.extend(runs.iter().map(|run| run.command.join(" "))),
+                    None => running.push(check.command.clone()),
+                },
+                Decision::Leave(_) => {}
+            }
+        }
+        wrapping.extend(self.proposal.wrapped().into_iter().map(|wrap| wrap.before));
+        for step in self
+            .workflows
+            .iter()
+            .flat_map(|file| &file.jobs)
+            .flat_map(|job| &job.steps)
+        {
+            for found in scripts::line_runs(&step.commands) {
+                match found.run {
+                    Ok(run) => running.push(run.command.join(" ")),
+                    Err(_) => running.extend(found.written),
+                }
+            }
+        }
+        // The lines init suggests name their scope too, should a person take them: where any check
+        // runs through hushrun.
+        if !wrapping.is_empty() || !running.is_empty() {
+            wrapping.extend(
+                self.proposal
+                    .suggestions
+                    .iter()
+                    .map(|suggestion| suggestion.before.clone()),
+            );
+        }
+        (wrapping, running)
+    }
+
+    /// \[ADR 0181\] What a repository set up already adds to hushrun.yaml for its documentation:
+    /// the scope that leaves it out, which its lines without `--scope` take, being the only one.
+    fn docs_setup(&self) -> Option<policy::Setup> {
+        let docs::OneScope::Write(written) = &self.docs else {
+            return None;
+        };
+        self.repository.as_ref()?;
+        Some(policy::Setup {
+            docs: Some(written.clone()),
+            ..policy::Setup::default()
+        })
+    }
+
+    /// \[ADR 0181\] What a repository set up already says of its documentation: which files init
+    /// leaves out, or why it leaves them in.
+    fn print_docs_text(&self) {
+        match &self.docs {
+            docs::OneScope::Write(written) => println!("\n{}", docs::text(written)),
+            docs::OneScope::Kept { left_out, why } => {
+                println!("\n{}", docs::kept_text(left_out, why));
+            }
+            docs::OneScope::Nothing => {}
+        }
+    }
+
+    /// \[ADR 0179\] Each wrapped script's `pre` and `post` scripts, the packages' too, and what init
+    /// does with them.
+    fn find_pre_scripts(&self) -> Vec<(String, pre_scripts::Found)> {
+        let root = self
+            .package
+            .iter()
+            .map(|package| ("package.json".to_string(), package));
+        let members = self
+            .members
+            .iter()
+            .map(|(dir, member)| (format!("{dir}/package.json"), member));
+        let mut found = Vec::new();
+        for (path, package) in root.chain(members) {
+            for (_, one) in pre_script_moves(package, self.pre_runner, self.keep.pre_scripts, true)
+            {
+                found.push((path.clone(), one));
+            }
+        }
+        found
     }
 
     /// \[ADR 0051\] Each package.json's scripts and their commands, by its directory: `""` for the
@@ -1204,9 +1391,9 @@ struct Plan {
     suggestions: Vec<String>,
     /// Why the repository keeps one scope, when that isn't the obvious.
     one_scope: Option<String>,
-    /// \[ADR 0170\] The documentation a person could leave out of the one scope, as `exclude`
-    /// patterns, which the plan lists with the lines to use and init never writes.
-    leave_out: Vec<String>,
+    /// \[ADR 0181\] What the plan says of the documentation of the one scope: which files init
+    /// leaves out and how to put one back, or why it leaves them in.
+    docs_text: Option<String>,
     /// The repository init connects and gets a ledger for, in the org of `org`.
     repository: Option<String>,
     /// The org the backend's URL names, when it does.
@@ -1222,6 +1409,8 @@ struct Plan {
     every_time: Vec<String>,
     /// \[B-69\] What `--bake` says besides its files: the Dockerfile line.
     bake_notes: Vec<String>,
+    /// \[ADR 0179\] init moves a `pre` or `post` script into its check, and says how to undo it.
+    pre_moved: bool,
 }
 
 /// What init adds for coding agents (C-24): files and the hook, and, in a repository already set
@@ -1243,6 +1432,8 @@ struct AgentTools {
     binary: Option<PathBuf>,
     /// \[ADR 0067\] `--local`: the hook goes by what passed on this machine, and the plan says so.
     local: bool,
+    /// \[ADR 0179\] `prepare` moves a `pre` or `post` script into its check.
+    pre_moved: bool,
 }
 
 impl AgentTools {
@@ -1260,7 +1451,16 @@ impl AgentTools {
             let doc = &package.doc;
             let mut editor = doc.editor();
             let mut expected = json::value(doc.text()).ok()?;
-            let mut changes = Vec::new();
+            // \[ADR 0179\] The `pre` and `post` scripts of the scripts wrapped already move into
+            // their checks.
+            let mut changes = wrap_scripts(
+                package,
+                &mut editor,
+                &mut expected,
+                look.pre_runner,
+                look.keep.pre_scripts,
+                false,
+            );
             if let Some(short) = &short {
                 match raise_pin(doc, short, &mut editor, &mut expected) {
                     Some((line, spec)) => {
@@ -1278,7 +1478,14 @@ impl AgentTools {
         if prepare.is_none() {
             dependency = None;
         }
+        let pre_moved = prepare.is_some()
+            && look.package.as_ref().is_some_and(|package| {
+                pre_script_moves(package, look.pre_runner, look.keep.pre_scripts, false)
+                    .iter()
+                    .any(|(_, found)| matches!(found.what, pre_scripts::What::Moved { .. }))
+            });
         AgentTools {
+            pre_moved,
             files,
             hook: hook::preview(&look.root, hook::Asked::Implicitly(hook::Mode::default())),
             prepare,
@@ -1320,6 +1527,9 @@ impl AgentTools {
         if let Some(dir) = &self.binary {
             println!("  {}", dir.join("hushrun").display());
             println!("    {BINARY_PLAN}");
+        }
+        if self.pre_moved {
+            println!("  {}", pre_scripts::UNDO);
         }
     }
 
@@ -1411,38 +1621,135 @@ fn install_hook(root: &Path) {
     }
 }
 
+/// A script of package.json that runs through hushrun once init is done.
+struct Entry<'p> {
+    name: &'p str,
+    /// Its command as package.json has it.
+    original: &'p str,
+    /// Its command once init is done with it.
+    command: String,
+    vitest_run: bool,
+}
+
+/// \[ADR 0179\] The scripts of `package` that run through hushrun once init is done: its checks,
+/// those init wraps now only when `wrap`, then any other script that runs through hushrun
+/// already, whatever its name, as `"web-lint": "hushrun run -- eslint ."` does.
+fn script_entries(package: &Package, wrap: bool) -> Vec<Entry<'_>> {
+    let mut entries: Vec<Entry<'_>> = package
+        .checks
+        .iter()
+        .filter_map(|check| {
+            let (command, vitest_run) = match &check.decision {
+                Decision::Wrap {
+                    command,
+                    vitest_run,
+                } if wrap => (command.clone(), *vitest_run),
+                Decision::Wrapped => (check.command.clone(), false),
+                _ => return None,
+            };
+            Some(Entry {
+                name: &check.name,
+                original: &check.command,
+                command,
+                vitest_run,
+            })
+        })
+        .collect();
+    let members = package
+        .doc
+        .root()
+        .get("scripts")
+        .and_then(json::Node::members)
+        .unwrap_or_default();
+    for (i, member) in members.iter().enumerate() {
+        let last = members[i + 1..].iter().all(|m| m.key != member.key);
+        let Some(command) = member.value.as_str() else {
+            continue;
+        };
+        let known = package.checks.iter().any(|check| check.name == member.key);
+        if last && !known && scripts::decide(command) == Decision::Wrapped {
+            entries.push(Entry {
+                name: &member.key,
+                original: command,
+                command: command.to_string(),
+                vitest_run: false,
+            });
+        }
+    }
+    entries
+}
+
+/// \[ADR 0179\] For each script of `package` that runs through hushrun once init is done, those
+/// whose `pre` or `post` scripts `runner` runs, by the script's name, and what init does with
+/// them. `wrap` says whether the scripts init wraps now count, besides those wrapped already.
+fn pre_script_moves(
+    package: &Package,
+    runner: Option<&'static str>,
+    keep: bool,
+    wrap: bool,
+) -> Vec<(String, pre_scripts::Found)> {
+    let Some(scripts) = package.doc.root().get("scripts") else {
+        return Vec::new();
+    };
+    script_entries(package, wrap)
+        .into_iter()
+        .filter_map(|entry| {
+            let found = pre_scripts::find(scripts, entry.name, &entry.command, runner, keep)?;
+            Some((entry.name.to_string(), found))
+        })
+        .collect()
+}
+
 /// Puts each wrapped script of `package` in `editor`, and in `expected`, the value it should
-/// leave: each change, as the plan says it.
+/// leave: each change, as the plan says it. \[ADR 0179\] With the `pre` and `post` scripts
+/// `runner` runs moved into the check, unless `keep`; `wrap` says whether init wraps scripts now,
+/// or only moves those of the scripts wrapped already.
 fn wrap_scripts<'d>(
     package: &'d Package,
     editor: &mut json::Editor<'d>,
     expected: &mut serde_json::Value,
+    runner: Option<&'static str>,
+    keep: bool,
+    wrap: bool,
 ) -> Vec<String> {
-    let scripts = package.doc.root().get("scripts");
+    let Some(scripts) = package.doc.root().get("scripts") else {
+        return Vec::new();
+    };
+    let moves = pre_script_moves(package, runner, keep, wrap);
     let mut changes = Vec::new();
-    for check in &package.checks {
-        let Decision::Wrap {
-            command,
-            vitest_run,
-        } = &check.decision
-        else {
+    for entry in script_entries(package, wrap) {
+        let Some(node) = scripts.get(entry.name) else {
             continue;
         };
-        if let Some(node) = scripts.and_then(|s| s.get(&check.name)) {
-            editor.set_string(node, command);
-            expected["scripts"][&check.name] = json!(command);
-            let why = if *vitest_run {
-                " (vitest alone watches on a terminal)"
-            } else {
-                ""
-            };
-            changes.push(format!(
-                "{}: {} → {}{why}",
-                json::quote(&check.name),
-                json::quote(&check.command),
-                json::quote(command)
-            ));
+        let mut command = entry.command;
+        let moved = moves
+            .iter()
+            .find(|(name, _)| name == entry.name)
+            .map(|(_, found)| found)
+            .filter(|found| matches!(found.what, pre_scripts::What::Moved { .. }));
+        if let Some(found) = moved {
+            pre_scripts::edit(scripts, found, editor, expected);
+            if let pre_scripts::What::Moved { script, .. } = &found.what {
+                command.clone_from(script);
+            }
         }
+        if command == entry.original {
+            continue;
+        }
+        editor.set_string(node, &command);
+        expected["scripts"][entry.name] = json!(command);
+        let why = if entry.vitest_run {
+            " (vitest alone watches on a terminal)"
+        } else {
+            ""
+        };
+        changes.push(format!(
+            "{}: {} → {}{why}",
+            json::quote(entry.name),
+            json::quote(entry.original),
+            json::quote(&command)
+        ));
+        changes.extend(moved.map(pre_scripts::Found::line));
     }
     changes
 }
@@ -1586,7 +1893,7 @@ impl Plan {
             left_in_ci: Vec::new(),
             suggestions: suggestion_lines(look),
             one_scope: None,
-            leave_out: Vec::new(),
+            docs_text: None,
             // Nothing of an org's for a repository that names none.
             repository: look.repository.clone().filter(|_| backend.is_some()),
             org: backend.and_then(hosted::org_of),
@@ -1604,9 +1911,11 @@ impl Plan {
                 manual: Vec::new(),
                 binary: look.binary_directory(),
                 local: matches!(backing, Backing::ThisMachine),
+                pre_moved: false,
             },
             every_time: Vec::new(),
             bake_notes: Vec::new(),
+            pre_moved: false,
         };
         // hushrun.yaml holds the scopes and the backend: without an id it can't be written, and
         // one that doesn't parse is the person's to fix.
@@ -1622,6 +1931,11 @@ impl Plan {
                 .any(|(index, workflow)| !look.proposal.changes_of(index, workflow).is_empty());
         // \[ADR 0051\] A workspace package's wrapped script counts as the root's do.
         let scripts_wrap = !look.wrapped_runs().is_empty();
+        // \[ADR 0179\] A script init moves a `pre` or `post` script into, whatever its name.
+        let moves_pre = look
+            .pre_scripts
+            .iter()
+            .any(|(_, found)| matches!(found.what, pre_scripts::What::Moved { .. }));
         // With nothing wrapped, why is all the plan has to say of CI's files.
         if in_ci || (wraps && !scripts_wrap) {
             plan.left_in_ci = look.proposal.left.iter().map(|left| left.text()).collect();
@@ -1672,14 +1986,27 @@ impl Plan {
                         }
                     }
                 }
+                // \[ADR 0179\] The `pre` and `post` scripts init can't move, or was asked to keep.
+                for (path, found) in &look.pre_scripts {
+                    if let pre_scripts::What::Left(_) = found.what {
+                        plan.left.push(match path.as_str() {
+                            "package.json" => found.line(),
+                            path => format!("{path} {}", found.line()),
+                        });
+                    }
+                }
                 plan.fans = fan_out_lines(look);
-                if !scripts_wrap && !in_ci {
+                if !scripts_wrap && !in_ci && !moves_pre {
                     plan.instead = Some(
                         "No script in package.json can be wrapped, so init wraps no checks. Put hushrun run -- in front of a check's command, such as\n  \"test\": \"hushrun run -- vitest run\"\nthen run hushrun init again.".into(),
                     );
                     return Ok(plan);
                 }
-                if scripts_wrap {
+                if scripts_wrap || moves_pre {
+                    plan.pre_moved = look
+                        .pre_scripts
+                        .iter()
+                        .any(|(_, found)| matches!(found.what, pre_scripts::What::Moved { .. }));
                     plan.edit_package(look, package, backend)?;
                     plan.edit_members(look)?;
                     // \[ADR 0051\] turbo.json passes hushrun's variables to the scripts turbo runs.
@@ -1697,6 +2024,13 @@ impl Plan {
                 }
             }
         }
+        // \[ADR 0177\] A hushrun.yaml that names no repository gets the id `hushrun run` took.
+        if !look.unreadable_policy {
+            plan.setup.repository.clone_from(&look.adds_repository);
+            if plan.written_repository.is_none() {
+                plan.written_repository = look.adds_repository.clone().map(|(id, _)| id);
+            }
+        }
         let package_names_it = look.package.is_some() && scripts_wrap;
         if let Some(backend) = backend
             && look.backend.is_none()
@@ -1710,12 +2044,21 @@ impl Plan {
         if in_ci || (wraps && scripts_wrap) {
             match &look.proposal.layout {
                 projects::Layout::Projects(found) => plan.setup.projects.clone_from(found),
-                projects::Layout::One(why) => {
-                    plan.one_scope.clone_from(why);
-                    plan.leave_out.clone_from(&look.leave_out);
-                }
+                projects::Layout::One(why) => plan.one_scope.clone_from(why),
                 projects::Layout::Declared(_) => {}
             }
+        }
+        // \[ADR 0181\] The documentation of the one scope, as init decided it: the checks that run
+        // through hushrun once it is done name their scopes.
+        match &look.docs {
+            docs::OneScope::Write(written) => {
+                plan.setup.docs = Some(written.clone());
+                plan.docs_text = Some(docs::text(written));
+            }
+            docs::OneScope::Kept { left_out, why } => {
+                plan.docs_text = Some(docs::kept_text(left_out, why));
+            }
+            docs::OneScope::Nothing => {}
         }
         if in_ci {
             plan.rule_macos(look);
@@ -1857,7 +2200,14 @@ impl Plan {
         let mut editor = doc.editor();
         let mut expected =
             json::value(doc.text()).map_err(|e| Failure::usage(anyhow!("package.json: {e}")))?;
-        let mut changes = wrap_scripts(package, &mut editor, &mut expected);
+        let mut changes = wrap_scripts(
+            package,
+            &mut editor,
+            &mut expected,
+            look.pre_runner,
+            look.keep.pre_scripts,
+            true,
+        );
         if let Some(backend) = backend.filter(|_| look.backend.is_none()) {
             let named = match top.get("hushrun") {
                 None => {
@@ -1976,7 +2326,14 @@ impl Plan {
             let mut editor = doc.editor();
             let mut expected =
                 json::value(doc.text()).map_err(|e| Failure::usage(anyhow!("{path}: {e}")))?;
-            let mut changes = wrap_scripts(member, &mut editor, &mut expected);
+            let mut changes = wrap_scripts(
+                member,
+                &mut editor,
+                &mut expected,
+                look.pre_runner,
+                look.keep.pre_scripts,
+                true,
+            );
             if changes.is_empty() {
                 continue;
             }
@@ -2064,17 +2421,19 @@ impl Plan {
                 notes.push(format!("{org}: {}", self.ledger.line(repository, org)));
             }
             for (title, lines) in &self.promotion {
-                let kept = |line: &&String| *line == policy::KEPT && !self.setup.is_empty();
-                for line in lines.iter().filter(|line| !kept(line)) {
+                for line in lines.iter().filter(|line| !self.said_by_setup(line)) {
                     notes.push(format!("{title}: {line}"));
                 }
             }
+        }
+        if self.pre_moved && self.changes() {
+            notes.push(pre_scripts::UNDO.to_string());
         }
         notes.extend(self.every_time.iter().cloned());
         notes.extend(self.bake_notes.iter().cloned());
         notes.extend(self.fans.iter().cloned());
         notes.extend(self.one_scope.as_ref().map(|why| one_scope_line(why)));
-        notes.extend(self.leave_out_text());
+        notes.extend(self.docs_text.iter().cloned());
         notes.extend(
             self.manual
                 .iter()
@@ -2124,21 +2483,6 @@ impl Plan {
         }
     }
 
-    /// \[ADR 0170\] What the plan says of the documentation a person could leave out of the one
-    /// scope, with the lines to use: in hushrun.yaml as it is or as init writes it, else in a new
-    /// one that names the repository.
-    fn leave_out_text(&self) -> Option<String> {
-        if self.leave_out.is_empty() {
-            return None;
-        }
-        let written = !self.setup.is_empty() && self.written_repository.is_some();
-        let new = match self.root.join(POLICY_FILE).exists() || written {
-            true => None,
-            false => Some(self.written_repository.as_deref()?),
-        };
-        Some(docs::text(&self.leave_out, new))
-    }
-
     fn print(&self) {
         if let Some(instead) = &self.instead {
             println!("\n{instead}");
@@ -2175,8 +2519,7 @@ impl Plan {
             for (title, lines) in &self.promotion {
                 println!("  {title}");
                 // A file that gets anything isn't kept as it is, whatever it has of the URL.
-                let kept = |line: &&String| *line == policy::KEPT && !self.setup.is_empty();
-                for line in lines.iter().filter(|line| !kept(line)) {
+                for line in lines.iter().filter(|line| !self.said_by_setup(line)) {
                     println!("    {line}");
                 }
                 if title == POLICY_FILE {
@@ -2192,6 +2535,9 @@ impl Plan {
                 }
             }
         }
+        if self.pre_moved && self.changes() {
+            println!("\n{}", pre_scripts::UNDO);
+        }
         if !self.every_time.is_empty() {
             println!();
             for line in &self.every_time {
@@ -2204,7 +2550,7 @@ impl Plan {
         if let Some(why) = &self.one_scope {
             println!("\n{}", one_scope_line(why));
         }
-        if let Some(text) = self.leave_out_text() {
+        if let Some(text) = &self.docs_text {
             println!("\n{text}");
         }
         if !self.left.is_empty() {
@@ -2234,6 +2580,13 @@ impl Plan {
                 println!("  {manual}");
             }
         }
+    }
+
+    /// Whether `line`, of hushrun.yaml's block, is one the setup's lines say instead, or says the
+    /// file is kept as it is while the setup changes it.
+    fn said_by_setup(&self, line: &str) -> bool {
+        (line == policy::KEPT && !self.setup.is_empty())
+            || self.setup.lines().iter().any(|said| said == line)
     }
 
     /// Writes the files, package.json first.
@@ -2528,6 +2881,16 @@ fn set_up_writes(look: &Look, mut notes: Vec<String>, bake: bool) -> report::Wri
             .iter()
             .map(|(text, _)| ("package.json".to_string(), text.clone())),
     );
+    // \[ADR 0181\] The scope that leaves the documentation out.
+    if let (Some(docs), Some(repository)) = (look.docs_setup(), &look.repository) {
+        files.push((
+            POLICY_FILE.to_string(),
+            docs.new_text(&look.root, repository),
+        ));
+    }
+    if let docs::OneScope::Write(written) = &look.docs {
+        notes.push(docs::text(written));
+    }
     notes.extend(ci.notes.iter().cloned());
     notes.extend(
         ci.manual
@@ -2543,6 +2906,25 @@ fn set_up_writes(look: &Look, mut notes: Vec<String>, bake: bool) -> report::Wri
             .map(|file| (file.path.clone(), file.change.clone()))
             .collect(),
         notes,
+    }
+}
+
+/// \[ADR 0181\] For doctor: the documentation init would leave out of the repository at `root`,
+/// as it decides it, when it would.
+pub(crate) fn docs_left_out(root: &Path) -> Option<Vec<String>> {
+    match Look::at(root, Keep::default()).ok()?.docs {
+        docs::OneScope::Write(written) => Some(written.left_out),
+        _ => None,
+    }
+}
+
+/// \[ADR 0181\] What a repository set up already gets in hushrun.yaml, as the plan lists it.
+fn print_setup(setup: Option<&policy::Setup>) {
+    if let Some(setup) = setup {
+        println!("  {POLICY_FILE}");
+        for line in setup.lines() {
+            println!("    {line}");
+        }
     }
 }
 
@@ -3335,7 +3717,7 @@ pub(crate) fn repository_id(root: &Path) -> Option<String> {
     let ci = hushrun_ci::context(&hushrun_ci::Env::from_process()).repository;
     ci.or_else(|| {
         let bytes = std::fs::read(root.join(POLICY_FILE)).ok()?;
-        Policy::parse(POLICY_FILE, &bytes)
+        context::parse_policy(POLICY_FILE, &bytes, root)
             .ok()
             .map(|p| p.repository)
     })
@@ -3668,7 +4050,7 @@ fn move_repository(
     });
     let file = look.root.join(POLICY_FILE);
     let policy = match std::fs::read_to_string(&file) {
-        Ok(text) => policy::moved(&text, backend, &from)?,
+        Ok(text) => policy::moved(&policy::with_repository(&text, repository), backend, &from)?,
         Err(_) => None,
     };
     let promotion = Promotion::new(look, github.cloned());
@@ -3739,7 +4121,7 @@ fn move_repository(
         wrote(&look.root.join("package.json"), text)?;
     }
     let root = look.root.clone();
-    *look = Look::at(&root)?;
+    *look = Look::at(&root, look.keep)?;
     Promotion::new(look, github.cloned()).finish(look, Some(&given));
     Ok(Moved::Yes(given))
 }
@@ -3923,13 +4305,15 @@ impl Promotion {
     fn new(look: &Look, github: Option<ledger::GithubRepo>) -> Promotion {
         let existing = std::fs::read(look.root.join(POLICY_FILE))
             .ok()
-            .and_then(|bytes| match Policy::parse(POLICY_FILE, &bytes) {
-                Ok(policy) => Some(policy),
-                Err(e) => {
-                    eprintln!("warning: init leaves hushrun.yaml alone: {e}");
-                    None
-                }
-            });
+            .and_then(
+                |bytes| match context::parse_policy(POLICY_FILE, &bytes, &look.root) {
+                    Ok(policy) => Some(policy),
+                    Err(e) => {
+                        eprintln!("warning: init leaves hushrun.yaml alone: {e}");
+                        None
+                    }
+                },
+            );
         let unreadable = look.root.join(POLICY_FILE).exists() && existing.is_none();
         let default_branch = github
             .and_then(|g| g.default_branch)
@@ -4074,6 +4458,8 @@ mod tests {
             org: None,
             local: false,
             bake: false,
+            keep_pre_scripts: false,
+            keep_docs: false,
             agent_clouds: None,
             pipeline: false,
             force: false,

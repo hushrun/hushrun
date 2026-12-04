@@ -11,11 +11,12 @@ use anyhow::anyhow;
 use hushrun_core::counts_from::{Level, Rule};
 use hushrun_core::ledger_url::LedgerUrl;
 use hushrun_core::names::ScopeName;
-use hushrun_core::policy::{POLICY_FILE, Policy};
+use hushrun_core::policy::{POLICY_FILE, Policy, RepositoryFrom};
 
 use crate::credentials::{self, Credentials};
 use crate::exit::{Exit, Failure};
 
+use super::docs;
 use super::projects::Project;
 use super::scripts;
 
@@ -46,6 +47,11 @@ pub fn plan(repository: &str, existing: Option<&Policy>) -> Vec<String> {
             "a new file: repository {repository}, its URL on hushrun, and the key that verifies hushrun's log"
         )],
         Some(policy) => {
+            let mut lines = Vec::new();
+            // \[ADR 0177\] init writes the id `hushrun run` took from elsewhere.
+            if policy.repository_from != RepositoryFrom::File {
+                lines.push(repository_line(repository, policy.repository_from));
+            }
             let mut adds = Vec::new();
             if policy.ledger.is_none() {
                 adds.push("its URL on hushrun");
@@ -53,7 +59,6 @@ pub fn plan(repository: &str, existing: Option<&Policy>) -> Vec<String> {
             if policy.transparency_log.is_none() {
                 adds.push("the key that verifies hushrun's log");
             }
-            let mut lines = Vec::new();
             if !adds.is_empty() {
                 lines.push(format!("adds {}", adds.join(" and ")));
             }
@@ -81,8 +86,50 @@ pub fn plan(repository: &str, existing: Option<&Policy>) -> Vec<String> {
 /// Whether init would change `existing`.
 pub fn changes(existing: Option<&Policy>) -> bool {
     existing.is_none_or(|p| {
-        p.ledger.is_none() || p.transparency_log.is_none() || !retired(p).0.is_empty()
+        p.ledger.is_none()
+            || p.transparency_log.is_none()
+            || !retired(p).0.is_empty()
+            || p.repository_from != RepositoryFrom::File
     })
+}
+
+/// \[ADR 0177\] What the plan says when init adds `repository: <id>` to a hushrun.yaml that names
+/// none, `from` being where `hushrun run` takes the id today.
+pub fn repository_line(repository: &str, from: RepositoryFrom) -> String {
+    format!(
+        "adds repository: {repository}, which hushrun run takes{} until the file names it",
+        from.note()
+    )
+}
+
+/// \[ADR 0177\] `text`, a hushrun.yaml, naming `repository`: as it is when it has a `repository:`
+/// line, else with one after its `version:` line, or first. Every other byte stays.
+pub fn with_repository(text: &str, repository: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.iter().any(|line| line.starts_with("repository:")) {
+        return text.to_string();
+    }
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let added = format!("repository: {repository}{newline}");
+    let mut out = String::with_capacity(text.len() + added.len());
+    match lines.iter().position(|line| line.starts_with("version:")) {
+        Some(at) => {
+            for (i, line) in lines.iter().enumerate() {
+                out.push_str(line);
+                if i == at {
+                    if !line.ends_with('\n') {
+                        out.push_str(newline);
+                    }
+                    out.push_str(&added);
+                }
+            }
+        }
+        None => {
+            out.push_str(&added);
+            out.push_str(text);
+        }
+    }
+    out
 }
 
 /// \[ADR 0062\] What `policy` says that hushrun 0.9 reads past: each check's `kind`, which init
@@ -221,10 +268,12 @@ pub fn write_policy(
     };
     let (text, written) = match existing {
         Some(text) => {
+            // \[ADR 0177\] A file that names no repository gets the id init writes for.
+            let named = with_repository(&text, repository);
+            let mut changed = named != text;
+            let mut text = named;
             let policy = Policy::parse(POLICY_FILE, text.as_bytes())
                 .map_err(|e| Failure::usage(anyhow!("{e}")))?;
-            let mut text = text;
-            let mut changed = false;
             if !retired(&policy).0.is_empty() {
                 let without = without_kinds(&text, &policy);
                 // A file that wouldn't read without them keeps them.
@@ -369,15 +418,25 @@ pub enum RuleLevel {
 /// results, for a repository with no package.json to say so, and its scopes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Setup {
+    /// \[ADR 0177\] The id to add to a hushrun.yaml that names none, and where `hushrun run` takes
+    /// it from until then.
+    pub repository: Option<(String, RepositoryFrom)>,
     pub backend: Option<String>,
     pub projects: Vec<Project>,
+    /// \[ADR 0181\] The documentation left out of the one scope, `code`, and whether a check
+    /// needs the scope of every file, `all`.
+    pub docs: Option<docs::Written>,
     /// \[ADR 0045\] Where `counts_from: {os: macos}` goes.
     pub macos: Vec<RuleLevel>,
 }
 
 impl Setup {
     pub fn is_empty(&self) -> bool {
-        self.backend.is_none() && self.projects.is_empty() && self.macos.is_empty()
+        self.repository.is_none()
+            && self.backend.is_none()
+            && self.docs.is_none()
+            && self.projects.is_empty()
+            && self.macos.is_empty()
     }
 
     /// \[ADR 0045\] This with `counts_from: {os: macos}` at `level`, or `None` when `existing`, or a
@@ -412,6 +471,9 @@ impl Setup {
     /// What the plan says of it.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if let Some((repository, from)) = &self.repository {
+            lines.push(repository_line(repository, *from));
+        }
         if let Some(backend) = &self.backend {
             lines.push(format!(
                 "backend: {backend}, where CI, teammates and agents share results"
@@ -432,6 +494,20 @@ impl Setup {
         }
         if !self.projects.is_empty() {
             lines.push(CANT_SEE.to_string());
+        }
+        if let Some(written) = &self.docs {
+            lines.push(format!(
+                "scope {}: every file but {}",
+                docs::CODE,
+                docs::shown(&written.left_out)
+            ));
+            if !written.readers.is_empty() {
+                lines.push(format!(
+                    "scope {}: every file, for the checks that run {}",
+                    docs::ALL,
+                    docs::tools(written)
+                ));
+            }
         }
         for level in &self.macos {
             lines.push(match level {
@@ -480,7 +556,8 @@ impl Setup {
     /// `existing`, or a new file, with this added, every other byte kept.
     fn apply(&self, existing: Option<&str>, repository: &str) -> String {
         let mut text = match existing {
-            Some(text) => text.to_string(),
+            // \[ADR 0177\] One that names no repository gets the id it is written for.
+            Some(text) => with_repository(text, repository),
             None => format!(
                 "# hushrun.yaml: where this repository's events go.\nversion: 1\nrepository: {repository}\n"
             ),
@@ -494,6 +571,13 @@ impl Setup {
             }
             text.push('\n');
             text.push_str(&self.scopes());
+        }
+        if let Some(written) = &self.docs {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+            text.push_str(&docs_scopes(written));
         }
         for level in &self.macos {
             match level {
@@ -536,6 +620,27 @@ impl Setup {
         })?;
         super::write(&path, &text).map_err(|e| Failure::new(Exit::Unexpected, e))
     }
+}
+
+/// \[ADR 0181\] The `scopes:` block that leaves `written`'s documentation out of `code`, with `all`
+/// for the checks that read it, and how to put a file back.
+fn docs_scopes(written: &docs::Written) -> String {
+    let mut text = format!(
+        "# Documentation nothing in the repository names, left out of `{code}`, so that a change to\n# only these files skips the checks that run under it. To put a file back, take it out of\n# `exclude`.\nscopes:\n  {code}:\n    include:\n      - \"**\"\n    exclude:\n",
+        code = docs::CODE
+    );
+    for pattern in &written.left_out {
+        let _ = writeln!(text, "      - \"{pattern}\"");
+    }
+    if !written.readers.is_empty() {
+        let _ = writeln!(
+            text,
+            "  # Every file, for the checks that run {}, which may read them.\n  {}:\n    include:\n      - \"**\"",
+            docs::tools(written),
+            docs::ALL
+        );
+    }
+    text
 }
 
 /// `text`, a hushrun.yaml, with `counts_from: {os: macos}` as the last key of its scope `scope`,
@@ -585,6 +690,51 @@ mod tests {
     use super::*;
 
     const KEY: &str = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    /// \[ADR 0177\] A hushrun.yaml that names no repository gets the id init writes for, after
+    /// its `version:` line, from whichever of init's writers writes it first.
+    // covers: C-2, C-15
+    #[test]
+    fn a_file_that_names_no_repository_gets_the_line() {
+        let checks_only = "# Ours.\nversion: 1\nchecks:\n  unit: {run: \"git --version\"}\n";
+        let named = "# Ours.\nversion: 1\nrepository: github.com/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\n";
+        assert_eq!(with_repository(checks_only, "github.com/acme/shop"), named);
+        assert_eq!(with_repository(named, "github.com/acme/other"), named);
+        assert_eq!(
+            with_repository("checks: {}\n", "github.com/acme/shop"),
+            "repository: github.com/acme/shop\nchecks: {}\n"
+        );
+        // The URL's writer.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(POLICY_FILE), checks_only).unwrap();
+        assert!(matches!(
+            write_policy(
+                dir.path(),
+                "github.com/acme/shop",
+                "https://ledger.example/l/acme/shop",
+                None
+            )
+            .unwrap(),
+            Written::Updated
+        ));
+        let text = std::fs::read_to_string(dir.path().join(POLICY_FILE)).unwrap();
+        assert_eq!(
+            text,
+            "# Ours.\nversion: 1\nrepository: github.com/acme/shop\nrepository_url: https://ledger.example/l/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\n"
+        );
+        // The scopes' and the backend's writer.
+        std::fs::write(dir.path().join(POLICY_FILE), checks_only).unwrap();
+        let setup = Setup {
+            backend: Some("https://hushrun.example/o/acme".into()),
+            ..Setup::default()
+        };
+        setup.write(dir.path(), "github.com/acme/shop").unwrap();
+        let text = std::fs::read_to_string(dir.path().join(POLICY_FILE)).unwrap();
+        assert!(
+            text.starts_with("# Ours.\nversion: 1\nrepository: github.com/acme/shop\nbackend: https://hushrun.example/o/acme\n"),
+            "{text}"
+        );
+    }
 
     // covers: C-15, T-9
     #[test]

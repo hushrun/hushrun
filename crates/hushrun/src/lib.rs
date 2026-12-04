@@ -10,6 +10,7 @@
 #![allow(rustdoc::private_intra_doc_links)]
 
 pub mod app;
+pub mod check_here;
 pub mod ci;
 pub mod cli;
 pub mod cmd;
@@ -26,6 +27,7 @@ pub mod isolated;
 pub mod lifecycle;
 pub mod machine;
 pub mod measure;
+pub mod moved;
 pub mod notice;
 pub mod outbox;
 pub mod output;

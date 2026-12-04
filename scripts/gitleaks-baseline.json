@@ -2,8 +2,8 @@
  {
   "RuleID": "generic-api-key",
   "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
-  "StartLine": 277,
-  "EndLine": 277,
+  "StartLine": 385,
+  "EndLine": 385,
   "StartColumn": 10,
   "EndColumn": 71,
   "Match": "id_token = \"REDACTED\"",
@@ -17,13 +17,13 @@
   "Date": "",
   "Message": "",
   "Tags": [],
-  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:277"
+  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:385"
  },
  {
   "RuleID": "generic-api-key",
   "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
-  "StartLine": 317,
-  "EndLine": 317,
+  "StartLine": 425,
+  "EndLine": 425,
   "StartColumn": 10,
   "EndColumn": 71,
   "Match": "id_token = \"REDACTED\"",
@@ -37,7 +37,7 @@
   "Date": "",
   "Message": "",
   "Tags": [],
-  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:317"
+  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:425"
  },
  {
   "RuleID": "generic-api-key",

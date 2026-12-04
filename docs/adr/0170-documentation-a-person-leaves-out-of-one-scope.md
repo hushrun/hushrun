@@ -1,9 +1,11 @@
 # 0170. Documentation a person leaves out of one scope
 
-- **Status:** accepted; built
+- **Status:** accepted; built; items 1, 2, 3, 5 and 6 amended by
+  [0181](0181-documentation-init-leaves-out-of-one-scope.md): init writes the exclusion
 - **Date:** 2026-11-30
 - **Rules:** C-15 changed (the plan's items; **Documentation in one scope**, new)
 - **Amends:** [0037](0037-any-language-from-cis-own-files.md) (item 4, scopes)
+- **Amended by:** [0181](0181-documentation-init-leaves-out-of-one-scope.md)
 
 ## Context
 

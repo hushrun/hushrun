@@ -1,4 +1,4 @@
-//! `hushrun repository ls | show | signers | gc | monitor | usage | stats`.
+//! `hushrun repository ls | show | signers | gc | move | monitor | usage | stats`.
 
 use std::fmt::Write as _;
 
@@ -15,7 +15,7 @@ use hushrun_ledger::layout::{self, parse_deployed_key, parse_event_key};
 use hushrun_vcs::Snapshot;
 
 use crate::app::{App, ledger_failure};
-use crate::cli::RepositoryCommand;
+use crate::cli::{RepositoryCommand, TokenBackendArgs};
 use crate::context::{Content, Source};
 use crate::events::EventStore;
 use crate::exit::{CmdResult, Exit, Failure};
@@ -31,6 +31,7 @@ pub fn run(app: &App<'_>, command: &RepositoryCommand) -> CmdResult {
             dry_run,
             key,
         } => collect_garbage(app, *older_than, *dry_run, key.as_deref()),
+        RepositoryCommand::Move { from, to, target } => move_to(app, from, to.as_deref(), target),
         RepositoryCommand::Monitor { state } => crate::cmd::monitor::run(app, state.as_deref()),
         RepositoryCommand::Usage => crate::cmd::usage::run(app),
         RepositoryCommand::Stats { since, local } => crate::cmd::stats::run(app, *since, *local),
@@ -353,6 +354,114 @@ fn collect_garbage(
         }
     }
     Ok(Exit::Ok)
+}
+
+/// \[ADR 0188\] `repository move OLD [NEW]` (C-179): asks the org's backend to hold the
+/// repository it holds as `OLD` as `NEW` from now on, `NEW` being this repository's id unless
+/// given: `POST {base}/v0/repositories:move` `{"from", "to"}`, with the personal login `hushrun
+/// login` saved, which the server takes from an owner or an admin of the org only. The server
+/// decides and makes the move in one step; this says what it answered: 200 moved (and how long
+/// `OLD` still leads to `NEW`), 403 not an owner or admin, 404 no repository `OLD`, 409 `NEW`
+/// held already. Sent twice, as a retry may, the server answers the second as it did the first.
+fn move_to(app: &App<'_>, from: &str, to: Option<&str>, target: &TokenBackendArgs) -> CmdResult {
+    if app.env.agent_set() {
+        return Err(Failure::usage(anyhow::anyhow!(
+            "moving a repository is an org owner's or admin's, and HUSHRUN_AGENT is set here: run hushrun repository move on your own machine, or unset HUSHRUN_AGENT"
+        )));
+    }
+    let from = from.trim();
+    let to = match to {
+        Some(to) => to.trim().to_string(),
+        None => crate::cmd::login::repository_root(app.global)
+            .and_then(|root| crate::cmd::setup::repository_id(&root))
+            .ok_or_else(|| {
+                Failure::usage(anyhow::anyhow!(
+                    "hushrun can't tell which repository this is: name the id it has now, as in hushrun repository move {from} NEW"
+                ))
+            })?,
+    };
+    for (what, id) in [("OLD", from), ("NEW", to.as_str())] {
+        if !is_repository_id(id) {
+            return Err(Failure::usage(anyhow::anyhow!(
+                "{what}, {id:?}, isn't a repository's id: host/owner/name, such as github.com/acme/shop"
+            )));
+        }
+    }
+    if from.eq_ignore_ascii_case(&to) {
+        return Err(Failure::usage(anyhow::anyhow!(
+            "{from} is the id the repository has already: name the id the server holds it under, as hushrun doctor's `server protocol` line says"
+        )));
+    }
+    let org = crate::cmd::token::OrgBackend::find(app.global, target)?;
+    let client = org.client_for("moving a repository takes")?;
+    let body = serde_json::to_vec(&json!({"from": from, "to": to})).map_err(anyhow::Error::from)?;
+    let what = format!("moving {from} to {to}");
+    let (status, answer) = client
+        .json_request("POST", "v0/repositories:move", Some(&body))
+        .map_err(|e| Failure::new(Exit::Ledger, crate::results::plain(e)))?;
+    let refused = || crate::results::refusal(&org.base, status, &answer, &what);
+    let alias_until = match status {
+        200..=299 => {
+            let said: serde_json::Value = serde_json::from_slice(&answer).map_err(|e| {
+                Failure::new(
+                    Exit::Ledger,
+                    anyhow::anyhow!("{}: {what}: the answer isn't JSON: {e}", org.base),
+                )
+            })?;
+            if said["moved"] != true {
+                return Err(Failure::new(
+                    Exit::Unexpected,
+                    anyhow::anyhow!("{}: {what}: the answer doesn't say it moved", org.base),
+                ));
+            }
+            said["alias_until"].as_str().map(str::to_string)
+        }
+        // Access denied (§10.3): only an owner or an admin of the org moves a repository.
+        401 | 403 => {
+            return Err(Failure::new(
+                Exit::Ledger,
+                anyhow::anyhow!(
+                    "{}; an owner or an admin of {} moves a repository, signed in with hushrun login",
+                    refused(),
+                    org.org
+                ),
+            ));
+        }
+        // What can't be done as asked: no repository OLD there, or one NEW there already.
+        400 | 404 | 409 => return Err(Failure::usage(refused())),
+        500..=599 => return Err(Failure::new(Exit::Ledger, refused())),
+        _ => return Err(Failure::new(Exit::Unexpected, refused())),
+    };
+    match app.global.format {
+        Format::Json => output::print_json(&json!({
+            "schema": "hushrun.repository.move/v1",
+            "backend": org.base,
+            "from": from,
+            "to": to,
+            "aliasUntil": alias_until,
+        }))?,
+        _ => {
+            let until = alias_until.as_deref().map_or(String::new(), |until| {
+                format!(
+                    "; {from} leads to {to} until {}",
+                    crate::cmd::token::when(until, app.now.millis())
+                )
+            });
+            output::print(&format!("{} holds {from} as {to} now{until}.\n", org.base))?;
+        }
+    }
+    Ok(Exit::Ok)
+}
+
+/// Whether `id` is a repository's id as C-2 writes one: `host/owner/name`, a host with a dot,
+/// and nothing empty or blank.
+fn is_repository_id(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('/').collect();
+    parts.len() >= 3
+        && parts[0].contains('.')
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && !p.contains(char::is_whitespace))
 }
 
 /// Who signs a GC run's GC statements (L-9): \[ADR 0031\] a machine of an admin or an owner of

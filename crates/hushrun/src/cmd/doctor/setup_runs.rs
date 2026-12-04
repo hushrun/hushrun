@@ -91,6 +91,17 @@ pub(super) fn line(
         by.ran(),
         crate::cmd::token::relative(run.at - now)
     );
+    // \[ADR 0187\] A disk the platform saves and starts each session from is as old as it is, on
+    // the commit it was made from: that is said, and is no fault (C-178).
+    let stale = match stale {
+        None | Some(Stale::AnotherCommit | Stale::Old) if by.snapshot() => {
+            line.push_str(
+                "; the environment's sessions start from what it left, and the session-start hook brings each one what is newer",
+            );
+            None
+        }
+        stale => stale,
+    };
     if let Some(stale) = stale {
         line.push_str("; stale: ");
         line.push_str(&match stale {
@@ -316,6 +327,62 @@ mod tests {
             &|_| String::new(),
         );
         assert!(text.contains(".claude/settings.json"), "{text}");
+    }
+
+    // covers: C-178 (ADR 0187: the setup script's run is the disk sessions start from: its age
+    // and commit, evaluated when read, are said and are no fault)
+    #[test]
+    fn claudes_setup_says_how_old_the_disk_sessions_start_from_is() {
+        let r = run(vec![
+            (Step::BuildPull, Outcome::Done),
+            (Step::PackagesPull, Outcome::NotPublished),
+            (Step::Fetch, Outcome::Done),
+        ]);
+        let said = |seen| {
+            line(
+                By::ClaudeSetup,
+                seen,
+                Some("claude-code-web"),
+                Some("9f8e7d6c5b4a"),
+                100 * HOUR + 3 * 24 * HOUR,
+                &|_| "the environment's setup output says why".to_string(),
+            )
+        };
+        // Three days old and on another commit: what the snapshot is, not a fault.
+        for stale in [Stale::AnotherCommit, Stale::Old] {
+            let (level, text) = said(Seen::Stale(&r, stale));
+            assert_eq!(level, Level::Ok, "{text}");
+            assert_eq!(
+                text,
+                "Claude Code on the web's setup script ran 3 days ago, for 1a2b3c4: build pull done; packages pull none published yet; fetch done; the environment's sessions start from what it left, and the session-start hook brings each one what is newer"
+            );
+        }
+        // Another repository, or a clock gone back, is stale all the same.
+        let (level, text) = said(Seen::Stale(&r, Stale::AnotherRepository));
+        assert_eq!(level, Level::Warning, "{text}");
+        assert!(
+            text.contains("stale: it ran in another repository"),
+            "{text}"
+        );
+        // A failed step is a warning, as for any setup.
+        let failed = run(vec![(Step::BuildPull, Outcome::Failed(Some(1)))]);
+        let (level, text) = said(Seen::Current(&failed));
+        assert_eq!(level, Level::Warning, "{text}");
+        assert!(
+            text.contains("the environment's setup output says why"),
+            "{text}"
+        );
+        // Never: what to check, and what goes without it.
+        let (level, text) = said(Seen::Never);
+        assert_eq!(level, Level::Warning);
+        assert!(
+            text.contains("recipes/agent-clouds/claude-code-setup.sh"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the session-start hook pulls the stores"),
+            "{text}"
+        );
     }
 
     // covers: C-170

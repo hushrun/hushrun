@@ -8,6 +8,39 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Changed
 
+- Contract: **`hushrun init` leaves the documentation nothing names out of a repository of one
+  scope** ([ADR 0181](docs/adr/0181-documentation-init-leaves-out-of-one-scope.md), amending
+  [ADR 0170](docs/adr/0170-documentation-a-person-leaves-out-of-one-scope.md), C-15), so that a
+  change to only the README skips every check. It writes scope `code` to `hushrun.yaml`, leaving
+  out by name the root's Markdown, `.txt`, `.rst` and `.adoc` files, its licence and notice files
+  and `docs/**`, unless any file git tracks names them; manifests, lockfiles, tool configurations
+  and data files always stay in. A wrapped check that runs a tool that reads every Markdown file,
+  such as dprint, Prettier or markdownlint, runs under scope `all`, of every file. Each line init
+  wraps names its scope (`--scope code`, `--scope all`). The plan says which files and how to put
+  one back; `--keep-docs` leaves every file in. The plan's JSON gives the scopes with `include`,
+  `exclude` and `leaveOut`. `hushrun doctor` says `ok  scopes  one scope, every file: …` where init
+  would do it.
+- **A check that reads Markdown doesn't skip under a scope that leaves it out** (ADR 0181 item 6,
+  C-14): a line a person writes, such as `hushrun run --scope code fmt -- dprint check`, skipped
+  after a change to only the README. Such a run now runs, asks the server nothing and says
+  `fmt running: dprint reads Markdown, which scope code leaves out; run it with --scope all`; it
+  records nothing under that scope, and its last line ends `; not recorded: <the same words>`.
+  `hushrun ready` asks for no such run (`ci  fmt  it runs every time, and nothing is recorded: …`),
+  and `hushrun why fmt` says the same.
+- **`hushrun why NAME` and `hushrun ready` name documentation as init does** (ADR 0176 as amended
+  by ADR 0181, C-176): the same functions decide what documentation is and which commands read
+  it, so a change to only `AUTHORS`, `CONTRIBUTORS*`, `PATENTS*` or a `.txt` file at the root is
+  one a scope could leave out, one to `AGENTS.md` isn't, and a check that runs rumdl, proselint,
+  hugo or another of init's readers is said to read it.
+- **`hushrun init` moves a wrapped script's `pre` and `post` scripts into the check**
+  ([ADR 0179](docs/adr/0179-a-script-npm-runs-before-a-wrapped-one.md), C-15): npm ran `prelint`
+  before `lint` even when hushrun skipped `lint`. `lint:checked` gets `<prelint> && <lint's
+  commands> && <postlint>` and `lint` becomes `hushrun run lint -- npm run lint:checked`, joined by
+  `&&`, which `cmd.exe` reads too, only where the package manager runs them (npm unless
+  `ignore-scripts`, Yarn 1, Bun, pnpm with `enable-pre-post-scripts` on). `--keep-pre-scripts`
+  leaves them. The plan's JSON adds `preScripts` when there is one; `hushrun doctor` warns
+  `scripts  <X>: npm runs pre<X> before hushrun can skip it; …`.
+
 - Contract: **outside CI, a run's last line for a pass may read `…; it is recorded after this
   run, and then it won't run again on this code`**
   ([ADR 0173](docs/adr/0173-a-run-that-ends-before-its-record.md), C-173). On a person's machine,
@@ -33,8 +66,26 @@ codes, environment variables, event formats, the ledger layout) are listed first
   code, which CI or another machine may have passed, and for a check never run here, 1 s, or that
   budget when it is longer; less what the run already spent. Then COMMAND runs, after `<NAME>
   running: <org> didn't answer within <the wait>, <why it waited that long>`.
-  `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as before. `<cache dir>/durations/` holds each check's last time, and
-  `<cache dir>/pushed` the last commit found on a remote.
+  `HUSHRUN_LOOKUP_WAIT_MS` sets the wait; 0 waits as before. Each check's record (below) holds
+  its last time, and `<cache dir>/pushed` the last commit found on a remote. Code this machine
+  passed itself, whose pass the server took, waits as pushed code does once its own pass's window
+  has ended: `<NAME> running: <org> didn't answer within <the wait>, as long as a check waits on
+  code this machine passed`.
+- Contract: **what this machine remembers of a check**
+  ([ADR 0175](docs/adr/0175-what-this-machine-remembers-of-a-check.md), C-175): outside CI,
+  `<cache dir>/checks/<id>.json` (`hushrun.check-here/v1`) keeps a check's last 20 runs here of
+  the last 30 days, `{key, tree, verdict, at, durationMs}`, written whole under
+  `checks/checks.lock`. A fail that finds a check never passed here (3 fails over 2 versions of the
+  code, no pass) ends the run's last line, once per version, with `; <NAME> has failed here <n>
+  times on <k> versions of the code and never passed here`; `hushrun doctor` warns `checks
+  <NAME>: never passed on this machine (<n> runs since <date>)`; `hushrun ready` says `<NAME>
+  passes in CI and failed here on the same files (…): this machine differs from CI; hushrun doctor
+  says what it knows`. CI and other machines skip as before. `<cache dir>/durations/` is read for
+  this release only, and no longer written.
+- Contract: **a result that waits on this machine is said as delayed** (ADR 0175, C-143): `<NAME>
+  passed in <time>; its record is delayed: the result waits on this machine, and the next run,
+  hushrun ready or hushrun flush sends it (<base>: <why>)`, where it said `…, but it couldn't be
+  recorded (…)`.
 - Contract: **the outbox** ([ADR 0172](docs/adr/0172-what-a-run-leaves-for-after-it.md), C-143,
   C-172): entries have two more states, `ran` and `dropped`, and `files` and `untold`; a flush
   holds `outbox/flush.lock`; a pass or a skip the server took is removed at once, and a lookup
@@ -88,6 +139,42 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Added
 
+- **`hushrun why NAME`** ([ADR 0176](docs/adr/0176-hushrun-why-for-a-whole-check.md), C-176): with
+  no test file, why the whole check ran or would run, from its record here and one `git
+  diff-tree`: `test ran: only README.md changed since it last passed here. Nothing hushrun can read
+  says test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves
+  documentation out`. `hushrun ready` notes the same of a check it would run when only
+  documentation changed since its last pass here.
+- Contract: **`hushrun repository move OLD [NEW]`**
+  ([ADR 0188](docs/adr/0188-a-repository-that-moves.md), C-179): an owner or admin of the org
+  moves a repository on its server after it moved or was renamed on its forge, with the login
+  `hushrun login` saved: `POST {base}/v0/repositories:move` `{"from", "to"}`, `NEW` this
+  repository's id unless given. It says how long the old id still leads to the new one, or
+  `hushrun.repository.move/v1` with `--format json`. 403 exits 6; 404 (no such repository there)
+  and 409 (the new id is held already) exit 2.
+- **A repository that moved is said as such** (ADR 0188, C-179). hushrun compares
+  `hushrun.yaml`'s repository id, the remotes' and the one the server holds. Where the file and
+  `origin` name the new id and the server the old one, `hushrun doctor`'s `server protocol` says
+  `…: it moved. An owner or admin moves it on the server with hushrun repository move <old>`, and
+  `signers` is a warning that points at it, not a second failure. Where the server already
+  followed the move, it says there is nothing to move and which line of `hushrun.yaml` to change;
+  where the repository was renamed on the forge and the file still names the old id, a
+  `repository` warning gives the line. `hushrun ready` adds one note, and `hushrun init` says it
+  too and offers to change the line (`--yes`, `--dry-run`). A fork whose `upstream` remote names the
+  file's id isn't taken for a rename.
+- Contract: **Claude Code on the web's setup script**
+  ([ADR 0187](docs/adr/0187-claude-code-on-the-webs-setup-script.md), C-178):
+  `recipes/agent-clouds/claude-code-setup.sh` installs hushrun, pulls the baked and package stores
+  into the disk the environment's sessions start from (a public repository's; a private one's come
+  with the session-start hook, since setup sees no variable and no Network secret), installs
+  through the package store, fetches results and records `claude-setup` in the setup record
+  (`hushrun hook record claude-setup …`). `hushrun doctor` there expects `claude-setup` and
+  `session-start`, and says how old the setup's disk is, which is no fault; doctor's JSON `setup.by`
+  may be `claude-setup`. `hushrun init --agent-clouds claude-code` gives the recipe's link.
+- **Cursor's pre-push hook from an agent's start** (ADR 0187, C-145): `hushrun init --agent-clouds
+  cursor` adds `"start": "hushrun hook install -q || true"` to `.cursor/environment.json`, after a
+  `start` already there, so the hook is in the folder Cursor makes as the agent starts before the
+  agent's first hushrun command.
 - `cargo xtask bench-run` times `hushrun run NAME -- COMMAND` against COMMAND run plainly, for
   `true`, `sleep 0.25` and `sleep 5`, with results on this machine, on a fake server that answers
   after a delay and on one that never answers, and fails when a median is over the plain one by
@@ -104,6 +191,10 @@ codes, environment variables, event formats, the ledger layout) are listed first
   && hushrun ready, or hushrun -C Owner/repo ready`. It goes into none by itself.
 
 ### Fixed
+
+- **`hushrun init` reads a `hushrun.yaml` that names no repository** (ADR 0177 amendment 1, C-2):
+  it called such a file one that doesn't parse, and left it and CI's files alone. It now reads it
+  as `hushrun run` does, and adds the `repository: <id>` line it took when it writes the file.
 
 - **A `hushrun.yaml` that names no repository skips again**
   ([ADR 0177](docs/adr/0177-a-hushrun-yaml-that-names-no-repository.md), C-2, C-14). A file

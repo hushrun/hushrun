@@ -143,6 +143,9 @@ pub struct Proposal {
     pub layout: Layout,
     /// \[ADR 0045\] Where `counts_from: {os: macos}` fits, as far as CI's files can tell.
     pub macos: Vec<RuleLevel>,
+    /// \[ADR 0181\] In a repository of one scope, the scopes that leave its documentation out,
+    /// which each line it wraps names.
+    docs: Option<super::docs::Written>,
 }
 
 /// The step that installs hushrun in a GitHub job: the setup action of this release, which
@@ -288,6 +291,7 @@ impl Proposal {
             suggestions: Vec::new(),
             layout,
             macos: Vec::new(),
+            docs: None,
         };
         proposal.settle_names(files);
         // \[ADR 0169\] A line whose program may change goes to a person, under the name it took
@@ -451,6 +455,22 @@ impl Proposal {
         self.wraps.is_empty()
     }
 
+    /// \[ADR 0181\] Leaves the documentation of the one scope out, as `written` says: each line
+    /// init wraps, and each line it suggests, names the scope its check runs under.
+    pub fn leave_docs_out(&mut self, written: super::docs::Written) {
+        for suggestion in &mut self.suggestions {
+            if !suggestion.after.starts_with("hushrun run --scope ") {
+                let scope = written.scope_for(&suggestion.before);
+                suggestion.after = suggestion.after.replacen(
+                    "hushrun run ",
+                    &format!("hushrun run --scope {scope} "),
+                    1,
+                );
+            }
+        }
+        self.docs = Some(written);
+    }
+
     /// The commands it wraps, in the order CI's files have them, with the line each becomes.
     pub fn wrapped(&self) -> Vec<Wrapped> {
         self.wraps
@@ -482,6 +502,11 @@ impl Proposal {
             .scope_of(&wrap.dir)
             .ok()
             .flatten()
+            .or_else(|| {
+                self.docs
+                    .as_ref()
+                    .map(|docs| docs.scope_for(&wrap.command).to_string())
+            })
             .map_or_else(String::new, |scope| format!("--scope {scope} "));
         let env = match (wrap.env, wrap.carried.as_slice()) {
             (false, []) => String::new(),

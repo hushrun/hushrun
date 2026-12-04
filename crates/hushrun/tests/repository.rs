@@ -421,3 +421,113 @@ fn a_repository_url_only_in_the_working_tree_says_to_commit_it() {
         "{stderr}"
     );
 }
+
+/// `hushrun repository move ARGS` against `fake`, signed in with `token` as `hushrun login` saves
+/// a login: its exit code, stdout and stderr.
+fn move_on(
+    w: &World,
+    fake: &hushrun_testkit::fake_results::FakeResults,
+    token: &str,
+    args: &[&str],
+) -> (i32, String, String) {
+    let base = fake.url();
+    let origin = base.split("/o/").next().unwrap().to_string();
+    let credentials = w.root.join("credentials.json");
+    std::fs::write(
+        &credentials,
+        serde_json::json!({"hosts": {origin: {"token": token, "email": "ana@acme.dev"}}})
+            .to_string(),
+    )
+    .unwrap();
+    let output = w
+        .hushrun()
+        .env("HUSHRUN_CREDENTIALS", &credentials)
+        .args(["repository", "move"])
+        .args(args)
+        .args(["--backend", &base])
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+// covers: C-179
+#[test]
+fn an_admin_moves_a_repository_and_the_server_says_who_may_and_what_is_there() {
+    use hushrun_testkit::fake_results::FakeResults;
+    let w = World::new("acme-api.yaml");
+    let fake = FakeResults::start();
+    fake.hold_repository("github.com/jdoe/api");
+    fake.hold_repository("github.com/acme/web");
+    // Someone who isn't an owner or an admin: 403, access denied, and nothing moves.
+    let (code, _, stderr) = move_on(
+        &w,
+        &fake,
+        FakeResults::BEARER_TOKEN,
+        &["github.com/jdoe/api"],
+    );
+    assert_eq!(code, 6, "{stderr}");
+    assert!(stderr.contains("403"), "{stderr}");
+    assert!(
+        stderr.contains("an owner or an admin of acme moves a repository"),
+        "{stderr}"
+    );
+    assert!(fake.moves().is_empty());
+    // NEW held already: 409, and nothing moves.
+    let (code, _, stderr) = move_on(
+        &w,
+        &fake,
+        FakeResults::TOKEN,
+        &["github.com/jdoe/api", "github.com/acme/web"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("409"), "{stderr}");
+    assert!(fake.moves().is_empty());
+    // An admin's move, to this repository's id by default (hushrun.yaml's).
+    let (code, stdout, stderr) = move_on(&w, &fake, FakeResults::TOKEN, &["github.com/jdoe/api"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        fake.moves(),
+        [(
+            "github.com/jdoe/api".to_string(),
+            "github.com/acme/api".to_string()
+        )]
+    );
+    assert!(
+        stdout.contains("holds github.com/jdoe/api as github.com/Acme/api now; github.com/jdoe/api leads to github.com/Acme/api until 2027-01-02"),
+        "{stdout}"
+    );
+    // Sent again, as a retry would: the same answer, here as JSON.
+    let (code, stdout, stderr) = move_on(
+        &w,
+        &fake,
+        FakeResults::TOKEN,
+        &["github.com/jdoe/api", "--format", "json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(fake.moves().len(), 1);
+    let said = json(stdout.as_bytes());
+    schema::assert_valid(&schema::load("repository-move.v1.schema.json"), &said);
+    assert_eq!(said["from"], "github.com/jdoe/api");
+    assert_eq!(said["to"], "github.com/Acme/api");
+    assert_eq!(said["aliasUntil"], FakeResults::ALIAS_UNTIL);
+    // OLD the server doesn't hold: 404.
+    let (code, _, stderr) = move_on(
+        &w,
+        &fake,
+        FakeResults::TOKEN,
+        &["github.com/nobody/api", "github.com/acme/elsewhere"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("404"), "{stderr}");
+    // What isn't an id, or the id it has already, never reaches the server.
+    let asked = fake.requests().len();
+    for args in [&["shop"][..], &["github.com/Acme/api"]] {
+        let (code, _, stderr) = move_on(&w, &fake, FakeResults::TOKEN, args);
+        assert_eq!(code, 2, "{args:?}: {stderr}");
+    }
+    assert_eq!(fake.requests().len(), asked);
+}

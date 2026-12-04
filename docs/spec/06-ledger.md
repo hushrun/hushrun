@@ -72,7 +72,7 @@ v1/policies/<sha256 hex>.yaml                                     [M18] hushrun.
 
   | Request | Answer |
   |---|---|
-  | `GET {base}` | 200 `{"protocol": "hushrun-ledger-http/1", "ledger", "repository", "org", "name"}`; `doctor` checks the protocol and the repository |
+  | `GET {base}` | 200 `{"protocol": "hushrun-ledger-http/1", "ledger", "repository", "org", "name"}`; `doctor` checks the protocol and the repository, which it weighs with the clone's remotes when it isn't `hushrun.yaml`'s (C-179) |
   | `PUT {base}/objects/{key}` with `If-None-Match: *` | 201 `{"key", "sha256", "size"}`. 412 `already_exists` when the key exists, with the stored bytes' hash as a top-level `sha256`: equal to the client's means a retried create succeeded (L-3); without it, the client reads the object back. 428 without the header. [M18] Both carry the object's `receipt` (L-11) |
   | `GET {base}/objects/{key}` | 200 with the bytes and `X-Hushrun-Sha256`; 404 |
   | `GET {base}/objects?prefix=&after=&limit=` | 200 `{"keys": […], "next": <key> \| null}`: keys in byte order, after the exclusive `after`, at most `limit` (1 to 1000, default 1000). `list` follows `next`; `list_first(prefix, n)` asks for one page of `limit = n`, and follows `next` only when the page is shorter. A `next` must be a key under the prefix, past `after` and past the page's keys, on a page that isn't empty; clients refuse a listing that breaks this, or that takes more than 20,000 pages. [M18] The page is read at a checkpoint, which it carries as `checkpoint`, with the ledger's signed `statement` about it (L-11) |

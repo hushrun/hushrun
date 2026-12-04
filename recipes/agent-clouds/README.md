@@ -11,11 +11,12 @@ store pull and Antigravity's hooks 0.22.0), and `hushrun doctor` says when it is
 
 | File | Platform | What it does |
 |---|---|---|
+| `claude-code-setup.sh` | Claude Code on the web | The environment's Setup script, pasted in its settings: installs hushrun if it is missing, pulls the baked store and the package store into the disk the environment's sessions start from, runs the install command through `hushrun packages exec`, fetches the newest results and records what it did for `hushrun doctor`; holds no token; always exits 0 |
 | `claude-code-settings.json` | Claude Code on the web | `.claude/settings.json`: when a cloud session starts, `hushrun hook session-start` pulls the baked store and the package store and fetches the newest results (its setup script has no secrets), then tells Claude what this code already passed; when a session stops, sends waiting results |
 | `cursor.Dockerfile` | Cursor cloud agents | `.cursor/Dockerfile`: the hushrun binary; the baked store is pulled by the Build, not kept in a layer |
 | `cursor-hooks.json` | Cursor cloud agents | `.cursor/hooks.json`: sends waiting results when an agent stops |
 | `cursor-hushrun-install.sh` | Cursor cloud agents | `.cursor/hushrun-install.sh`: while Cursor builds the environment, installs hushrun if it is missing, pulls the baked store into `/hushrun`, fetches the newest results and records what it did for `hushrun doctor`; always exits 0 |
-| `cursor-environment.json` | Cursor cloud agents | `.cursor/environment.json`: `install` runs that script, after the install command already there |
+| `cursor-environment.json` | Cursor cloud agents | `.cursor/environment.json`: `install` runs that script, after the install command already there; `start` puts the pre-push hook in each agent's clone as it starts, after the start command already there |
 | `copilot-setup-steps.yml` | GitHub Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`: a session from the job's ID token, and the baked store |
 | `copilot-hooks.json` | GitHub Copilot cloud agent | `.github/hooks/hushrun.json`: sends waiting results when the session ends |
 | `antigravity-hooks.json` | Google Antigravity Remote Agents | `.agents/hooks.json`: a `hushrun` group beside your own; when a conversation starts, `hushrun hook session-start --format antigravity` warms it and tells the agent what this code already passed; when the agent is idle, `hushrun hook stop` sends waiting results. Each prints `{}` when hushrun can't start, with `\|\|`, which a Windows shell without it doesn't run |
@@ -80,6 +81,32 @@ Cursor's own limits, which hushrun can only work with:
 An older `.cursor/Dockerfile` with `RUN hushrun build pull` keeps a store from the day the
 Dockerfile last changed. `hushrun init` doesn't edit it: remove that line yourself.
 
+Claude Code on the web runs an environment's Setup script once, as root, and every session of the
+environment starts from the disk it leaves. Paste `claude-code-setup.sh` there, and edit its
+install command (`npm ci`); `hushrun init --agent-clouds claude-code` gives its link. What reaches
+that disk depends on the repository:
+
+- **A public repository**: its baked store and package store need no credential, so setup pulls
+  them, the install reads the package store, and a session has them from its first second. The
+  session-start hook then asks the registry which store is newest and downloads nothing when the
+  disk has it; when CI published a newer one since, it downloads that one whole.
+- **A private repository**: setup sees none of the environment's variables, and Network secrets
+  don't apply to it. That is the platform's limit: setup has no credential, so its pulls get
+  nothing, and the stores arrive with the session-start hook, after the install ran.
+- **Never a token in the setup script**: the script is in the environment's settings, which
+  everyone who uses the environment can read.
+
+`hushrun doctor` in a session says when the setup script ran, for which commit and how long ago,
+which is how old the disk the sessions start from is, and that the hook brings each session what
+is newer.
+
+Cursor runs `.cursor/environment.json`'s `start` as each agent's machine starts. Cursor makes the
+folder its `core.hooksPath` names only then, so a pre-push hook installed in the Build isn't
+there; `start` runs `hushrun hook install -q || true`, which makes the folder when it is missing,
+so the hook holds the agent's pushes from before its first hushrun command. Whether `start` runs
+before or after Cursor sets that folder hasn't been seen in a real agent yet; if it runs first,
+the agent's first `hushrun run` or `hushrun ready` installs the hook, as before.
+
 Claude Code on the web keeps the credential best in a Network secret for `api.hushrun.com`
 (`Authorization`, `Bearer`, the token `hushrun token create --bearer` prints), with the
 environment variables `HUSHRUN_AUTH=proxy` and `HUSHRUN_BACKEND`. The variable `HUSHRUN_AGENT`
@@ -92,10 +119,11 @@ The hosts to allow, where a platform limits the network: `api.hushrun.com`,
 `registry.hushrun.com` and `*.r2.cloudflarestorage.com`. `hushrun doctor` checks them.
 
 In a sandbox, `hushrun doctor` also says whether the platform ran hushrun's setup there: the
-session-start hook, Cursor's install script and Antigravity's setup script each record what they
-did in `setup.json` in hushrun's cache directory (the scripts through `hushrun hook record`, from
-hushrun 0.23.0), and doctor says when each ran, for which commit, and what each step did, or that
-it never ran and what to check. Session-start's run there is also its stamp: a start on the same
+session-start hook, Cursor's install script, Antigravity's setup script and Claude Code on the
+web's each record what they did in `setup.json` in hushrun's cache directory (the scripts through
+`hushrun hook record`, from hushrun 0.23.0, and 0.24.0 for Claude Code on the web's), and doctor
+says when each ran, for which commit, and what each step did, or that it never ran and what to
+check. Session-start's run there is also its stamp: a start on the same
 commit within 10 minutes runs no step again. It names a toolchain older than the repository asks
 for (`rust-version`, `rust-toolchain.toml`, `engines.node`, `.nvmrc`, go.mod's `go`) and what to
 put in the environment's setup script, such as `rustup toolchain install stable && rustup default

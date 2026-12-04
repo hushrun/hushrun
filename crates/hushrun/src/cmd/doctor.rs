@@ -21,7 +21,9 @@ use crate::context::{Content, Source};
 use crate::exit::{CmdResult, Exit};
 use crate::output::{self, Format};
 
+mod checks;
 mod events;
+mod init_edits;
 pub(crate) mod sandbox;
 mod setup_runs;
 mod toolchains;
@@ -61,6 +63,9 @@ struct Check {
 
 struct Report {
     checks: Vec<Check>,
+    /// \[ADR 0188\] How hushrun.yaml's repository id, the origin remote's and the server's stand,
+    /// as `server protocol` found it (C-179): what the `signers` line says when they disagree.
+    standing: crate::moved::Standing,
 }
 
 impl Report {
@@ -92,7 +97,10 @@ impl Report {
 }
 
 pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
-    let mut report = Report { checks: Vec::new() };
+    let mut report = Report {
+        checks: Vec::new(),
+        standing: crate::moved::Standing::Agrees,
+    };
 
     // git, and which CI this is.
     match std::process::Command::new("git").arg("--version").output() {
@@ -170,9 +178,18 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
             return finish(app, report);
         }
     };
+    // \[ADR 0175\] A check that never passed on this machine, as this machine remembers it (C-175).
+    checks::check(
+        &mut report,
+        crate::cmd::wrap::repository_of(&content).as_deref(),
+        app.now.millis(),
+    );
     variants(&mut report, &content);
     // A repository that uses `hushrun run` alone needs neither the file nor a server (C-22).
     let policy = events::policy(&mut report, &content);
+    // \[ADR 0179\] \[ADR 0181\] What init would change that makes a skip cost less, or happen.
+    init_edits::scripts(&mut report, content.vcs.root());
+    init_edits::scopes(&mut report, content.vcs.root());
     if let (Some(repository), Some(policy)) = (&app.run.repository, policy)
         && !repository.eq_ignore_ascii_case(&policy.repository)
     {
@@ -186,11 +203,24 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
         );
     }
 
+    // \[ADR 0188\] The ids the clone's remotes name, which tell a repository that moved from a
+    // URL that holds another (C-179). A file that names no repository takes the remote's.
+    let remotes = match policy {
+        Some(p) if p.repository_from == hushrun_core::policy::RepositoryFrom::File => {
+            crate::moved::Remotes::of(content.vcs.root())
+        }
+        _ => crate::moved::Remotes::default(),
+    };
+    if let Some(policy) = policy {
+        report.standing = crate::moved::standing(&policy.repository, &remotes, None);
+    }
+
     // The repository's server, and who counts (T-15).
     let (ledger_url, ledger) = match events::server(
         &mut report,
         app,
         policy,
+        &remotes,
         identity.place.as_ref(),
         identity.off.as_deref(),
     ) {
@@ -219,6 +249,19 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
                 );
                 Some(signers)
             }
+            // \[ADR 0188\] The server holds the repository under another id, which the
+            // `server protocol` line says what to do about: one failure, not two (C-179).
+            Err(failure) if report.standing.hides_signers() => {
+                report.add(
+                    "signers",
+                    Level::Warning,
+                    format!(
+                        "can't be read for {} until the server and hushrun.yaml name the same repository: see `server protocol` ({:#})",
+                        policy.repository, failure.error
+                    ),
+                );
+                None
+            }
             Err(failure) => {
                 report.add("signers", Level::Error, format!("{:#}", failure.error));
                 None
@@ -226,6 +269,10 @@ pub fn run(app: &App<'_>, args: &DoctorArgs) -> CmdResult {
         },
         None => None,
     };
+    // \[ADR 0188\] Renamed on the forge, and hushrun.yaml not edited yet (C-179).
+    if let Some(line) = report.standing.file_line() {
+        report.add("repository", Level::Warning, line);
+    }
     if let Some(signers) = &signers {
         signing(&mut report, app, signers);
     }
@@ -386,12 +433,14 @@ fn transparency_log(
 }
 
 /// L-10: the ledger speaks this client's protocol, holds this repository, and calls itself
-/// by the URL in use, which CI's ID tokens name as their audience.
+/// by the URL in use, which CI's ID tokens name as their audience. \[ADR 0188\] Which repository
+/// it holds is weighed with the ids the clone's `remotes` name, by `moved::standing` (C-179).
 fn protocol(
     report: &mut Report,
     app: &App<'_>,
     url: &hushrun_core::ledger_url::LedgerUrl,
     policy: &Policy,
+    remotes: &crate::moved::Remotes,
 ) {
     let info = match hushrun_ledger::describe(url, &app.ledger_options_for(url, None)) {
         Ok(info) => info,
@@ -413,19 +462,17 @@ fn protocol(
         return;
     }
     match info.repository.as_deref() {
-        Some(repository) if repository.eq_ignore_ascii_case(&policy.repository) => report.add(
-            "server protocol",
-            Level::Ok,
-            format!("{} for {repository}", info.protocol),
-        ),
-        Some(repository) => report.add(
-            "server protocol",
-            Level::Error,
-            format!(
-                "{url} holds {repository}, but hushrun.yaml's repository is {}: one URL holds one repository",
-                policy.repository
-            ),
-        ),
+        Some(repository) => {
+            report.standing = crate::moved::standing(&policy.repository, remotes, Some(repository));
+            match report.standing.server_line(&url.to_string()) {
+                Some(line) => report.add("server protocol", Level::Error, line),
+                None => report.add(
+                    "server protocol",
+                    Level::Ok,
+                    format!("{} for {repository}", info.protocol),
+                ),
+            }
+        }
         None => report.add(
             "server protocol",
             Level::Warning,

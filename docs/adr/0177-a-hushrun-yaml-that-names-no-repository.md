@@ -1,6 +1,7 @@
 # 0177. A hushrun.yaml that names no repository
 
-- **Status:** proposed; built
+- **Status:** proposed; built; item 2's exception for `hushrun init` amended on 2026-12-03
+  (below)
 - **Date:** 2026-12-03
 - **Rules:** C-2 and C-14 changed; relies on C-9 and C-10
 
@@ -57,3 +58,20 @@ is rare (a fresh `git init` with a hand-written file), and the line says what to
   already rules out.
 - **Keep `repository` required and improve the message.** It still turns skipping off for the
   people least likely to read why: an agent adding `tests: reuse` by hand.
+
+## Amendment 1: init reads it too, and writes the line (2026-12-03)
+
+Item 2 kept `hushrun init` strict, so init called a file with only `version` and `checks` one that
+doesn't parse: it left the file and CI's files alone, and wrapped nothing there, where
+`hushrun run` read the same file and skipped.
+
+1. **init reads the file as `hushrun run` does,** with `Policy::parse_with` and the same id: the
+   CI provider's, else the `origin` remote's. So do its plan of `hushrun.yaml` and the repository
+   id it shows.
+2. **Writing it, init adds the line.** init is a writer, and the file it leaves should say what
+   the run took from elsewhere: every write of init's, the scopes' and the backend's, the
+   repository's URL and log key, and a move to another org, first adds `repository: <id>` after
+   the `version:` line, or first when there is none, every other byte kept. The plan says
+   `adds repository: <id>, which hushrun run takes (from the origin remote) until the file names
+   it`.
+

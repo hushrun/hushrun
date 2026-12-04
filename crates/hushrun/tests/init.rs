@@ -990,6 +990,46 @@ fn init_local_wraps_cis_lines_with_no_id_token_and_no_backend() {
     assert!(!out.stdout.contains("HUSHRUN_TOKEN"), "{}", out.stdout);
 }
 
+// covers: C-179 (ADR 0188: a hushrun.yaml that names the old id after a move on the forge gets
+// a note, and init offers the one line's edit: shown with --dry-run, made with --yes)
+#[cfg(unix)]
+#[test]
+fn init_offers_to_change_the_old_repository_line_after_a_move() {
+    let (_server, fake) = Fake::start(true);
+    let r = Repo::new(&[
+        ("package.json", PACKAGE),
+        ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        (
+            "hushrun.yaml",
+            "version: 1\nrepository: github.com/jdoe/shop  # moved since\n",
+        ),
+    ]);
+    let note = "hushrun.yaml says github.com/jdoe/shop, but the origin remote is github.com/acme/shop: it was renamed or moved. Change `repository: github.com/jdoe/shop` to `repository: github.com/acme/shop` in hushrun.yaml.";
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout.matches(note).count(), 1, "{}", out.stdout);
+    assert!(
+        out.stdout.contains(
+            "init would change hushrun.yaml's line to `repository: github.com/acme/shop`"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(r.read("hushrun.yaml").contains("github.com/jdoe/shop"));
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(note), "{}", out.stdout);
+    assert!(
+        r.read("hushrun.yaml")
+            .starts_with("version: 1\nrepository: github.com/acme/shop  # moved since\n"),
+        "{}",
+        r.read("hushrun.yaml")
+    );
+    // Changed, there is nothing more to say.
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert!(!out.stdout.contains("renamed or moved"), "{}", out.stdout);
+}
+
 // covers: C-15 (ADR 0067: --dry-run shows the local plan, as text and as JSON)
 #[test]
 fn init_local_dry_run_shows_the_local_plan() {
@@ -6351,42 +6391,182 @@ fn the_text_says_why_a_program_may_change() {
     );
 }
 
-/// \[ADR 0170\] The text proposes the documentation nothing names, with the lines of a new
-/// hushrun.yaml where init writes none, and writes none of it.
+/// \[ADR 0181\] A single-project JavaScript repository with a README, whose checks are `scripts`,
+/// with npm, eslint, vitest and dprint as fakes that pass.
+#[cfg(unix)]
+fn with_a_readme(scripts: &str) -> Repo {
+    let package = format!("{{\n  \"name\": \"shop\",\n  \"scripts\": {{\n{scripts}\n  }}\n}}\n");
+    let r = Repo::new(&[
+        ("package.json", package.as_str()),
+        ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        (".eslintrc.json", "{}\n"),
+        ("src/index.js", "export const one = 1;\n"),
+        ("README.md", "# shop\n"),
+    ]);
+    with_tool(&r, "vitest");
+    with_tool(&r, "dprint");
+    r
+}
+
+/// `npm run <script>` in `r`, through the fake npm and hushrun's npm package.
+#[cfg(unix)]
+fn npm_run(r: &Repo, fake: &Fake, script: &str) -> Ran {
+    let mut cmd = r.program(&r.bin.join("npm"), fake);
+    cmd.args(["run", script]);
+    ran(cmd, &[])
+}
+
+/// \[ADR 0181\] init leaves the documentation nothing names out of the one scope and says which
+/// files and how to put one back: a change to only the README then skips every check, and a
+/// change to a manifest or a tool's configuration still runs them. A second init changes nothing.
 // covers: C-15
 #[cfg(unix)]
 #[test]
-fn the_text_proposes_the_docs_to_leave_out_and_writes_none() {
+fn a_readme_only_change_skips_every_check_once_init_leaves_the_docs_out() {
     let (_server, fake) = Fake::start(true);
-    let r = Repo::new(&[
-        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
-        ("README.md", "# shop\n"),
-        (
-            ".github/workflows/ci.yml",
-            "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: cargo test --workspace\n",
-        ),
-    ]);
+    let r = with_a_readme("    \"lint\": \"eslint .\",\n    \"test\": \"vitest run\"");
     let dry = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
     assert_eq!(dry.code, 0, "{}", dry.stderr);
     assert!(
-        dry.stdout.contains(concat!(
-            "\nNothing init can read names or runs README.md, but a change to only those runs every check. init doesn't leave them out itself: it can't see a check that reads files it doesn't name, such as a test that reads every file of the repository. If none does, leave them out with this in a new hushrun.yaml:\n",
-            "  version: 1\n",
-            "  repository: github.com/acme/shop\n",
-            "  scopes:\n",
-            "    code:\n",
-            "      include: [\"**\"]\n",
-            "      exclude: [\"README.md\"]\n",
-        )),
+        dry.stdout.contains("\ninit leaves README.md out of scope code, which the wrapped checks run under: nothing in the repository names them, so a change to only those skips the checks. To put a file back, take it out of exclude in hushrun.yaml; hushrun init --keep-docs leaves them in.\n"),
         "{}",
         dry.stdout
     );
+    assert!(
+        dry.stdout
+            .contains("  hushrun.yaml\n    scope code: every file but README.md\n"),
+        "{}",
+        dry.stdout
+    );
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let package = r.read("package.json");
+    assert!(
+        package.contains("\"lint\": \"hushrun run --scope code -- eslint .\""),
+        "{package}"
+    );
+    assert!(
+        package.contains("\"test\": \"hushrun run --scope code -- vitest run\""),
+        "{package}"
+    );
+    let policy = r.read("hushrun.yaml");
+    assert!(
+        policy.contains(
+            "scopes:\n  code:\n    include:\n      - \"**\"\n    exclude:\n      - \"README.md\"\n"
+        ),
+        "{policy}"
+    );
+    git::commit_all(&r.repo, "hushrun");
+
+    let both = |r: &Repo| [npm_run(r, &fake, "lint"), npm_run(r, &fake, "test")];
+    for run in both(&r) {
+        assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+        assert!(!run.stderr.contains("skipped"), "{}", run.stderr);
+    }
+    // Only the README changes: every check skips.
+    r.write("README.md", "# shop\n\nA shop.\n");
+    for (run, name) in both(&r).iter().zip(["lint", "test"]) {
+        assert!(
+            run.stderr.contains(&format!("{name} skipped")),
+            "{name}: {}",
+            run.stderr
+        );
+    }
+    // A manifest, or a tool's configuration, changes: they run.
+    for (path, text) in [
+        ("package.json", package.replace("\"shop\"", "\"shop2\"")),
+        (".eslintrc.json", "{\"root\": true}\n".to_string()),
+    ] {
+        r.write(path, &text);
+        for (run, name) in both(&r).iter().zip(["lint", "test"]) {
+            assert_eq!(run.code, 0, "{}", run.stderr);
+            assert!(
+                !run.stderr.contains(&format!("{name} skipped")),
+                "{path}, {name}: {}",
+                run.stderr
+            );
+        }
+    }
+    git::commit_all(&r.repo, "changes");
+
+    // A second init changes nothing.
+    let (policy, package) = (r.read("hushrun.yaml"), r.read("package.json"));
+    let again = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(again.code, 0, "{}\n{}", again.stdout, again.stderr);
+    assert_eq!(r.read("hushrun.yaml"), policy);
+    assert_eq!(r.read("package.json"), package);
+    assert!(
+        !again.stdout.contains("init leaves README.md"),
+        "{}",
+        again.stdout
+    );
+}
+
+/// \[ADR 0181\] A wrapped check that reads Markdown runs under a scope of every file, `all`, and
+/// the others under `code`: a README change runs it alone. `--keep-docs` leaves the docs in.
+// covers: C-15
+#[cfg(unix)]
+#[test]
+fn a_wrapped_formatter_of_markdown_gets_the_scope_of_every_file() {
+    let (_server, fake) = Fake::start(true);
+    let r = with_a_readme("    \"format:check\": \"dprint check\",\n    \"test\": \"vitest run\"");
+    let mut cmd = r.hushrun(&fake);
+    cmd.args(["init", "--local", "--dry-run", "--format", "json"]);
+    let plan: Value = serde_json::from_str(&ran(cmd, &[]).stdout).expect("JSON");
+    assert_eq!(
+        plan["scopes"],
+        json!([
+            {"name": "code", "why": null, "dir": "", "include": ["**"], "exclude": ["README.md"], "leaveOut": ["README.md"]},
+            {"name": "all", "why": null, "dir": "", "include": ["**"], "exclude": []},
+        ]),
+        "{plan:#}"
+    );
+    let schema = hushrun_testkit::schema::load("init-plan.v1.schema.json");
+    let found = hushrun_testkit::schema::violations(&schema, &plan);
+    assert!(found.is_empty(), "{found:#?}");
+
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "A check that runs dprint runs under scope all, of every file, since it may read them."
+        ),
+        "{}",
+        out.stdout
+    );
+    let package = r.read("package.json");
+    assert!(
+        package.contains("\"format:check\": \"hushrun run --scope all -- dprint check\""),
+        "{package}"
+    );
+    assert!(
+        package.contains("\"test\": \"hushrun run --scope code -- vitest run\""),
+        "{package}"
+    );
+    git::commit_all(&r.repo, "hushrun");
+    for script in ["format:check", "test"] {
+        assert_eq!(npm_run(&r, &fake, script).code, 0);
+    }
+    r.write("README.md", "# shop\n\nA shop.\n");
+    let format = npm_run(&r, &fake, "format:check");
+    assert!(!format.stderr.contains("skipped"), "{}", format.stderr);
+    let test = npm_run(&r, &fake, "test");
+    assert!(test.stderr.contains("test skipped"), "{}", test.stderr);
+
+    // --keep-docs: one scope, every file, as before.
+    let r = with_a_readme("    \"test\": \"vitest run\"");
     let out = ran(
         r.hushrun(&fake),
-        &["init", "--local", "--yes", "--no-browser", "--no-run"],
+        &["init", "--local", "--yes", "--no-run", "--keep-docs"],
     );
-    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(!r.repo.join("hushrun.yaml").exists(), "{}", out.stdout);
+    assert!(
+        r.read("package.json")
+            .contains("\"test\": \"hushrun run -- vitest run\""),
+        "{}",
+        r.read("package.json")
+    );
 }
 
 // ---ADR 0050: what a tool's own remote cache keeps --------------------------------------------
@@ -7361,4 +7541,236 @@ fn init_in_a_hosted_sandbox_says_how_to_add_its_cloud_and_what_a_person_does() {
     assert!(plan.get("agentCloud").is_none(), "{plan:#}");
     let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
     assert!(!out.stdout.contains("This runs in"), "{}", out.stdout);
+}
+
+/// npm as it runs a script: `pre<script>`, the script, then `post<script>`, each with `sh -c`,
+/// stopping at the first that fails. It records its arguments, as the other fake does.
+#[cfg(unix)]
+const NPM_WITH_PRE_SCRIPTS: &str = r#"printf '%s\n' "$*" >> "$(dirname "$0")/npm.log"
+case "$1" in
+  install) echo "added 1 package"; exit 0 ;;
+  run)
+    for s in "pre$2" "$2" "post$2"; do
+      script=$(sed -n "s/^ *\"$s\": \"\(.*\)\",\{0,1\}\$/\1/p" package.json | head -n 1)
+      if [ -z "$script" ]; then
+        [ "$s" = "$2" ] && { echo "npm error: missing script: $2" >&2; exit 1; }
+        continue
+      fi
+      echo "> $s"
+      npm_lifecycle_event="$s" sh -c "$script" || exit $?
+    done
+    exit 0 ;;
+esac
+echo "fake npm: unexpected $*" >&2
+exit 1
+"#;
+
+/// A repository whose `lint` has a `prelint` that writes a marker, with npm that runs it.
+#[cfg(unix)]
+fn with_a_pre_script() -> Repo {
+    use std::os::unix::fs::PermissionsExt as _;
+    let package = "{\n  \"name\": \"shop\",\n  \"scripts\": {\n    \"prelint\": \"touch prelint.marker\",\n    \"lint\": \"eslint .\"\n  }\n}\n";
+    let r = Repo::new(&[
+        (".gitignore", "node_modules/\n*.marker\n"),
+        ("package.json", package),
+        ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+    ]);
+    let npm = r.bin.join("npm");
+    std::fs::write(&npm, format!("#!/bin/sh\n{NPM_WITH_PRE_SCRIPTS}")).expect("write");
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    r
+}
+
+// covers: C-15 (ADR 0179: a wrapped script's pre script moves into the check, so a skip runs
+// neither, and a second init finds nothing to move)
+#[cfg(unix)]
+#[test]
+fn a_pre_script_moves_into_the_check_and_a_skip_runs_neither() {
+    let (_server, fake) = Fake::start(true);
+    let r = with_a_pre_script();
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(
+            "\"prelint\" → \"lint:checked\": \"touch prelint.marker && eslint .\", since npm runs prelint before lint even when hushrun skips it"
+        ),
+        "{}",
+        out.stdout
+    );
+    let package = r.read("package.json");
+    assert!(
+        package.contains(
+            "    \"lint:checked\": \"touch prelint.marker && eslint .\",\n    \"lint\": \"hushrun run lint -- npm run lint:checked\""
+        ),
+        "{package}"
+    );
+    assert!(!package.contains("\"prelint\""), "{package}");
+
+    // The first run runs the moved script, inside the check.
+    let npm = |r: &Repo| {
+        let mut cmd = r.program(&r.bin.join("npm"), &fake);
+        cmd.args(["run", "lint"]);
+        ran(cmd, &[])
+    };
+    let first = npm(&r);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    let marker = r.repo.join("prelint.marker");
+    assert!(marker.exists(), "{}", first.stdout);
+    std::fs::remove_file(&marker).expect("remove");
+    // A skip runs nothing: neither the check nor what npm ran before it.
+    let second = npm(&r);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    assert!(second.stderr.contains("lint skipped"), "{}", second.stderr);
+    assert!(!marker.exists(), "{}", second.stdout);
+
+    // A second init has nothing to move.
+    let again = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(again.code, 0, "{}\n{}", again.stdout, again.stderr);
+    assert_eq!(r.read("package.json"), package);
+    assert!(!again.stdout.contains("lint:checked"), "{}", again.stdout);
+}
+
+// covers: C-15 (ADR 0179: the plan, as text and JSON, says what moves; --keep-pre-scripts leaves
+// them, and says so)
+#[test]
+fn the_plan_says_which_pre_scripts_move_and_the_flag_keeps_them() {
+    let (_server, fake) = Fake::start(true);
+    let package = "{\n  \"name\": \"shop\",\n  \"scripts\": {\n    \"prelint\": \"node gen.js\",\n    \"lint\": \"eslint .\",\n    \"posttest\": \"node report.js\",\n    \"test\": \"vitest run\"\n  }\n}\n";
+    let r = Repo::new(&[
+        ("package.json", package),
+        ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+    ]);
+    let mut cmd = r.hushrun(&fake);
+    cmd.args(["init", "--local", "--dry-run", "--format", "json"]);
+    let out = ran(cmd, &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let plan: Value = serde_json::from_str(&out.stdout).expect("JSON");
+    assert_eq!(
+        plan["preScripts"],
+        json!([
+            {"package": "package.json", "script": "lint", "pre": "prelint", "post": null,
+             "manager": "npm", "into": "lint:checked", "command": "node gen.js && eslint .",
+             "runs": "hushrun run lint -- npm run lint:checked", "why": null},
+            {"package": "package.json", "script": "test", "pre": null, "post": "posttest",
+             "manager": "npm", "into": "test:checked", "command": "vitest run && node report.js",
+             "runs": "hushrun run test -- npm run test:checked", "why": null},
+        ]),
+        "{plan:#}"
+    );
+    let schema = hushrun_testkit::schema::load("init-plan.v1.schema.json");
+    let found = hushrun_testkit::schema::violations(&schema, &plan);
+    assert!(found.is_empty(), "{found:#?}");
+    assert!(
+        plan["notes"]
+            .to_string()
+            .contains("move it back in package.json; hushrun init --keep-pre-scripts"),
+        "{plan:#}"
+    );
+
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert!(
+        out.stdout.contains("\"posttest\" → \"test:checked\": \"vitest run && node report.js\", since npm runs posttest after test even when hushrun skips it"),
+        "{}",
+        out.stdout
+    );
+
+    let out = ran(
+        r.hushrun(&fake),
+        &["init", "--local", "--dry-run", "--keep-pre-scripts"],
+    );
+    assert!(
+        out.stdout.contains(
+            "\"prelint\": npm runs prelint before lint even when hushrun skips it, and init leaves it: --keep-pre-scripts"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("lint:checked"), "{}", out.stdout);
+}
+
+/// \[ADR 0177\] A hushrun.yaml with checks and no `repository`, as `hushrun run` reads it.
+#[cfg(unix)]
+const CHECKS_ONLY: &str = "version: 1\nchecks:\n  unit: {run: \"git --version\"}\n";
+
+// covers: C-2, C-15 (ADR 0177: init reads a hushrun.yaml that names no repository as hushrun run
+// does, wraps what it would wrap, and, writing the file, adds the id it took)
+#[cfg(unix)]
+#[test]
+fn a_hushrun_yaml_that_names_no_repository_reads_and_gets_the_line() {
+    let (_server, fake) = Fake::start(true);
+    let workflow = "on: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: go test ./...\n";
+    let r = Repo::new(&[
+        ("go.mod", "module shop\n"),
+        ("hushrun.yaml", CHECKS_ONLY),
+        (".github/workflows/ci.yml", workflow),
+    ]);
+    let dry = ran(r.hushrun(&fake), &["init", "--local", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}", dry.stderr);
+    assert!(!dry.stdout.contains("doesn't parse"), "{}", dry.stdout);
+    assert!(
+        dry.stdout.contains(
+            "  hushrun.yaml\n    adds repository: github.com/acme/shop, which hushrun run takes (from the origin remote) until the file names it\n"
+        ),
+        "{}",
+        dry.stdout
+    );
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(
+        r.read("hushrun.yaml"),
+        "version: 1\nrepository: github.com/acme/shop\nchecks:\n  unit: {run: \"git --version\"}\n"
+    );
+    let ci = r.read(".github/workflows/ci.yml");
+    assert!(ci.contains("hushrun run test -- go test ./..."), "{ci}");
+    git::commit_all(&r.repo, "hushrun");
+    let again = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(again.code, 0, "{}\n{}", again.stdout, again.stderr);
+    assert_eq!(git::text(&r.repo, &["status", "--porcelain"]), "");
+}
+
+// covers: C-15 (ADR 0179, ADR 0181: doctor says where a wrapped script's pre script runs before a
+// skip, and where a change to only the README runs every check, as init decides them)
+#[cfg(unix)]
+#[test]
+fn doctor_says_what_init_would_fold_and_leave_out() {
+    let (_server, fake) = Fake::start(true);
+    let package = "{\n  \"name\": \"shop\",\n  \"scripts\": {\n    \"preweb-lint\": \"node gen.js\",\n    \"web-lint\": \"hushrun run -- eslint .\"\n  }\n}\n";
+    let r = Repo::new(&[
+        ("package.json", package),
+        ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        ("README.md", "# shop\n"),
+    ]);
+    let checks = |r: &Repo| -> Vec<Value> {
+        let out = ran(r.hushrun(&fake), &["doctor", "--format", "json"]);
+        let doc: Value = serde_json::from_str(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}\n{}", out.stdout, out.stderr));
+        doc["checks"].as_array().cloned().unwrap_or_default()
+    };
+    let found = checks(&r);
+    let line = |name: &str| {
+        found
+            .iter()
+            .find(|check| check["check"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} line in {found:#?}"))
+    };
+    assert_eq!(
+        line("scripts"),
+        json!({"check": "scripts", "status": "warning", "detail": "web-lint: npm runs preweb-lint before hushrun can skip it; hushrun init folds it into the check"})
+    );
+    assert_eq!(
+        line("scopes"),
+        json!({"check": "scopes", "status": "ok", "detail": "one scope, every file: a change to only README.md runs every check; hushrun init leaves documentation out"})
+    );
+
+    // Once init has done both, doctor says neither.
+    let out = ran(r.hushrun(&fake), &["init", "--local", "--yes", "--no-run"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let after = checks(&r);
+    assert!(
+        !after
+            .iter()
+            .any(|check| check["check"] == "scripts" || check["check"] == "scopes"),
+        "{after:#?}"
+    );
 }

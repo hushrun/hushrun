@@ -288,6 +288,51 @@ or a package of the workspace named from somewhere it can't place, such as `gith
 sibling its `package.json` doesn't name, which npm and Yarn 1 let resolve, can skip on a change to
 that sibling: name it among its dependencies, as pnpm requires anyway.
 
+### Documentation in a repository of one scope
+
+A repository init keeps in one scope would run every check after a change to only its README.
+So init leaves the root's documentation that nothing names out of that scope: its Markdown,
+`.txt`, `.rst` and `.adoc` files, its licence and notice files, and `docs/`. A file stays in when
+any file git tracks names it, as `include_str!("../README.md")` does, and manifests, lockfiles,
+tool configurations and other data files always stay in. init writes it as a scope of its own and
+puts `--scope code` in each line it wraps:
+
+```yaml
+scopes:
+  code:
+    include:
+      - "**"
+    exclude:
+      - "CHANGELOG.md"
+      - "docs/**"
+```
+
+A check that reads every Markdown file, such as `dprint check` or `prettier --check .`, runs
+under a second scope, `all`, of every file, with `--scope all`. To put a file back, take it out of
+`exclude`; `hushrun init --keep-docs` leaves every file in. A test that reads every file of the
+repository is the one reader init can't see: give it `--scope all` too.
+
+A check run by hand under `--scope code` whose command reads Markdown, such as `hushrun run
+--scope code fmt -- dprint check`, doesn't skip after a change to only the README: it runs, says
+`fmt running: dprint reads Markdown, which scope code leaves out; run it with --scope all`, and
+records nothing under `code`.
+
+### A script npm runs before a check
+
+npm runs `prelint` before `lint` even when hushrun skips `lint`, so a `prelint` that generates
+files makes every skip pay for it. init moves it into the check:
+
+```json
+"lint:checked": "node gen.js && eslint .",
+"lint": "hushrun run lint -- npm run lint:checked"
+```
+
+A skip then runs neither, and a run runs both, in the same order. It does the same with a
+`postlint`, after the check's commands. It moves them only where the package manager runs them:
+npm (unless `ignore-scripts` is set), Yarn 1, Bun, and pnpm with `enable-pre-post-scripts` on,
+its default from pnpm 9; Yarn from 2 on runs none. To have one run outside the check again, put it
+back in `package.json`; `hushrun init --keep-pre-scripts` leaves them as they are.
+
 ### Code outside the repository
 
 A check can build against something beside the repository, such as a sibling checkout its

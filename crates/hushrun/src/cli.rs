@@ -142,12 +142,14 @@ pub enum Command {
     /// A check's test files, with `tests: reuse` in hushrun.yaml: turn their reuse on again.
     #[command(subcommand)]
     Tests(TestsCommand),
-    /// Say what a run of a check would do with one of its test files, and why.
+    /// Say why a check ran or would run, or what it would do with one of its test files.
     ///
-    /// For the files on disk now: whether the test file runs or is reused, and why, such as a file
-    /// it read that changed, with the files between them that hushrun saw. From what this machine
-    /// knows: the check's newest run here, its results, and one lookup of the results that count.
-    /// It changes nothing.
+    /// With the check's name alone: why it ran, or would run, on the files on disk now, from what
+    /// this machine remembers of it: the files that changed since it last passed here. With a test
+    /// file, for the files on disk now: whether the test file runs or is reused, and why, such as
+    /// a file it read that changed, with the files between them that hushrun saw. From what this
+    /// machine knows: the check's newest run here, its results, and one lookup of the results that
+    /// count. It changes nothing.
     #[command(after_long_help = WHY_HELP)]
     Why(WhyArgs),
     /// Reuse compiled Rust crates and C and C++ objects between worktrees and runs on this machine.
@@ -338,9 +340,9 @@ pub struct WhyArgs {
 
     /// The test file, from here, or from the repository's root when nothing is at that path from
     /// here; for go test, a package's directory or one of its test files. With `tests.unit: test`,
-    /// one of its tests: `TEST_FILE::TEST`.
+    /// one of its tests: `TEST_FILE::TEST`. Without it, the whole check.
     #[arg(value_name = "TEST_FILE")]
-    pub unit: String,
+    pub unit: Option<String>,
 
     /// With COMMAND, the check's scope [default: the only one].
     #[command(flatten)]
@@ -352,6 +354,10 @@ pub struct WhyArgs {
 }
 
 const WHY_HELP: &str = "Examples:
+  hushrun why test
+      test ran: only README.md changed since it last passed here. Nothing hushrun can read says
+      test reads it; a scope that leaves it out would have skipped this run: hushrun init leaves
+      documentation out
   hushrun why unit tests/test_cart.py
       tests/test_cart.py runs: it read shop/pricing.py, which changed
         tests/test_cart.py imports shop/cart.py imports shop/pricing.py
@@ -1020,6 +1026,18 @@ pub struct InitArgs {
     #[arg(long, conflicts_with_all = ["local", "pipeline_flags"])]
     pub bake: bool,
 
+    /// Leave a wrapped script's `pre` and `post` scripts as they are. Without it, init moves them
+    /// into the check (`lint:checked`), since the package manager runs them even when hushrun
+    /// skips the check.
+    #[arg(long, conflicts_with = "pipeline_flags")]
+    pub keep_pre_scripts: bool,
+
+    /// Keep the documentation in the scope its checks run under. Without it, init leaves the
+    /// root's documentation that nothing names out of a repository of one scope, so that a change
+    /// to only the README skips every check.
+    #[arg(long, conflicts_with = "pipeline_flags")]
+    pub keep_docs: bool,
+
     /// The agent clouds your team uses, comma-separated: claude-code, cursor, copilot, codex,
     /// jules, devin, devcontainer, antigravity, or none. init writes their files: hooks that send
     /// what a session passed before it ends, Copilot's setup steps, a dev container's feature, and
@@ -1607,6 +1625,25 @@ pub enum RepositoryCommand {
         /// Remember the newest checkpoint in FILE, and check the next run against it.
         #[arg(long, value_name = "FILE")]
         state: Option<PathBuf>,
+    },
+    /// Move the repository on its server from the id it holds it under to the one it has now,
+    /// after it moved or was renamed on its forge (an owner or admin of the org).
+    ///
+    /// The server holds the repository's results, events and signers under its id, such as
+    /// github.com/jdoe/shop. Once the repository moved to github.com/acme/shop, an owner or admin
+    /// runs `hushrun repository move github.com/jdoe/shop`, with the personal login `hushrun login`
+    /// saved; the old id still leads there for a while, as the answer says. `hushrun doctor` says
+    /// when this is needed, and when the server followed the move by itself.
+    Move {
+        /// The id the server holds the repository under, host/owner/name.
+        #[arg(value_name = "OLD")]
+        from: String,
+        /// The id it has now [default: this repository's: the CI provider's, else hushrun.yaml's,
+        /// else the origin remote's].
+        #[arg(value_name = "NEW")]
+        to: Option<String>,
+        #[command(flatten)]
+        target: TokenBackendArgs,
     },
     /// Show the org's plan and this period's recorded checks, against what the plan includes and
     /// its limit, with this repository's share.

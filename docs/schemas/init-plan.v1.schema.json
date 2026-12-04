@@ -11,7 +11,7 @@
     "tool": {"description": "The hushrun that made the plan, such as `hushrun 0.7.0`.", "type": "string", "pattern": "^hushrun "},
     "repository": {"description": "The repository's id, `host/owner/name`, as run results name it; null when no origin remote names it.", "type": ["string", "null"]},
     "scopes": {
-      "description": "The scopes init's checks run under: one, `default`, unless init gives each project one or hushrun.yaml declares them.",
+      "description": "The scopes init's checks run under: one, `default`, unless init gives each project one, hushrun.yaml declares them, or (ADR 0181) init leaves the documentation out of the one scope, as `code`, with `all` for the checks that read it.",
       "type": "array",
       "items": {
         "type": "object",
@@ -24,7 +24,27 @@
           "include": {"type": "array", "items": {"type": "string"}},
           "exclude": {"type": "array", "items": {"type": "string"}},
           "external": {"description": "What the project builds against outside the repository.", "type": "array", "items": {"type": "string"}},
-          "leaveOut": {"description": "(ADR 0170) For the one scope: the documentation nothing init can read names or runs, as `exclude` patterns (each of the root's Markdown files by name, and `docs/**`), which a person could leave out of it with a scope of their own in hushrun.yaml. init writes none of it: it can't see a check that reads files it doesn't name, such as a test that reads every file. The notes give the lines to use.", "type": "array", "items": {"type": "string"}}
+          "leaveOut": {"description": "(ADR 0181, amending ADR 0170) For scope `code`, which init writes in a repository of one scope: the documentation it leaves out, nothing naming it, as `exclude` patterns (each prose file at the root by name, and `docs/**`). A scope `all`, of every file, follows it when a wrapped check reads such files. The notes say how to put a file back.", "type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "preScripts": {
+      "description": "(ADR 0179) Present only when a script that runs through hushrun once init is done has a `pre` or `post` script that the repository's package manager runs (npm unless `ignore-scripts` is set, Yarn 1, Bun, and pnpm when its `enable-pre-post-scripts` is on), which it runs even when hushrun skips the check. Each says whether init moves them into the check, into a script of their own the wrapped script runs, or leaves them, and why.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["package", "script", "pre", "post", "manager", "into", "command", "runs", "why"],
+        "additionalProperties": false,
+        "properties": {
+          "package": {"description": "The package.json, from the root.", "type": "string"},
+          "script": {"description": "The wrapped script.", "type": "string"},
+          "pre": {"description": "Its `pre` script's name, such as `prelint`, when it has one.", "type": ["string", "null"]},
+          "post": {"description": "Its `post` script's name, when it has one.", "type": ["string", "null"]},
+          "manager": {"description": "The package manager that runs them.", "enum": ["npm", "pnpm", "yarn", "bun"]},
+          "into": {"description": "The script they move into, `<script>:checked`, with the wrapped script's own commands; null when they stay.", "type": ["string", "null"]},
+          "command": {"description": "That script's command: the `pre` script's, the wrapped script's, then the `post` script's, joined by ` && `; null when they stay.", "type": ["string", "null"]},
+          "runs": {"description": "What the wrapped script runs then, such as `hushrun run lint -- npm run lint:checked`; null when they stay.", "type": ["string", "null"]},
+          "why": {"description": "Why they stay, such as `--keep-pre-scripts`; null when they move.", "type": ["string", "null"]}
         }
       }
     },
