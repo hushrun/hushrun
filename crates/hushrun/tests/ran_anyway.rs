@@ -141,6 +141,7 @@ impl Repo {
     /// `hushrun` here, with no inherited configuration.
     fn hushrun(&self) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("HUSHRUN_CACHE_DIR", self.root.join("cache"))
             .env("HUSHRUN_CREDENTIALS", self.root.join("credentials.json"))

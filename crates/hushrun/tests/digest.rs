@@ -8,6 +8,7 @@ use predicates::prelude::*;
 
 fn hushrun(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("hushrun").unwrap();
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     cmd.current_dir(dir)
         .env("HUSHRUN_CACHE_DIR", cache)
         .env_remove("HUSHRUN_CONFIG")

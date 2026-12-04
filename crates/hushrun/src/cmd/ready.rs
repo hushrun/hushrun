@@ -1043,6 +1043,7 @@ fn tests_note(told: &TestsTold<'_>) -> Option<String> {
         counts: &counts,
         root,
         cwd: &root.join(&parts.cwd),
+        audit: crate::units::audit_rule(),
     })?;
     Some(crate::units::previewed_line(
         &previewed, told.label, told.here,

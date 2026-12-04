@@ -112,6 +112,7 @@ impl Repo {
     /// variable an outer Cargo or nextest set, which a Cargo it starts would read.
     fn hushrun(&self) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("HUSHRUN_CACHE_DIR", self.cache())
             .env("HUSHRUN_CREDENTIALS", self.root.join("credentials.json"))

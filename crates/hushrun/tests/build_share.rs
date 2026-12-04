@@ -145,6 +145,7 @@ impl Machine {
 
     fn hushrun(&self, fake: &FakeBuild) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").unwrap();
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         for var in CLEARED {
             cmd.env_remove(var);
         }
@@ -3149,6 +3150,7 @@ fn a_gitlab_job_stopped_by_sigterm_stops_its_command_closes_and_leaves_no_store(
     let token = fake.gitlab_token(5012);
     // As gitlab_run, but spawned, so the test can stop it mid-COMMAND.
     let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     for var in CLEARED {
         cmd.env_remove(var);
     }

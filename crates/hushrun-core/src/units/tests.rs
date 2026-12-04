@@ -616,7 +616,7 @@ fn a_failure_outranks_a_deselection_the_plan_listed() {
 
 // covers: C-34
 #[test]
-fn audits_take_two_percent_at_least_one_chosen_by_key_and_start() {
+fn the_test_rule_audits_two_percent_at_least_one_chosen_by_key_and_start() {
     assert_eq!(audit_share(0), 0);
     assert_eq!(audit_share(1), 1);
     assert_eq!(audit_share(50), 1);
@@ -630,13 +630,20 @@ fn audits_take_two_percent_at_least_one_chosen_by_key_and_start() {
             )
         })
         .collect();
-    let pick = |started: &str| audited(keys.iter().map(|(u, k)| (u.as_str(), k)), started);
+    let pick = |started: &str| {
+        audited(
+            keys.iter().map(|(u, k)| (u.as_str(), k)),
+            started,
+            Audit::AtLeastOne,
+        )
+    };
     let one = pick("2026-11-10T12:00:00.000Z");
     assert_eq!(one.len(), 3);
     // The same run picks the same; another start picks others.
     assert_eq!(one, pick("2026-11-10T12:00:00.000Z"));
     assert_ne!(one, pick("2026-11-10T12:00:00.001Z"));
-    assert!(audited([], "x").is_empty());
+    assert!(audited([], "x", Audit::AtLeastOne).is_empty());
+    assert!(audited([], "x", Audit::EachUnit).is_empty());
 }
 
 // covers: C-180
@@ -956,4 +963,74 @@ fn each_rule_that_keeps_a_result_from_a_unit_or_a_test_says_why_with_its_state()
         ..facts(true, true, false)
     };
     assert_eq!(decided(&failed, &failed_run).recorded(), Some(false));
+}
+
+// covers: C-34
+#[test]
+fn a_run_with_two_units_it_could_reuse_audits_about_two_percent_of_them() {
+    let keys = [
+        ("tests/a.py".to_string(), Digest::of(b"a")),
+        ("tests/b.py".to_string(), Digest::of(b"b")),
+    ];
+    let audited_units: usize = (0..1000)
+        .map(|n| {
+            let started = format!(
+                "2026-12-04T10:{:02}:{:02}.{:03}Z",
+                n / 600,
+                (n / 10) % 60,
+                n
+            );
+            audited(
+                keys.iter().map(|(u, k)| (u.as_str(), k)),
+                &started,
+                Audit::EachUnit,
+            )
+            .len()
+        })
+        .sum();
+    // 2,000 draws at 2%: about 40, never the 1,000 a floor of one a run would give.
+    assert!((15..=70).contains(&audited_units), "{audited_units}");
+    // Each unit's draw is its own: the same run audits the same, and a unit audited alone is
+    // audited beside others.
+    let started = "2026-12-04T10:00:00.000Z";
+    let many: Vec<(String, Digest)> = (0..500)
+        .map(|n| {
+            (
+                format!("tests/t{n}.py"),
+                Digest::of(format!("{n}").as_bytes()),
+            )
+        })
+        .collect();
+    let all = audited(
+        many.iter().map(|(u, k)| (u.as_str(), k)),
+        started,
+        Audit::EachUnit,
+    );
+    for (unit, key) in &many {
+        let alone = audited([(unit.as_str(), key)], started, Audit::EachUnit);
+        assert_eq!(alone.contains(unit), all.contains(unit), "{unit}");
+    }
+    // The test rule never stays under one.
+    assert_eq!(
+        audited(
+            keys.iter().map(|(u, k)| (u.as_str(), k)),
+            started,
+            Audit::AtLeastOne
+        )
+        .len(),
+        1
+    );
+}
+
+// covers: C-34
+#[test]
+fn only_a_debug_build_takes_the_test_rule_from_its_variable() {
+    assert_eq!(Audit::of(None), Audit::EachUnit);
+    assert_eq!(Audit::of(Some("other")), Audit::EachUnit);
+    let expected = if cfg!(debug_assertions) {
+        Audit::AtLeastOne
+    } else {
+        Audit::EachUnit
+    };
+    assert_eq!(Audit::of(Some("at-least-one")), expected);
 }

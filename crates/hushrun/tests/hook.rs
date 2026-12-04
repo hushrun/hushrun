@@ -160,6 +160,7 @@ exec sh -c "$script"
 
     fn hushrun(&self, args: &[&str]) -> Output {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         self.env(&mut cmd);
         cmd.args(args).output().expect("hushrun")
     }
@@ -1011,6 +1012,7 @@ fn a_push_of_something_else_is_left_alone() {
     let line = format!("refs/heads/main {sha} refs/heads/main {}\n", "0".repeat(40));
     let run = |url: &str| {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         for var in CLEARED {
             cmd.env_remove(var);
         }
@@ -1188,6 +1190,7 @@ fn prepare_never_fails_an_install() {
     let dir = tempfile::tempdir().expect("tempdir");
     let run = |vars: &[(&str, &str)]| {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(dir.path()).args(["hook", "install"]);
         for var in CLEARED {
             cmd.env_remove(var);
@@ -1207,6 +1210,7 @@ fn prepare_never_fails_an_install() {
     let fake = FakeResults::start();
     let r = Repo::new(&fake.url());
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     let out = cmd
         .args(["hook", "install"])
@@ -1317,6 +1321,7 @@ fn the_hooks_own_command_installs_nothing() {
     let fake = FakeResults::start();
     let r = Repo::new(&fake.url());
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     let out = cmd
         .args(["hook", "pre-push", "origin", "url"])
@@ -1339,6 +1344,7 @@ fn ci_gets_no_hook_and_a_sandbox_that_says_local_does() {
     assert_eq!(r.in_hooks(), Vec::<String>::new());
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     cmd.env("CI", "true")
         .env("HUSHRUN_PROVIDER", "local")
@@ -1492,6 +1498,7 @@ fn an_uninstall_holds_until_someone_asks_for_the_hook() {
     let run = r.hushrun(&["run", "unit", "--", "sh", "checks/test.sh"]);
     assert!(run.status.success(), "{}", stderr(&run));
     let mut prepare = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    prepare.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut prepare);
     let out = prepare
         .args(["hook", "install"])
@@ -1536,6 +1543,7 @@ fn a_package_managers_install_keeps_the_mode_someone_chose() {
     // A prepare with a flag gives it to a new hook, and leaves one that is there as it is.
     let prepare = |flag: &str| {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         r.env(&mut cmd);
         cmd.args(["hook", "install", flag])
             .env("npm_lifecycle_event", "prepare")
@@ -1595,6 +1603,7 @@ fn runs_at_the_same_moment_leave_one_whole_hook() {
     let runs: Vec<_> = (0..12)
         .map(|_| {
             let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+            cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
             r.env(&mut cmd);
             cmd.args(["ready", "--format", "json"])
                 .stdout(std::process::Stdio::null())
@@ -1706,6 +1715,7 @@ impl Repo {
     /// `hushrun run` in `dir`, as a GitHub Actions job runs it.
     fn in_job(&self, job: &str, dir: &str, args: &[&str]) -> Output {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         self.env(&mut cmd);
         cmd.current_dir(self.repo.join(dir))
             .env("CI", "true")
@@ -2759,6 +2769,7 @@ fn a_clones_older_lines_are_replaced_by_an_install_and_by_nothing_else() {
 /// `hushrun hook session-start`, with the variables of a sandbox or a person's shell.
 fn session_start(r: &Repo, vars: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     // No registry answers here: the pull fails fast instead of waiting on a real host.
     cmd.env("HUSHRUN_BUILD_LOWER", r.root.join("lower"));
@@ -2866,6 +2877,7 @@ fn hook_with_payload(
     use std::io::Write as _;
     use std::process::Stdio;
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     cmd.current_dir(dir);
     cmd.env("HUSHRUN_BUILD_LOWER", r.root.join("lower"));
@@ -3186,6 +3198,7 @@ fn hook_stop_flushes_only_once_the_agent_is_idle() {
 /// with the whole output checked against doctor's schema.
 fn doctor_checks(r: &Repo, vars: &[(&str, &str)], args: &[&str], name: &str) -> Vec<Value> {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     r.env(&mut cmd);
     cmd.args(["doctor", "--format", "json"]).args(args);
     for (var, value) in vars {

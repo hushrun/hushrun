@@ -341,15 +341,22 @@ impl PlannedTests {
     }
 }
 
+/// \[C-34, ADR 0189\] How this process's runs draw their audits: each unit on its own, unless a
+/// test of hushrun asks for its rule with `HUSHRUN_TEST_AUDIT` in a debug build.
+pub fn audit_rule() -> units::Audit {
+    units::Audit::of(std::env::var(units::TEST_AUDIT_VAR).ok().as_deref())
+}
+
 /// \[C-34\] With `unit: test`, the test files of `passed` whose tests this machine doesn't know
-/// (`tested.known`): they can't be left out test by test, so they are audited whole, 2% of them,
-/// at least one, as C-34 audits test files. \[ADR 0162\] One its adapter listed no test of has
+/// (`tested.known`): they can't be left out test by test, so they are audited whole, each drawn
+/// as C-34 draws a test file (ADR 0189). \[ADR 0162\] One its adapter listed no test of has
 /// nothing to audit.
 fn untold_audited(
     passed: &BTreeMap<String, Found>,
     keys: &BTreeMap<String, Digest>,
     tested: &PlannedTests,
     started: &str,
+    audit: units::Audit,
 ) -> BTreeSet<String> {
     units::audited(
         passed
@@ -357,6 +364,7 @@ fn untold_audited(
             .filter(|unit| !tested.known.contains_key(*unit))
             .filter_map(|unit| Some((unit.as_str(), keys.get(unit)?))),
         started,
+        audit,
     )
 }
 
@@ -381,6 +389,8 @@ struct TestsAt<'a> {
     store: &'a dyn UnitResults,
     counts: &'a dyn Fn(&RunResult) -> bool,
     started: &'a str,
+    /// \[C-34\] How the audit draws.
+    audit: units::Audit,
 }
 
 /// \[C-39\] More tests than a check reuses one by one.
@@ -463,7 +473,7 @@ fn mapped_lists(
 /// \[C-39, ADR 0080\] The second tier of a plan (RFC 0004 §3.3): for each test file the first tier
 /// didn't reuse whole whose lists are known, each of its tests this machine saw run (not one that
 /// wasn't followed then) and \[C-41\] each a hint holds, keyed by its lists with its id; the one
-/// rule decides; and 2% of those that may be reused, at least one, run anyway. A lookup that fails
+/// rule decides; and each that may be reused runs anyway when its draw falls under 2%. A lookup that fails
 /// reuses no test: they run. `Err` past [`MOST_TESTS`] tests.
 fn plan_tests(at: &TestsAt<'_>) -> Result<PlannedTests, TooMany> {
     let mut asked_of: BTreeMap<&String, BTreeMap<String, Vec<shared::TestList>>> = BTreeMap::new();
@@ -522,8 +532,8 @@ fn plan_tests(at: &TestsAt<'_>) -> Result<PlannedTests, TooMany> {
                 .map(move |(id, lists)| (unit.clone(), id, lists))
         });
     let passed = tests_that_passed(at.keyer, asked, at.store, at.counts).unwrap_or_default();
-    // \[C-34\] 2% of every test the plan could leave out, in test files reused whole or not, at
-    // least one, chosen as C-39 chooses: an audit costs 2% of the tests, whatever a file's size.
+    // \[C-34, ADR 0189\] Each test the plan could leave out, in test files reused whole or not, is
+    // drawn on its own at 2%: an audit costs 2% of the tests, whatever a file's size.
     let audited = units::audited(
         passed
             .iter()
@@ -534,6 +544,7 @@ fn plan_tests(at: &TestsAt<'_>) -> Result<PlannedTests, TooMany> {
                     .map(|(name, (_, _, key))| (name.as_str(), key)),
             ),
         at.started,
+        at.audit,
     );
     // A test file reused whole of which a test is audited is left out test by test instead.
     let audited_files: BTreeSet<&String> = whole_keys
@@ -1160,6 +1171,7 @@ impl Observer {
         let file_audited = units::audited(
             passed.keys().map(|unit| (unit.as_str(), &keys[unit])),
             &started,
+            input.audit,
         );
         let mut audited = match self.unit {
             Unit::File => file_audited.clone(),
@@ -1218,6 +1230,7 @@ impl Observer {
                     store: input.store,
                     counts: input.counts,
                     started: &started,
+                    audit: input.audit,
                 }) {
                     Ok(tested) => {
                         // \[C-34\] A test file one of whose tests the audit runs isn't reused
@@ -1225,7 +1238,7 @@ impl Observer {
                         // machine doesn't know (told without them, a hint without them) can't
                         // be: those are audited whole, as test files are.
                         let partly = tested.audited_whole();
-                        audited = untold_audited(&passed, &keys, &tested, &started);
+                        audited = untold_audited(&passed, &keys, &tested, &started, input.audit);
                         reuse.retain(|unit| !partly.contains(unit) && !audited.contains(unit));
                         tested
                     }
@@ -1876,6 +1889,8 @@ pub struct Preview<'a> {
     pub counts: &'a dyn Fn(&RunResult) -> bool,
     pub root: &'a Path,
     pub cwd: &'a Path,
+    /// \[C-34, ADR 0189\] How a run's audit would draw.
+    pub audit: units::Audit,
 }
 
 /// \[C-22\] What a run's plan would come to, as far as `hushrun ready` can tell.
@@ -1955,14 +1970,20 @@ pub fn preview(p: &Preview<'_>) -> Option<Previewed> {
             keys.insert(test_file.clone(), key);
         }
     }
-    let audited = units::audit_share(passed.len());
+    // \[C-34, C-39, C-22\] Which test files and tests an audit runs depends on the run's start:
+    // this one's is now.
+    let started = Time::from_timestamp(jiff::Timestamp::now()).to_string();
+    let audited = units::audited(
+        passed.keys().map(|unit| (unit.as_str(), &keys[unit])),
+        &started,
+        p.audit,
+    )
+    .len();
     let reused = passed.len() - audited;
     // \[C-39, C-22\] With tests as the unit, the second tier as a run's plan makes it, counted
-    // as its line counts it. Which test files and tests an audit runs depends on the run's start:
-    // this one's is now.
+    // as its line counts it.
     let tests = (unit == Unit::Test)
         .then(|| {
-            let started = Time::from_timestamp(jiff::Timestamp::now()).to_string();
             let fetched = asker
                 .as_ref()
                 .map(|asker| asker.fetched.borrow().clone())
@@ -1981,12 +2002,13 @@ pub fn preview(p: &Preview<'_>) -> Option<Previewed> {
                 store: p.store,
                 counts: p.counts,
                 started: &started,
+                audit: p.audit,
             })
             .ok()?;
             // \[C-34\] As a run's plan: a test file one of whose tests is audited isn't reused
             // whole.
             let partly = tested.audited_whole();
-            let untold = untold_audited(&passed, &keys, &tested, &started);
+            let untold = untold_audited(&passed, &keys, &tested, &started, p.audit);
             let reuse: BTreeSet<String> = passed
                 .keys()
                 .filter(|unit| !partly.contains(*unit) && !untold.contains(*unit))
@@ -2270,6 +2292,9 @@ pub struct PlanInput<'a> {
     pub cwd: &'a Path,
     /// The run's start, RFC 3339: with each key, what chooses the audited.
     pub started: &'a str,
+    /// \[C-34, ADR 0189\] How the audit draws: [`units::Audit::EachUnit`] but in hushrun's own
+    /// tests.
+    pub audit: units::Audit,
 }
 
 /// What a run knows when COMMAND has ended, for [`Session::finish`].

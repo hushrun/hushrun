@@ -167,6 +167,7 @@ impl Machine {
 
     fn hushrun(&self, fake: &FakeBuild) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         for var in CLEARED {
             cmd.env_remove(var);
         }

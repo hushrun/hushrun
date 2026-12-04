@@ -168,6 +168,7 @@ impl World {
     fn run(&self, name: &str, command: &[&str], path: &[PathBuf]) -> Output {
         let repo = self.repo(name);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         for var in CLEARED {
             cmd.env_remove(var);
         }
@@ -326,6 +327,7 @@ fn make_started_by_a_script_and_by_make_reaches_the_launcher_and_a_makefiles_of_
     });
     let mine = w.repo("a").join("mine.mk");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+    cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
     for var in CLEARED {
         cmd.env_remove(var);
     }

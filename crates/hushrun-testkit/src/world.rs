@@ -382,6 +382,7 @@ impl World {
     /// go out without timestamps (`HUSHRUN_TSA=none`): tests never reach Sigstore.
     pub fn hushrun(&self) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("HUSHRUN_CACHE_DIR", &self.cache)
             // An empty Docker configuration: tests never run the user's credential helpers.

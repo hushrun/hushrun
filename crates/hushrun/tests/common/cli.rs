@@ -25,6 +25,7 @@ pub trait Cli {
 impl Cli for Repo {
     fn hushrun(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         self.configure(&mut cmd);
         cmd.env("HUSHRUN_CREDENTIALS", self.root.join("credentials.json"))
             .env("HUSHRUN_HOST", "http://127.0.0.1:9")

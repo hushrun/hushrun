@@ -106,6 +106,7 @@ impl Repo {
 
     fn hushrun(&self, args: &[&str]) -> (i32, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("HUSHRUN_CACHE_DIR", self.root.join("cache"))
             .env("HUSHRUN_CREDENTIALS", self.root.join("credentials.json"))

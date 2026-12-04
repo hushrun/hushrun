@@ -283,6 +283,8 @@ impl<'r> Run<'r> {
             root: &self.repo.repo,
             cwd: &self.repo.repo,
             started: &self.started_text,
+            // \[C-34\] The draw these tests count on: 2%, at least one.
+            audit: hushrun_core::units::Audit::AtLeastOne,
         })
     }
 

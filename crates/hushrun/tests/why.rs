@@ -112,6 +112,7 @@ impl Repo {
     /// `hushrun` with `args`, started in `folder` of the repository.
     fn run_in(&self, folder: &str, args: &[&str]) -> Ran {
         let mut cmd = assert_cmd::Command::cargo_bin("hushrun").expect("binary");
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(self.repo.join(folder))
             .env("HUSHRUN_CACHE_DIR", &self.cache)
             .env("HUSHRUN_CREDENTIALS", self.root.join("credentials.json"))

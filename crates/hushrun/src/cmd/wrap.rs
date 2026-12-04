@@ -2389,6 +2389,7 @@ fn plan_units(
         root: &code.root,
         cwd: dir,
         started: &started,
+        audit: units::audit_rule(),
     };
     Some(session.plan(&input))
 }

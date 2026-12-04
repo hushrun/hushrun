@@ -133,6 +133,7 @@ impl Project {
 
     fn run(&self, args: &[&str]) -> Ran {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         cmd.current_dir(&self.repo)
             .env("PATH", &self.path)
             .env("HUSHRUN_CACHE_DIR", &self.cache)
