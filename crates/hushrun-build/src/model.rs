@@ -574,6 +574,13 @@ pub enum RootName {
     /// \[ADR 0095\] The rustup home (`RUSTUP_HOME`, else `~/.rustup`): a root only of
     /// [`crate::roots::Roots::of_checkout`].
     RustupHome,
+    /// \[ADR 0192\] Cargo's output folder for the profile (`target/debug`): the folder that holds
+    /// the compile's first `-L dependency=` folder when that one is named `deps`. Cargo hands it
+    /// to the loader in `LD_LIBRARY_PATH` (or `DYLD_FALLBACK_LIBRARY_PATH`) when it runs a test,
+    /// and a cargo that test starts passes it on to every compile, a registry crate's among them,
+    /// whose working directory is its package's folder and so holds no checkout. Last, so that the
+    /// order of the names before it, which tied keys sort by, stays as it was.
+    Profile,
 }
 
 impl RootName {
@@ -586,7 +593,7 @@ impl RootName {
 
     /// The name as records and placeholders write it: `workspace`, `package`, `script-out`,
     /// `out-dir`, `deps-<i>`, `native-<i>`, `target-dir`, `build-target-dir`, `target-tmpdir`,
-    /// `bin-exe-<i>`, `cargo-home`, `toolchain`, `home`, `rustup-home`. Stable.
+    /// `bin-exe-<i>`, `cargo-home`, `toolchain`, `home`, `rustup-home`, `profile-dir`. Stable.
     pub fn as_string(self) -> String {
         match self {
             RootName::Workspace => "workspace".to_string(),
@@ -603,6 +610,7 @@ impl RootName {
             RootName::Toolchain => "toolchain".to_string(),
             RootName::Home => "home".to_string(),
             RootName::RustupHome => "rustup-home".to_string(),
+            RootName::Profile => "profile-dir".to_string(),
         }
     }
 
@@ -621,6 +629,7 @@ impl RootName {
             "toolchain" => Some(RootName::Toolchain),
             "home" => Some(RootName::Home),
             "rustup-home" => Some(RootName::RustupHome),
+            "profile-dir" => Some(RootName::Profile),
             _ => {
                 let (make, digits): (fn(u16) -> Option<RootName>, &str) =
                     if let Some(digits) = text.strip_prefix("deps-") {
@@ -828,6 +837,7 @@ mod tests {
             RootName::BinExe(3),
             RootName::CargoHome,
             RootName::Toolchain,
+            RootName::Profile,
         ] {
             assert_eq!(RootName::parse(&name.as_string()), Some(name));
             assert_eq!(serde_name(&name), name.as_string());
