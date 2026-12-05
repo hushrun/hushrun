@@ -40,7 +40,7 @@ compile once more with the variable changed and compare the bytes.
 2. **The verdict.** The same bytes in every output: the values are in the outputs by
    coincidence, and `unkeyed-value` doesn't hold. Other bytes, or a second compile that fails or
    can't be made: it holds, exactly as before. The block records the verdict
-   (`portable::ValueProof`, one enum: `not-tried`, `same`, `differed`) in its description beside
+   (`portable::ValueProof`, one enum: `not-tried`, `same`, `differed`, `through-extern`) in its description beside
    the variables' names (`"variables": ["SHELL"], "proof": "same"`); a value is never written.
    `portable::portable` is still the one function that decides, from the verdict.
 3. **When.** Only where the proof could change where the block goes (`portable::worth_proving`,
@@ -54,6 +54,15 @@ compile once more with the variable changed and compare the bytes.
    - with the values proved coincidental the block would be portable, or bound only to folders
      its keys hold (`bound_only`, which may leave from CI). A block that stays for another reason
      (a read outside every root, an unknown link environment) stays whatever the proof says.
+   - no library or proc macro the block was built against (`--extern`) holds one of the values
+     while it may not leave its machine itself (it isn't named portably; its record is read, and
+     its file searched only then). The value may have come in through it: a program that prints
+     a constant of a library whose proc macro read `GREETING` holds the value, but its own compile
+     reads nothing of `GREETING`, so a second compile of it gives the same bytes on Linux. Its key
+     names the library by its bytes, so no machine with another value reuses it, but the value
+     would leave the machine inside it, which is what keeps the library here. Such a block stays,
+     with the verdict `through-extern`, and costs no compile. An extern that may leave (its own
+     values proved coincidental) lets its dependents be proved as any block is.
 4. **How often: once per block.** A compile whose block the store already holds with the same key
    (an audit's, B-16) takes the verdict recorded with it when it was made for exactly these
    variables (`ValueProof::stored`). The key looked up holds the block's folders as the verdict
@@ -87,6 +96,13 @@ compile once more with the variable changed and compare the bytes.
   that builds it fresh, since its block never goes up for the next one to download. That is the
   case B-24 exists for, and rare; its verdict is kept with the block here.
 - Descriptions gain `proof`, additive: a record from before reads as `not-tried`.
+
+- **Found on Linux CI.** `build_share`'s greeting fixture (a proc macro reads `GREETING` without
+  saying; `app` holds the value, the program `show` prints it) released `show` on Linux: its
+  second compile, which only links `app`, gave the same bytes (`"proof":"same"`), and it went up
+  with the value inside. On macOS a program's second link, into the scratch folder, gives other
+  bytes whatever the value, so its proof differed there and hid it. The extern rule above holds
+  both back on both systems, and a flow test without a linker (`flow_tests`) covers it.
 
 ## Alternatives considered
 

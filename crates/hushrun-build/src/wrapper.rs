@@ -2184,6 +2184,9 @@ impl Call<'_> {
                 .and_then(|d| ValueProof::stored(&d.portability, &if_same.variables));
             match stored {
                 Some(verdict) => verdict,
+                None if self.through_an_extern(cx.seal.as_ref(), &unkeyed) => {
+                    ValueProof::ThroughExtern
+                }
                 None => {
                     let names = self.holding(&unkeyed, &tracked);
                     match self.prove(roots, Change::Valued(&names), &outputs) {
@@ -2348,6 +2351,35 @@ impl Call<'_> {
             })
             .map(str::to_string)
             .collect()
+    }
+
+    /// Whether a library or proc macro this compile was handed (`--extern`) that isn't named
+    /// portably holds one of `found`'s values (B-24, ADR 0203): its own block stays on this
+    /// machine, or its record says nothing, and the value may have come in through it, which a
+    /// second compile of this block can't tell from a coincidence. A file that can't be read
+    /// counts as holding it. Only those externs are read, each once, in chunks.
+    fn through_an_extern(&self, seal: Option<&sidecar::Seal>, found: &[String]) -> bool {
+        let mut values: Vec<Vec<u8>> = found
+            .iter()
+            .filter_map(|name| self.env.get(name))
+            .map(|value| value.as_encoded_bytes().to_vec())
+            .filter(|value| !value.is_empty())
+            .collect();
+        values.sort();
+        values.dedup();
+        if values.is_empty() {
+            return false;
+        }
+        let needles = crate::scan::Needles::new(values);
+        let inv = self.invocation;
+        inv.externs()
+            .iter()
+            .filter_map(|ext| ext.path.as_deref())
+            .map(|path| Path::new(inv.cwd()).join(path))
+            .any(|path| {
+                let portable = sidecar::lookup(&path, seal).is_ok_and(|known| known.portable);
+                !portable && needles.in_file(&path).map_or(true, |hit| hit.is_some())
+            })
     }
 
     /// B-10's proof, and B-24's of values no key holds (ADR 0203): the compile once more into a

@@ -5817,6 +5817,52 @@ fn a_value_by_chance_is_proved_only_where_the_block_could_leave() {
 
 // covers: B-24
 #[test]
+fn a_value_a_dependency_holds_and_may_not_take_away_is_never_proved_in_its_dependents() {
+    // ADR 0203: `a` writes `SHELL`'s value into its bytes, as a proc macro that reads it while it
+    // expands does, and stays here. `b`, built against it, holds the value too (a constant of
+    // `a`'s inlined), though its own compile reads nothing of `SHELL`: a second compile of `b`
+    // with another value gives the same bytes, and the value would leave the machine inside `b`.
+    // Where `a` holds it by coincidence and may leave, `b` is proved as any block is.
+    for (leak, b_leaves) in [(Some("SHELL"), false), (None, true)] {
+        let shell = [("SHELL", "/bin/bash")];
+        let (w, a, relay, ws) = with_value_by_chance(&shell, "/bin/bash", leak, Sharing::Uploads);
+        let a = a.entry.unwrap().portable.unwrap();
+        assert_eq!(a.portable, leak.is_none(), "{leak:?}: {a:?}");
+        fs::create_dir_all(ws.join("b/src")).unwrap();
+        fs::write(
+            ws.join("b/src/lib.rs"),
+            "pub const SHELL: &str = \"/bin/bash\";\n",
+        )
+        .unwrap();
+        settle();
+        let ext = format!("a={}", w.rlib(&ws, "a").display());
+        let stand_in = relay.clone();
+        let r = w.call_with(&ws, "b", &["--extern", &ext], move |fake| {
+            from_a_registry(fake);
+            fake.vars.insert("SHELL".into(), "/bin/bash".into());
+            fake.relay = Some(stand_in);
+        });
+        assert_eq!(r.outcome(), STORED, "{}", r.stderr);
+        let b = r.entry.unwrap().portable.unwrap();
+        assert_eq!(b.portable, b_leaves, "{leak:?}: {b:?}");
+        assert_eq!(b.variables, ["SHELL"], "{leak:?}");
+        // Only a proof that could let it go costs a compile.
+        assert_eq!(
+            r.seen.compiles.len(),
+            if b_leaves { 2 } else { 1 },
+            "{leak:?}"
+        );
+        let proof = if b_leaves {
+            crate::portable::ValueProof::Same
+        } else {
+            crate::portable::ValueProof::ThroughExtern
+        };
+        assert_eq!(b.proof, proof, "{leak:?}");
+    }
+}
+
+// covers: B-24
+#[test]
 fn a_value_by_chance_is_proved_once_per_block() {
     for leak in [None, Some("SHELL")] {
         let shell = [("SHELL", "/bin/bash")];
