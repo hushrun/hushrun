@@ -4799,8 +4799,14 @@ fn a_macros_debug_map_names_the_standard_library_from_its_folder_in_a_run_that_s
         ] {
             assert!(!portable.reasons.contains(&reason), "{portable:?}");
         }
-        // The map stays, and names the standard library from the dependency folder.
-        let dylib = fs::read(ws.join("target/debug/deps/liba-xa.dylib")).unwrap();
+        // The map stays, and names the standard library from the dependency folder. The fake
+        // rustc reports an Apple host on every machine, so this path runs everywhere, but it
+        // writes the proc macro under this machine's library extension (`.so` on Linux).
+        let dylib = ws.join(format!(
+            "target/debug/deps/liba-xa.{}",
+            std::env::consts::DLL_EXTENSION
+        ));
+        let dylib = fs::read(dylib).unwrap();
         let dylib = String::from_utf8_lossy(&dylib);
         assert!(dylib.contains("N_OSO .hushrun/sysroot-"), "{dylib}");
         steps.push(built.entry.unwrap().step);
