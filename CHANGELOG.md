@@ -39,6 +39,18 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Fixed
 
+- **The build store no longer fills the disk** ([ADR 0205](docs/adr/0205-the-store-stays-under-a-cap-and-gives-free-space-back.md),
+  B-245, B-14, B-21, B-22): the local store kept every block for 15 days whatever its size, and
+  reached 131.8 GB in a day on a 926 GiB Mac, which filled the disk twice. It now stays under a
+  cap, a tenth of its disk unless `max_gb` in `build.json` or `HUSHRUN_BUILD_MAX_GB` says
+  otherwise (0: none), and gives space back when the disk has less than twice `min_free_gb` free
+  (20 GB unless set) until three times is free. The blocks used least recently go first; never
+  one used in the last 10 minutes, one waiting to go up while anything else can, or one a build is
+  reading, which now holds it with a shared lock (B-14's expiry passes it over too). A trim runs
+  after each run and before a block is stored, at most every 10 minutes, every minute while space
+  is short. `hushrun build status` names the cap beside the size, and a run that removed blocks
+  says once how many and why. A CI job's store has no cap: it goes with the job.
+
 - **A large run's record is no longer delayed by the requests before COMMAND** ([ADR 0204](docs/adr/0204-a-runs-record-has-a-budget-of-its-own.md),
   L-4): `hushrun run` had one 10 s budget for all of its requests, so a test run that planned its
   reuse (the units lookup of about 3,950 keys, the hints) left its record, minutes later, about

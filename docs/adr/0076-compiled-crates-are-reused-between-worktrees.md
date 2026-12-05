@@ -3,6 +3,8 @@
 - **Status:** accepted
 - **Amended by:** [0092](0092-programs-follow-sharing.md): programs are movable only in a run
   that shares, and tied otherwise (decision 11's default)
+- **Amended by:** [0205](0205-the-store-stays-under-a-cap-and-gives-free-space-back.md): the
+  store stays under a cap and gives free space back (decision 9's "no size limit")
 - **Date:** 2026-11-11
 - **Rules:** B-1 to B-23
 

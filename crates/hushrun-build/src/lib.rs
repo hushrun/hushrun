@@ -7,8 +7,9 @@
 //! (rustc ran exactly as asked, with the reason).
 //!
 //! A **block** is what one compiler call produced: one crate built one way. Its key commits to
-//! everything the compiler read. Blocks live in one store per machine and a block not used for
-//! 15 days is deleted.
+//! everything the compiler read. Blocks live in one store per machine; a block not used for
+//! 15 days is deleted, and the store stays under its cap and gives free space back, the least
+//! recently used blocks first ([`trim`]).
 //!
 //! # Rules every module keeps
 //!
@@ -90,6 +91,7 @@ pub mod share;
 pub mod sidecar;
 pub mod store;
 pub mod sweep;
+pub mod trim;
 pub mod tsc;
 pub mod unit;
 pub mod wrapper;

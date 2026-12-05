@@ -542,7 +542,9 @@ runs left (B-63) once older than `keep_days`, never a mark that a baked store wa
 store with another manifest is another store, so a mark names one store for good, and a replaced
 store must not turn current again with time), and never touches a baked store read underneath
 (B-64). The stamp of the sweep is
-written before anything is deleted. There is no limit on the store's size.
+written before anything is deleted. A block someone holds (B-245) is passed over, and goes at the
+next sweep once let go. Age is not the store's only bound: B-245 caps its size and gives free
+space back.
 
 **B-15 Suspension.** A first key is `ok` or `suspended`. It is suspended when an audit disagrees
 (B-16) or when a dependent fails to load a reused block (rustc's errors E0460, E0461, E0462,
@@ -908,7 +910,7 @@ counts nowhere: those are cargo's probes and the ones a build script runs.
 
 **B-21 Settings.** One file per user, `build.json` beside the credentials, written whole under a
 lock: `mode`, `keep_days`, `never_store` (package names), `env` (extra variable names),
-`min_free_gb` and `programs`. `mode` is in the file only once someone chose it (`hushrun build
+`min_free_gb`, `max_gb` (B-245) and `programs`. `mode` is in the file only once someone chose it (`hushrun build
 on|observe|off`, or a file written by hand): a save of another setting keeps the mode the file
 had, and writes none where it had none, so that a file never says `off` where nobody chose it
 (B-25 reads a written `off` in a sandbox). A file with no `mode` is `off` on a person's
@@ -926,11 +928,12 @@ refuse a value or a version they don't know. Any other value makes the file inva
 session carries what the file said when `hushrun run` began, written the same way, so every
 compile of a run sees one value; in CI and in a sandbox, where no person's settings are read
 (B-25, B-31), `programs` is not chosen. `hushrun build status` shows the mode, the store's folder, how long blocks are kept,
-`programs`, the share setting and what sharing does here and why (B-33), the store's size and
+the store's bound (B-245), `programs`, the share setting and what sharing does here and why (B-33), the store's size and
 its blocks by age and by repository; in CI, one more line of what `hushrun run NAME -- COMMAND`
 does in the job and why, from B-25's one function and no person's settings (reuse in the job's
 own store when the org shares, reading only with an agent token outside GitHub Actions, or
-nothing, with the reason: no backend, no ID token). `hushrun build clean` empties the store. `share` (B-33) is
+nothing, with the reason: no backend, no ID token). The size line names the cap beside the size.
+`hushrun build clean` empties the store. `share` (B-33) is
 `on` (unless set), `observe` or `off`; `hushrun build share on|observe|off` saves it, and
 `HUSHRUN_BUILD_SHARE` sets it for one command.
 
@@ -938,7 +941,45 @@ nothing, with the reason: no backend, no ID token). `hushrun build clean` emptie
 (10 unless set; 0 turns the rule off). The outcome is `built, not stored`, and the run's line
 says so once. The same floor holds for what sharing writes: no download starts while free space,
 less the pack and four times its size for what it unpacks to, would fall below it (B-30), and no
-block is packed for upload below it (B-29).
+block is packed for upload below it (B-29). Before the floor is checked, the store gives space
+back when a trim is due (B-245).
+
+**B-245 The store's bound.** [ADR 0205] The store stays under a cap, and gives free space back
+before the floor stops new blocks:
+
+- *The cap.* `max_gb` in the settings, in gigabytes of 10^9 bytes as `hushrun build status`
+  counts; unset, a tenth of the size of the store's volume (99 GB on a 926 GiB disk, 25 GB on a
+  256 GB one); 0, none. `HUSHRUN_BUILD_MAX_GB` sets it for one command, 0 too; a value that isn't
+  a whole number is an error naming it. The file holds `max_gb` only once someone wrote it: every
+  hushrun up to 0.25.1 refuses a field it doesn't know. A store that goes with its job or its bake
+  (CI, B-31; a bake's own, B-72) has none. The size is the blocks' files' apparent size, as
+  `hushrun build status` adds it up (`trim::Bound::cap_bytes` is the one definition).
+- *The trim.* When the store is over its cap, or its volume has less than twice `min_free_gb`
+  free, the blocks used least recently are evicted (renamed into `trash/` and deleted there, as
+  B-14 expires them) until the store is at nine tenths of the cap and the volume has three times
+  `min_free_gb` free. A block waiting to go up (B-29: a marker waiting or claimed) goes after
+  every other. Never evicted: a block used in the last 10 minutes, which a build still running may
+  read again, and a block someone holds. For free space the trim evicts at most twice the
+  shortfall in apparent size and measures the volume as it goes: a block whose files are clones of
+  outputs a target folder still holds gives nothing back until those go.
+- *Holding.* A reader of a block (a reuse, an audit, a pack, a second opinion: whoever looks it
+  up) holds it, from before its record is read until it lets the block go: a shared lock on
+  `use.lock` in the block's folder. An eviction, B-14's or the trim's, takes that lock alone,
+  without waiting, before it moves the block, and passes over one that is held; so a block never
+  vanishes under its reader, and a lookup that waited for an eviction finds no block and
+  compiles. Where the lock can't be taken (a store this user can't write, a file system without
+  locks) the block is as safe as its last use makes it.
+- *When.* A trim is due 10 minutes after the last one began, or one minute after it while free
+  space is under twice the floor; it runs after every run, beside B-14's sweep, and before a block
+  a compile made is stored, of any kind, where until it is due it costs a stamp's read and the `statvfs`
+  the floor already makes. The stamp, `trimmed` at the store's root, is written whole before
+  anything is evicted, under `trim.lock`, which one process holds at a time: another that finds
+  it held goes on without trimming. A trim reads every block's record once (about 0.3 s for
+  9,447 blocks on this Mac, 2.2 s with nothing cached).
+- *What it says.* The run says, once, after its summary, how many blocks and bytes its trims
+  removed, its compiles' and its own, and why: `build: 1204 blocks (31 GB) used least recently
+  were removed from the store, to keep it under 99 GB` or `…, because the disk had less than
+  20 GB free`. Nothing when none was.
 
 **B-23 What cargo can't see.** Cargo decides whether to call rustc by dates and by the files
 rustc listed last time, so some changes never reach the wrapper: a file added to a folder a macro

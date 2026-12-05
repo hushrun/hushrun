@@ -105,16 +105,27 @@ pub fn force(store: &Store, now: SystemTime, keep_days: u32) -> SweepReport {
 
 /// When the store was last swept, if it says.
 fn read_stamp(store: &Store) -> Option<SystemTime> {
-    let text = std::fs::read_to_string(store.root().join(SWEPT)).ok()?;
+    read_stamp_named(store, SWEPT)
+}
+
+fn write_stamp(store: &Store, now: SystemTime) -> io::Result<()> {
+    write_stamp_named(store, SWEPT, now)
+}
+
+/// The time in the stamp `name` at the store's root, if it says: `<secs>.<nanos>` since the
+/// Unix epoch. The sweep's and the trim's (B-245).
+pub(crate) fn read_stamp_named(store: &Store, name: &str) -> Option<SystemTime> {
+    let text = std::fs::read_to_string(store.root().join(name)).ok()?;
     let (secs, nanos) = text.trim().split_once('.')?;
     let since = Duration::new(secs.parse().ok()?, nanos.parse().ok()?);
     UNIX_EPOCH.checked_add(since)
 }
 
-fn write_stamp(store: &Store, now: SystemTime) -> io::Result<()> {
+/// Writes `now` whole into the stamp `name` at the store's root.
+pub(crate) fn write_stamp_named(store: &Store, name: &str, now: SystemTime) -> io::Result<()> {
     let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let text = format!("{}.{:09}\n", since.as_secs(), since.subsec_nanos());
-    store.write_whole(&store.root().join(SWEPT), text.as_bytes(), None, true)
+    store.write_whole(&store.root().join(name), text.as_bytes(), None, true)
 }
 
 #[cfg(test)]
@@ -242,6 +253,28 @@ mod tests {
             assert!(kept.exists(), "{}", kept.display());
         }
         assert_eq!(fs::read_dir(w.path(TRASH)).unwrap().count(), 0);
+    }
+
+    // covers: B-14, B-245
+    #[test]
+    fn a_block_being_read_is_not_expired_under_its_reader() {
+        let w = world();
+        w.publish(1, day(0));
+        w.publish(2, day(0));
+        // A reuse found block 1 and copies its files; it dates the use once they are in place.
+        let reading = w.store.block(&key(1)).unwrap().unwrap();
+        let report = sweep(&w.store, day(16), KEEP);
+        assert_eq!(report.blocks, 1, "{report:?}");
+        assert!(w.has(1));
+        assert!(!w.has(2));
+        assert_eq!(
+            fs::read(&reading.files[0].path).unwrap(),
+            1u32.to_le_bytes()
+        );
+        // Let go and still unused: the next day's sweep takes it.
+        drop(reading);
+        assert_eq!(sweep(&w.store, day(17), KEEP).blocks, 1);
+        assert!(!w.has(1));
     }
 
     // covers: B-14

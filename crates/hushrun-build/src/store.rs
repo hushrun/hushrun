@@ -11,15 +11,17 @@
 //! | gone    | none                        |
 //!
 //! A stored block's folder holds `block.json` (its description and each file's name, size and
-//! SHA-256), `files/<name>` (read-only) and `used`, whose modification time is the block's last
-//! use (B-14). A name is one file name, or a path of plain parts inside the block for a file of a
+//! SHA-256), `files/<name>` (read-only), `used`, whose modification time is the block's last
+//! use (B-14), and `use.lock`, which a reader holds shared while it reads the block and a sweep
+//! or a trim takes alone before moving it (B-245). A name is one file name, or a path of plain parts inside the block for a file of a
 //! folder the block carries (a program's debug bundle, `<program>.dSYM/Contents/...`). Per first key, `steps/<2 hex>/<key hex>/` holds `hints/<SHA-256 of the hint>`,
 //! one file per distinct hint dated by its last refresh (B-7), and `suspended`, whose presence
 //! is the suspension (B-15). Small files are written whole: a temporary file under `tmp/`, then
 //! a rename.
 //!
-//! Many processes use one store at once with no lock. Each move is one rename, and every step
-//! tolerates another process doing the same thing at the same time: a file already gone is fine.
+//! Many processes use one store at once with no store-wide lock. Each move is one rename, and
+//! every step tolerates another process doing the same thing at the same time: a file already
+//! gone is fine. The one lock a reader takes is its block's `use.lock`, shared ([`Hold`]).
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
@@ -27,6 +29,7 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hushrun_core::Digest;
@@ -47,6 +50,8 @@ pub(crate) const TMP: &str = "tmp";
 pub(crate) const TRASH: &str = "trash";
 const BLOCK_JSON: &str = "block.json";
 const USED: &str = "used";
+/// The lock a reader of a block holds shared and an eviction takes alone (B-245).
+const USE_LOCK: &str = "use.lock";
 const FILES: &str = "files";
 const HINTS: &str = "hints";
 const SUSPENDED: &str = "suspended";
@@ -122,7 +127,8 @@ pub enum Published {
     AlreadyThere,
 }
 
-/// A stored block, as [`Store::block`] found it: complete when it was read.
+/// A stored block, as [`Store::block`] found it: complete when it was read. As long as it
+/// lives, it holds the block ([`Hold`]): no sweep or trim moves it meanwhile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     /// The key it is stored under.
@@ -131,6 +137,82 @@ pub struct Block {
     pub description: serde_json::Value,
     /// Its files, in the order they were published.
     pub files: Vec<BlockFile>,
+    hold: Hold,
+}
+
+impl Block {
+    /// Its hold, for a caller that keeps the files' paths after the block itself is gone.
+    pub fn hold(&self) -> Hold {
+        self.hold.clone()
+    }
+}
+
+/// A reader's hold on a stored block (B-245): a shared lock on the block's `use.lock`, taken
+/// before its record is read and let go when the last clone is dropped. An eviction (the
+/// sweep's expiry, the trim) takes that lock alone and without waiting, so it passes over a block
+/// someone holds: a block being read never vanishes under its reader. Where the lock can't be
+/// taken (a store this user can't write, a file system without locks) the hold is empty, and the
+/// block is as safe as its last use makes it.
+#[derive(Clone, Default)]
+pub struct Hold(Option<Arc<File>>);
+
+impl Hold {
+    /// Whether it holds the lock.
+    pub fn is_held(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl PartialEq for Hold {
+    /// Two blocks are equal by what they hold, not by who holds them.
+    fn eq(&self, _: &Hold) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.is_held() {
+            "Hold(held)"
+        } else {
+            "Hold(none)"
+        })
+    }
+}
+
+/// What [`Store::evict_if`] did with a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Evicted {
+    /// Renamed into `trash/` and deleted there.
+    Gone,
+    /// Someone holds it ([`Hold`]): left where it is.
+    Held,
+    /// Its last use says to keep it, now or once moved (a use meanwhile): it stays.
+    Kept,
+    /// It was gone already.
+    Missing,
+}
+
+/// The store's volume, in bytes (B-22, B-245).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// What this user may still write.
+    pub free: u64,
+    /// The volume's size.
+    pub total: u64,
+}
+
+/// One stored block as the trim weighs it (B-245): its folder, its size and its last use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// Its key.
+    pub key: Digest,
+    /// Its folder.
+    pub dir: PathBuf,
+    /// Its files' apparent size, as its record says.
+    pub bytes: u64,
+    /// Its last use; `None` when it has no record of one.
+    pub last_use: Option<SystemTime>,
 }
 
 /// One file of a stored block.
@@ -311,6 +393,16 @@ impl Store {
     fn lookup(&self, key: &Digest, mut between: impl FnMut()) -> Result<Option<Block>, StoreError> {
         let dir = self.block_dir(key);
         let json = dir.join(BLOCK_JSON);
+        // B-245: the hold first, so that nothing evicts the block between its record and its
+        // files, nor while the caller copies them. A folder that moved while the hold was taken
+        // is not this key's block any more.
+        let hold = match take_use(&dir, false) {
+            Ok(file) => Hold(file.map(Arc::new)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && dir.is_dir() => {
+                return Ok(None);
+            }
+            Err(_) => Hold(None),
+        };
         // The record stays open until the check below, so its inode can't be reused meanwhile.
         let (bytes, id, _held) = match read_with_id(&json) {
             Ok(read) => read,
@@ -363,6 +455,7 @@ impl Store {
                 key: *key,
                 description: record.description,
                 files,
+                hold,
             })),
             _ => {
                 let _ = self.discard(key);
@@ -859,6 +952,13 @@ impl Store {
     /// Free space on the store's volume, in bytes (B-22). Before the store's folder exists,
     /// its nearest existing parent's volume. `u64::MAX` where it can't be known.
     pub fn free_bytes(&self) -> io::Result<u64> {
+        self.space().map(|space| space.free)
+    }
+
+    /// The store's volume: free space and size, in bytes (B-22, B-245), from one `statvfs`.
+    /// Before the store's folder exists, its nearest existing parent's volume. Both `u64::MAX`
+    /// where they can't be known.
+    pub fn space(&self) -> io::Result<Space> {
         #[cfg(unix)]
         {
             let mut path = self.root.as_path();
@@ -869,7 +969,12 @@ impl Store {
                     path
                 };
                 match rustix::fs::statvfs(asked) {
-                    Ok(stat) => return Ok(stat.f_bavail.saturating_mul(stat.f_frsize)),
+                    Ok(stat) => {
+                        return Ok(Space {
+                            free: stat.f_bavail.saturating_mul(stat.f_frsize),
+                            total: stat.f_blocks.saturating_mul(stat.f_frsize),
+                        });
+                    }
                     Err(rustix::io::Errno::NOENT) => match path.parent() {
                         Some(parent) => path = parent,
                         None => return Err(rustix::io::Errno::NOENT.into()),
@@ -880,7 +985,10 @@ impl Store {
         }
         #[cfg(not(unix))]
         {
-            Ok(u64::MAX)
+            Ok(Space {
+                free: u64::MAX,
+                total: u64::MAX,
+            })
         }
     }
 
@@ -937,25 +1045,69 @@ impl Store {
     }
 
     /// Expires the block in `dir` when its last use is before `cutoff`, or it has no record of
-    /// one. Whether it was expired: a block another process expired or used meanwhile is not.
+    /// one. Whether it was expired: a block another process expired, used or holds meanwhile is
+    /// not.
     pub(crate) fn expire_unused(&self, dir: &Path, cutoff: SystemTime) -> io::Result<bool> {
-        if let Some(last) = last_use_in(dir)?
-            && last >= cutoff
-        {
-            return Ok(false);
+        let evicted = self.evict_if(dir, |last| last.is_some_and(|last| last >= cutoff))?;
+        Ok(evicted == Evicted::Gone)
+    }
+
+    /// Every stored block's folder, size and last use, for the trim (B-245). A block whose
+    /// record can't be read is left out: a lookup discards it.
+    pub(crate) fn usage(&self) -> Vec<Usage> {
+        self.stored()
+            .into_iter()
+            .filter_map(|(key, dir)| {
+                let record = fs::read(dir.join(BLOCK_JSON))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+                    .filter(|record| record.schema == BLOCK_SCHEMA && record.key == key)?;
+                let bytes = record
+                    .files
+                    .iter()
+                    .fold(0u64, |sum, file| sum.saturating_add(file.size));
+                let last_use = last_use_in(&dir).ok().flatten();
+                Some(Usage {
+                    key,
+                    dir,
+                    bytes,
+                    last_use,
+                })
+            })
+            .collect()
+    }
+
+    /// Evicts the block in `dir` unless `keep` says to keep it by its last use (B-14, B-245):
+    /// under its `use.lock`, taken alone and without waiting, so a block someone holds
+    /// ([`Hold`]) stays; then a rename into `trash/` and a delete there. A use dated meanwhile
+    /// by someone who held nothing (a publish that found the block there) brings it back, unless
+    /// another copy took its place.
+    pub(crate) fn evict_if(
+        &self,
+        dir: &Path,
+        keep: impl Fn(Option<SystemTime>) -> bool,
+    ) -> io::Result<Evicted> {
+        let lock = match take_use(dir, true) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return Ok(Evicted::Held),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Evicted::Missing),
+            // A lock that can't be taken here is one no reader holds either: as before, by the
+            // last use alone.
+            Err(_) => None,
+        };
+        if keep(last_use_in(dir)?) {
+            return Ok(Evicted::Kept);
         }
         let Some(trashed) = self.to_trash(dir)? else {
-            return Ok(false);
+            return Ok(Evicted::Missing);
         };
-        // A wrapper may have used it between the read and the move: it goes back, unless
-        // another copy took its place.
-        if matches!(last_use_in(&trashed), Ok(Some(last)) if last >= cutoff)
-            && rename_making_parent(&trashed, dir).is_ok()
+        drop(lock);
+        if keep(last_use_in(&trashed).ok().flatten()) && rename_making_parent(&trashed, dir).is_ok()
         {
-            return Ok(false);
+            return Ok(Evicted::Kept);
         }
         remove_tree(&trashed)?;
-        Ok(true)
+        Ok(Evicted::Gone)
     }
 
     /// Removes the folders under `blocks/` that hold no block any more.
@@ -1424,6 +1576,34 @@ fn lock_block(dir: &Path) -> io::Result<File> {
         }
     }
     Err(gave_up())
+}
+
+/// Takes the `use.lock` of the block folder `dir` (B-245): shared for a reader, which waits for
+/// an eviction under way; alone for an eviction, which doesn't wait and gets `None` while anyone
+/// holds it. The lock file lives in the folder, so a block moved meanwhile takes its lock along:
+/// after taking it, the lock must still be the folder's, else the answer is `NotFound`, as it is
+/// for a folder that isn't there.
+fn take_use(dir: &Path, alone: bool) -> io::Result<Option<File>> {
+    let path = dir.join(USE_LOCK);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    if alone {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+    } else {
+        file.lock_shared()?;
+    }
+    let held = file.metadata()?;
+    match fs::metadata(&path) {
+        Ok(there) if file_id(&there) == file_id(&held) => Ok(Some(file)),
+        _ => Err(io::Error::new(io::ErrorKind::NotFound, "the block moved")),
+    }
 }
 
 /// Renames the finished folder `temp` to `dest`. The first writer wins: a block there already

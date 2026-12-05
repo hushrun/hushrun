@@ -943,10 +943,7 @@ pub fn store(var: &dyn Fn(&str) -> Option<OsString>, now: SystemTime, plan_file:
             });
         }
     }
-    if let Some(min) = u64::from(current.min_free_gb).checked_mul(1 << 30)
-        && min > 0
-        && store.free_bytes().is_ok_and(|free| free < min)
-    {
+    if current.low_space(&store, now) {
         cleanup();
         return not_stored(NotStored::LowSpace, "low-space");
     }

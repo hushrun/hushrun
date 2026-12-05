@@ -1602,6 +1602,61 @@ fn low_free_space_stores_nothing() {
     assert_eq!(w.blocks(), 0);
 }
 
+// covers: B-22, B-245
+#[test]
+fn low_free_space_gives_back_blocks_unused_lately_and_the_run_says_so_once() {
+    let w = world_with(Mode::On, |s| s.min_free_gb = u32::MAX);
+    // A block last used an hour ago, and one used a minute ago, by another build.
+    let source = w.dir.path().join("old.rlib");
+    fs::write(&source, vec![7u8; 4096]).unwrap();
+    let description = serde_json::json!({ "repository": "test/repo" });
+    let file = |n: &str| crate::store::NewFile {
+        name: n.into(),
+        source: source.clone(),
+    };
+    let (old, recent) = (Digest::of(b"old"), Digest::of(b"recent"));
+    let now = SystemTime::now();
+    w.store()
+        .publish(
+            &old,
+            &description,
+            &[file("libold.rlib")],
+            now - Duration::from_secs(3600),
+        )
+        .unwrap();
+    w.store()
+        .publish(
+            &recent,
+            &description,
+            &[file("librecent.rlib")],
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+    let ws = w.checkout("ws");
+    settle();
+    let r = w.call(&ws, "a", &[]);
+    // Below the floor nothing is stored, as before; on the way, the trim gave back what it
+    // could: not the block another build used a minute ago.
+    assert_eq!(r.outcome(), not_stored(NotStored::LowSpace));
+    assert!(w.store().last_used(&old).is_none());
+    assert!(w.store().last_used(&recent).is_some());
+    // Within the minute the next compile doesn't trim again.
+    let r = w.call(&ws, "a", &[]);
+    assert_eq!(r.outcome(), not_stored(NotStored::LowSpace));
+    let summary = w.session.finish(SystemTime::now());
+    let said: Vec<&String> = summary
+        .lines()
+        .iter()
+        .filter(|line| line.contains("removed from the store"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", summary.lines());
+    assert!(said[0].starts_with("build: 1 block (4.0 KB) "), "{said:?}");
+    assert!(
+        said[0].contains("because the disk had less than"),
+        "{said:?}"
+    );
+}
+
 /// A checkout at `rest` whose `--extern sqlx` file has the same bytes in every checkout. The
 /// table of known macros goes by the extern's name: sqlx's read the first `.env` found walking up
 /// from the package and from the working directory (B-6 `declared`).

@@ -1878,8 +1878,7 @@ impl Call<'_> {
                     self.record_unit(floor, outputs, &digests);
                 }
                 if trusted && keep == Keep::Store {
-                    let min_free = u64::from(self.current.min_free_gb).saturating_mul(1 << 30);
-                    facts.low_space = store.free_bytes().is_ok_and(|free| free < min_free);
+                    facts.low_space = self.current.low_space(store, self.ports.now());
                     if !facts.low_space {
                         let (stored, bytes, second) =
                             self.store(store, cx, roots, &produced, &recorded, rustc_ms);

@@ -619,8 +619,7 @@ impl Service {
         if block::holds_a_folder(objects.values(), &self.folders) {
             return self.log_local(Local::HoldsPath, key, cost_ms);
         }
-        let floor = u64::from(current.min_free_gb).saturating_mul(1 << 30);
-        if floor > 0 && store.free_bytes().is_ok_and(|free| free < floor) {
+        if current.low_space(store, now) {
             return self.log(Entry {
                 rustc_ms: cost_ms,
                 ..self.entry(Outcome::BuiltNotStored(NotStored::LowSpace), key)

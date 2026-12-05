@@ -375,8 +375,7 @@ impl Cache {
                 ..maven_entry(Outcome::BuiltNotStored(NotStored::Suspended), &key, &name)
             });
         }
-        let floor = u64::from(self.shared.current.min_free_gb).saturating_mul(1 << 30);
-        if floor > 0 && store.free_bytes().is_ok_and(|free| free < floor) {
+        if self.shared.current.low_space(&store, at) {
             return self.log(Entry {
                 rustc_ms: cost_ms,
                 ..maven_entry(Outcome::BuiltNotStored(NotStored::LowSpace), &key, &name)

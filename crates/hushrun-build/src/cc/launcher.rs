@@ -566,6 +566,8 @@ struct Hit {
     downloaded_now: bool,
     /// It was opened from the run's baked store for this compile (B-64).
     baked_now: bool,
+    /// The block's hold, so no trim moves it while its files are served (B-245).
+    _hold: crate::store::Hold,
 }
 
 impl Hit {
@@ -863,6 +865,7 @@ fn hit_of(
         outputs,
         downloaded_now: false,
         baked_now: false,
+        _hold: block.hold(),
     }))
 }
 
@@ -1675,10 +1678,7 @@ fn store_block(
             differed = true;
         }
     }
-    if let Some(min) = u64::from(current.min_free_gb).checked_mul(1 << 30)
-        && min > 0
-        && store.free_bytes().is_ok_and(|free| free < min)
-    {
+    if current.low_space(&store, now) {
         return not_stored(NotStored::LowSpace, "low-space");
     }
     // The messages, with roots as placeholders, as files of the block.

@@ -134,6 +134,10 @@ pub struct Current {
     pub repository_env: Vec<String>,
     /// Nothing is stored with less free space than this (B-22). 0 turns the rule off.
     pub min_free_gb: u32,
+    /// The store's cap in gigabytes (B-245): `None` is a tenth of its volume, 0 is none (a
+    /// store that goes with its job or its bake).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gb: Option<u32>,
     /// What the person chose for programs on an Apple target (B-21), as the settings said when
     /// the run began. What the wrapper does with a program is [`Current::programs`]. Written
     /// only when `tied`, and a `movable` an earlier hushrun wrote reads as nobody's choice.
@@ -650,6 +654,21 @@ pub fn current(env: &dyn Fn(&str) -> Option<OsString>) -> Option<Current> {
 }
 
 impl Current {
+    /// The store's bound this run keeps (B-245): its cap and the floor.
+    pub fn bound(&self) -> crate::trim::Bound {
+        crate::trim::Bound::of(self.max_gb, self.min_free_gb)
+    }
+
+    /// Before a block is stored, of any kind: whether the store's volume has less free space
+    /// than the floor (B-22), after a trim when one is due (B-245), whose removals go into the
+    /// run's line. The one check every adapter makes; a volume that can't be read is room.
+    pub fn low_space(&self, store: &Store, now: SystemTime) -> bool {
+        let trimmed = crate::trim::maybe(store, now, &self.bound());
+        crate::trim::record(&self.folder, &trimmed);
+        let floor = u64::from(self.min_free_gb).saturating_mul(1 << 30);
+        floor > 0 && store.free_bytes().is_ok_and(|free| free < floor)
+    }
+
     /// Appends one line to the run's log. A log that can't be written never fails a compile.
     pub fn log(&self, entry: &Entry) {
         use std::io::Write;
@@ -1586,7 +1605,7 @@ pub const CI_MIN_FREE_GB: u32 = 2;
 /// file is read there: reuse is on unless `HUSHRUN_BUILD` says otherwise, the floor is
 /// [`CI_MIN_FREE_GB`], and `HUSHRUN_BUILD_DIR` is not followed, so nothing outlives the job.
 pub fn begin_in_ci(start: &Start<'_>, store: &Path) -> Result<Session, NotBegun> {
-    begin_without_settings(start, store, Mode::On, CI_MIN_FREE_GB)
+    begin_without_settings(start, store, Mode::On, CI_MIN_FREE_GB, Some(0))
 }
 
 /// B-72: starts a session in `store`, a folder of the caller's own (a bake's dependencies-only
@@ -1597,7 +1616,7 @@ pub fn begin_isolated(
     store: &Path,
     min_free_gb: u32,
 ) -> Result<Session, NotBegun> {
-    begin_without_settings(start, store, Mode::On, min_free_gb)
+    begin_without_settings(start, store, Mode::On, min_free_gb, Some(0))
 }
 
 /// B-25, B-36: starts a session in `store` on a machine where no person is signed in (a
@@ -1606,16 +1625,17 @@ pub fn begin_isolated(
 pub fn begin_in_sandbox(start: &Start<'_>, store: &Path) -> Result<Session, NotBegun> {
     let mode = settings::sandbox_mode(start.settings)
         .map_err(|err| NotBegun::Unusable(err.to_string()))?;
-    begin_without_settings(start, store, mode, settings::MIN_FREE_GB)
+    begin_without_settings(start, store, mode, settings::MIN_FREE_GB, None)
 }
 
-/// A session whose settings are the defaults but for `mode` and the floor, and the command's
-/// variables.
+/// A session whose settings are the defaults but for `mode`, the floor and the cap (B-245: none
+/// for a store that goes with its job or its bake), and the command's variables.
 fn begin_without_settings(
     start: &Start<'_>,
     store: &Path,
     mode: Mode,
     min_free_gb: u32,
+    max_gb: Option<u32>,
 ) -> Result<Session, NotBegun> {
     if cfg!(windows) {
         return Err(NotBegun::Windows);
@@ -1625,6 +1645,7 @@ fn begin_without_settings(
     let settings = Settings {
         mode,
         min_free_gb,
+        max_gb,
         ..Settings::default()
     }
     .with(&overrides);
@@ -1655,6 +1676,7 @@ fn begin_at(start: &Start<'_>, settings: Settings, store: PathBuf) -> Result<Ses
         env: settings.env,
         repository_env: start.repository_env.to_vec(),
         min_free_gb: settings.min_free_gb,
+        max_gb: settings.max_gb,
         programs_setting: settings.programs,
         repository: start.repository.map(str::to_string),
         started_ms: millis,
@@ -2174,8 +2196,9 @@ impl Session {
         checked
     }
 
-    /// After COMMAND: reads the log, removes the session's folder and, at most once a day,
-    /// sweeps the store (B-14). Then it removes what other runs left: sessions untouched for
+    /// After COMMAND: reads the log, removes the session's folder, at most once a day sweeps
+    /// the store (B-14), and trims it when a trim is due (B-245), saying once what the run's
+    /// trims removed. Then it removes what other runs left: sessions untouched for
     /// more than two days (a run that was killed) and wrapper links whose binary is gone. Nothing
     /// here fails the run: every step tolerates a missing file and another process doing the
     /// same at once.
@@ -2220,8 +2243,16 @@ impl Session {
             ));
         }
         summary.lines.extend(self.more.iter().cloned());
+        // B-245: what the trims of this run's compiles removed, and the run's own, in one line.
+        let store = Store::new(&current.store);
+        let _ = crate::sweep::sweep(&store, now, current.keep_days);
+        let trimmed = crate::trim::recorded(&current.folder).and(crate::trim::maybe(
+            &store,
+            now,
+            &current.bound(),
+        ));
+        summary.lines.extend(trimmed.line());
         let _ = remove_dir(&current.folder);
-        let _ = crate::sweep::sweep(&Store::new(&current.store), now, current.keep_days);
         remove_stale_sessions(&current.store, now);
         remove_dangling_links(&current.store);
         summary

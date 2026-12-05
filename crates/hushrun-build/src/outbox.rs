@@ -170,6 +170,25 @@ impl Outbox {
         Ok(true)
     }
 
+    /// The keys of every block waiting to go up or claimed by a relay, by their markers' names
+    /// alone, nothing read: what the trim removes last (B-245).
+    pub fn pending(&self) -> std::collections::HashSet<Digest> {
+        let key_of = |path: &Path| {
+            let name = path.file_name()?.to_str()?;
+            Digest::from_hex(name.strip_suffix(".json")?).ok()
+        };
+        let mut keys = std::collections::HashSet::new();
+        let mut folders = vec![self.dir()];
+        folders.extend(subfolders(&self.dir().join(CLAIMED)));
+        for folder in folders {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            keys.extend(entries.flatten().filter_map(|entry| key_of(&entry.path())));
+        }
+        keys
+    }
+
     /// The waiting markers, the oldest first. One that can't be read is left out.
     pub fn waiting(&self) -> Vec<Marker> {
         let Ok(entries) = fs::read_dir(self.dir()) else {

@@ -1,8 +1,9 @@
 //! The per-user settings (B-1, B-21): the mode, how long blocks are kept, packages never
 //! stored, what happens to programs. One file, changed under a lock and written whole.
 //!
-//! The file is the only home of the mode. `HUSHRUN_BUILD`, `HUSHRUN_BUILD_KEEP_DAYS` and
-//! `HUSHRUN_BUILD_DIR` change one command's view of it ([`Overrides`]) and never the file.
+//! The file is the only home of the mode. `HUSHRUN_BUILD`, `HUSHRUN_BUILD_KEEP_DAYS`,
+//! `HUSHRUN_BUILD_MAX_GB` and `HUSHRUN_BUILD_DIR` change one command's view of it ([`Overrides`])
+//! and never the file.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -34,6 +35,9 @@ pub struct Settings {
     pub env: Vec<String>,
     /// Gigabytes the store's volume keeps free; 0 turns the rule off (B-22).
     pub min_free_gb: u32,
+    /// The store's cap in gigabytes (B-245): `None`, nobody set one, is a tenth of its volume;
+    /// 0 is no cap.
+    pub max_gb: Option<u32>,
     /// What the person chose for programs on an Apple target (B-9): nothing, so they follow
     /// sharing, or `tied`.
     pub programs: ProgramsSetting,
@@ -57,6 +61,7 @@ impl Default for Settings {
             never_store: Vec::new(),
             env: Vec::new(),
             min_free_gb: MIN_FREE_GB,
+            max_gb: None,
             programs: ProgramsSetting::default(),
             share: Mode::On,
             cc_maps: true,
@@ -126,6 +131,7 @@ struct Stored {
     never_store: Option<Vec<String>>,
     env: Option<Vec<String>>,
     min_free_gb: Option<u32>,
+    max_gb: Option<u32>,
     programs: Option<ProgramsSetting>,
     share: Option<Mode>,
     cc_maps: Option<bool>,
@@ -143,6 +149,10 @@ struct Written<'a> {
     never_store: &'a [String],
     env: &'a [String],
     min_free_gb: u32,
+    /// Written only when someone set it: every hushrun up to 0.25.1 refuses a field it doesn't
+    /// know, and reads a file without it as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_gb: Option<u32>,
     #[serde(skip_serializing_if = "ProgramsSetting::is_follow")]
     programs: ProgramsSetting,
     share: Mode,
@@ -162,6 +172,7 @@ impl Settings {
         Settings {
             mode: overrides.mode.unwrap_or(self.mode),
             keep_days: overrides.keep_days.unwrap_or(self.keep_days),
+            max_gb: overrides.max_gb.or(self.max_gb),
             share: overrides.share.unwrap_or(self.share),
             ..self.clone()
         }
@@ -199,6 +210,7 @@ pub fn load(path: &Path) -> Result<Settings, SettingsError> {
         never_store: stored.never_store.unwrap_or(defaults.never_store),
         env: stored.env.unwrap_or(defaults.env),
         min_free_gb: stored.min_free_gb.unwrap_or(defaults.min_free_gb),
+        max_gb: stored.max_gb,
         programs: stored.programs.unwrap_or(defaults.programs),
         share: stored.share.unwrap_or(defaults.share),
         cc_maps: stored.cc_maps.unwrap_or(defaults.cc_maps),
@@ -306,6 +318,7 @@ fn save(path: &Path, settings: &Settings) -> io::Result<()> {
         never_store: &settings.never_store,
         env: &settings.env,
         min_free_gb: settings.min_free_gb,
+        max_gb: settings.max_gb,
         programs: settings.programs,
         share: settings.share,
         cc_maps: settings.cc_maps,
@@ -349,6 +362,8 @@ pub struct Overrides {
     pub mode: Option<Mode>,
     /// `HUSHRUN_BUILD_KEEP_DAYS`: how many days blocks are kept, at least 1.
     pub keep_days: Option<u32>,
+    /// `HUSHRUN_BUILD_MAX_GB`: the store's cap in gigabytes, 0 for none (B-245).
+    pub max_gb: Option<u32>,
     /// `HUSHRUN_BUILD_DIR`: the store's folder instead of `<cache directory>/build`. The settings
     /// file doesn't hold it, so whoever opens the store reads it from here.
     pub dir: Option<PathBuf>,
@@ -389,6 +404,19 @@ impl Overrides {
                 }
             },
         };
+        let max_gb = match text(env, "HUSHRUN_BUILD_MAX_GB", "a whole number of gigabytes")? {
+            None => None,
+            Some(value) => match value.parse::<u32>() {
+                Ok(gb) if value.bytes().all(|b| b.is_ascii_digit()) => Some(gb),
+                _ => {
+                    return Err(SettingsError::Variable {
+                        name: "HUSHRUN_BUILD_MAX_GB",
+                        value,
+                        expected: "a whole number of gigabytes",
+                    });
+                }
+            },
+        };
         // The wrapper runs in many folders, so a relative store would be a different store in
         // each.
         let dir = match env("HUSHRUN_BUILD_DIR") {
@@ -417,6 +445,7 @@ impl Overrides {
         Ok(Overrides {
             mode,
             keep_days,
+            max_gb,
             dir,
             share,
         })
@@ -561,6 +590,40 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["build.json", "build.json.lock"]);
+    }
+
+    // covers: B-245
+    #[test]
+    fn max_gb_is_written_only_when_set_and_its_variable_overrides_it() {
+        let (_dir, path) = file();
+        let written = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        update(&path, |s| s.keep_days = 7).unwrap();
+        // Unset: an older hushrun, which refuses a field it doesn't know, reads the file.
+        assert!(written(&path).get("max_gb").is_none(), "{}", written(&path));
+        assert_eq!(load(&path).unwrap().max_gb, None);
+        update(&path, |s| s.max_gb = Some(50)).unwrap();
+        assert_eq!(written(&path)["max_gb"], 50);
+        assert_eq!(load(&path).unwrap().max_gb, Some(50));
+        fs::write(&path, br#"{"version": 1, "max_gb": 0}"#).unwrap();
+        assert_eq!(load(&path).unwrap().max_gb, Some(0));
+        // The variable sets it for one command, 0 too, and a value that isn't a whole number
+        // of gigabytes is an error naming it.
+        let saved = load(&path).unwrap();
+        let o = Overrides::from(&env(&[("HUSHRUN_BUILD_MAX_GB", "20")])).unwrap();
+        assert_eq!(saved.with(&o).max_gb, Some(20));
+        let o = Overrides::from(&env(&[("HUSHRUN_BUILD_MAX_GB", "")])).unwrap();
+        assert_eq!(saved.with(&o).max_gb, Some(0));
+        let none = Overrides::from(&env(&[])).unwrap();
+        assert_eq!(Settings::default().with(&none).max_gb, None);
+        for bad in ["-1", "1.5", "20GB", "+3"] {
+            let err = Overrides::from(&env(&[("HUSHRUN_BUILD_MAX_GB", bad)])).unwrap_err();
+            assert!(
+                err.to_string().contains("HUSHRUN_BUILD_MAX_GB"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     // covers: B-21
