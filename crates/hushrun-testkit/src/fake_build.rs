@@ -185,6 +185,9 @@ struct State {
     gitlab_jobs: BTreeMap<i64, GitlabJob>,
     /// Every connection is closed unanswered, as a network that drops it does.
     unreachable: bool,
+    /// \[ADR 0141\] A request with no token is taken as one the sandbox's network gave the
+    /// agent token, as a network that adds the credential does (`HUSHRUN_AUTH=proxy`).
+    proxy: bool,
     /// The paths of the requests dropped so.
     dropped: Vec<String>,
     /// B-70: the registry's images, as `POST v0/build/images` moves them.
@@ -303,6 +306,7 @@ impl FakeBuild {
             gitlab_tokens: Vec::new(),
             gitlab_jobs: BTreeMap::new(),
             unreachable: false,
+            proxy: false,
             dropped: Vec::new(),
             registry: Registry::default(),
         }));
@@ -416,6 +420,13 @@ impl FakeBuild {
     /// build request answers 404, as a server without them does.
     pub fn set_sharing(&self, on: bool) {
         self.state().sharing = on;
+    }
+
+    /// \[ADR 0141\] Answers every request with no token as if the sandbox's network had added the
+    /// agent token, [`FakeBuild::AGENT_TOKEN`], to it. What each request carried itself is still
+    /// what [`FakeBuild::seen`] keeps.
+    pub fn add_credentials_as_a_proxy(&self) {
+        self.state().proxy = true;
     }
 
     /// Changes what `open` answers.
@@ -895,7 +906,11 @@ fn handle(shared: &Mutex<State>, request: Request) -> Reply {
     // Who calls: the token, else 401, as every org request.
     let token = request
         .header("authorization")
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .or_else(|| {
+            (state.proxy && request.header("authorization").is_none())
+                .then_some(FakeBuild::AGENT_TOKEN)
+        });
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

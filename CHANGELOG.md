@@ -15,6 +15,15 @@ codes, environment variables, event formats, the ledger layout) are listed first
   ranges, or ranges that don't make the layer, get one download of the whole, as before. A 137 MB
   layer that took 46 s from hushrun's registry on a Mac takes about 14 s, the Mac's link.
 
+### Fixed
+
+- **Build reuse works where the sandbox's network adds the credential** ([ADR 0193](docs/adr/0193-build-reuse-with-a-credential-the-network-adds.md),
+  B-25): with `HUSHRUN_AUTH=proxy`, as in Claude Code on the web, `hushrun run NAME -- COMMAND`
+  reuses compiled code as an agent's sandbox does, following the org's sharing with no `hushrun
+  build on`; its requests to the shared store carry no token, so the network adds it; and a pulled
+  baked store is used as the backend vouches for its blocks. Such a run reads only: it holds no
+  machine key, so it uploads nothing, and `hushrun build status` says so.
+
 ## [0.25.0] - 2026-12-04
 
 ### Changed

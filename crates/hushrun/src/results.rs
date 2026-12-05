@@ -2858,6 +2858,10 @@ pub enum BuildCredential {
     /// B-48, B-49: GitLab CI, where only the job's ID token counts: the one home of what
     /// `HUSHRUN_ID_TOKEN` is for this run, usable or not.
     Gitlab(GitlabCi),
+    /// \[ADR 0141, ADR 0193\] `HUSHRUN_AUTH=proxy`: requests carry no token, and the sandbox's
+    /// network adds the agent token for the backend's host, as it does to the run's results
+    /// requests. No machine key is here to sign with, so the run reads and uploads nothing.
+    Proxy,
 }
 
 impl BuildCredential {
@@ -2917,7 +2921,8 @@ impl Backend {
     /// In CI that is the job's ID token and nothing else, also beside an agent token (B-31); in
     /// GitHub Actions with none, the credential is `None`, whatever token the job holds; in other
     /// CI with none, an agent token, which reads only. Elsewhere a person's or an agent's token; with
-    /// none, no access. `None` for a directory.
+    /// none, no access. With `HUSHRUN_AUTH=proxy`, the agent token the network adds, which reads
+    /// only (ADR 0193). `None` for a directory.
     pub fn build_access(&self) -> Option<BuildAccess> {
         let Store::Server(server) = &self.store else {
             return None;
@@ -2965,8 +2970,16 @@ impl Backend {
                 // Anywhere else in CI an agent token reads the org's blocks, and writes none
                 // (`hushrun_build::share::what_a_run_does`).
                 (None, Some(token)) if agent_token => (Some(BuildCredential::Token(token)), true),
+                // ADR 0193: so does the agent token the job's network adds, as one held would.
+                (None, None) if server.credential == Credential::Proxy => {
+                    (Some(BuildCredential::Proxy), true)
+                }
                 (None, _) => (None, false),
             }
+        } else if server.credential == Credential::Proxy {
+            // ADR 0193: the credential the network adds is an agent token's (ADR 0141), the
+            // build requests' as the results requests'.
+            (Some(BuildCredential::Proxy), true)
         } else {
             let token = server.token.clone()?;
             (Some(BuildCredential::Token(token)), agent_token)

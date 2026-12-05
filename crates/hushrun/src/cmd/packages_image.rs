@@ -365,7 +365,7 @@ fn hosted_target(
                 "only CI publishes to the backend's registry, with the job's own ID token, and this job's can't be sent ({why}); else {elsewhere}"
             )));
         }
-        Some(BuildCredential::Token(_)) => {
+        Some(BuildCredential::Token(_) | BuildCredential::Proxy) => {
             return Err(refused(format!(
                 "only CI publishes to the backend's registry, with the job's own ID token, on the default branch, and this bake has a person's or an agent's token: {elsewhere}"
             )));

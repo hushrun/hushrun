@@ -31,6 +31,7 @@ const CLEARED: &[&str] = &[
     "HUSHRUN_AGENT",
     "HUSHRUN_BACKEND",
     "HUSHRUN_TOKEN",
+    "HUSHRUN_AUTH",
     "HUSHRUN_CONFIG",
     "HUSHRUN_FORMAT",
     "HUSHRUN_LOG",
@@ -1620,6 +1621,78 @@ fn an_agents_sandbox_with_the_network_reuses_and_shares_when_the_org_shares() {
     let stderr = sandbox_run(&b, &fake, |_| {});
     assert!(!stderr.contains("build:"), "{stderr}");
     assert_eq!(fake.count(route::OPEN), opens);
+}
+
+/// `hushrun run build -- cargo build` in a sandbox whose network adds the agent token to its
+/// requests for the backend (`HUSHRUN_AUTH=proxy`, ADR 0141): no token in the sandbox, no
+/// person's settings, and `HUSHRUN_BUILD` only as `change` sets it. Its stderr.
+fn proxy_run(
+    b: &Machine,
+    fake: &FakeBuild,
+    change: impl FnOnce(&mut assert_cmd::Command),
+) -> String {
+    sandbox_run(b, fake, |cmd| {
+        cmd.env_remove("HUSHRUN_TOKEN").env("HUSHRUN_AUTH", "proxy");
+        change(cmd);
+    })
+}
+
+// covers: B-25
+#[test]
+fn a_sandbox_whose_network_adds_the_credential_reads_the_shared_store_and_uploads_nothing() {
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let a = Machine::new(dir.path(), "a", None);
+    let (code, stderr) = a.build(&fake);
+    assert_eq!(code, 0, "{stderr}");
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    fake.add_credentials_as_a_proxy();
+    // `hushrun build status` says what the run does, from the same definition: no `build on`
+    // was needed, and nothing goes up from here.
+    let status = b
+        .hushrun(&fake)
+        .env_remove("HUSHRUN_TOKEN")
+        .env_remove("HUSHRUN_BUILD")
+        .env("HUSHRUN_AUTH", "proxy")
+        .args(["build", "status", "--format", "json"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["sharing"]["mode"], "on", "{status}");
+    assert!(
+        status["sharing"]["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("uploads nothing")),
+        "{status}"
+    );
+    let before = fake.seen().len();
+    let stderr = proxy_run(&b, &fake, |_| {});
+    assert!(
+        stderr.contains("2 of 2 crates reused (2 from the shared store)"),
+        "{stderr}"
+    );
+    // A crate that changed compiles here, and stays here: a credential the network adds has no
+    // machine key in the sandbox, and the backend stores no block without one's signature.
+    std::fs::write(
+        b.repo.join("app/src/lib.rs"),
+        "pub fn four() -> u32 {\n    dep::two() * 2 + 0\n}\n",
+    )
+    .unwrap();
+    let stderr = proxy_run(&b, &fake, |_| {});
+    assert!(stderr.contains("1 of 2 crates reused"), "{stderr}");
+    assert!(!stderr.contains("sharing stopped"), "{stderr}");
+    let seen = &fake.seen()[before..];
+    assert!(seen.iter().any(|s| s.route == route::OPEN), "{seen:?}");
+    // Every request went without a token: the network adds it.
+    assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
+    assert!(
+        !seen
+            .iter()
+            .any(|s| s.route == route::BEGIN || s.route == route::HINTS),
+        "{seen:?}"
+    );
+    // Nothing wrote a person's settings: the machine is still a sandbox.
+    assert!(!b.root.join("build.json").exists());
 }
 
 /// Signs a person in on `m` for the fake's host, as `hushrun login` leaves the machine.
@@ -3317,6 +3390,58 @@ fn a_store_baked_from_the_backend_is_reused_in_ci_block_by_block_as_the_backend_
     });
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("(2 from the baked store)"), "{stderr}");
+}
+
+// covers: B-63, B-64
+#[test]
+fn a_sandbox_whose_network_adds_the_credential_reads_a_store_baked_from_the_backend_as_it_vouches()
+{
+    // CI on the default branch builds and uploads to the repository's trusted scope, and a bake
+    // from the backend gathers those packs. A sandbox whose network adds the agent token reads
+    // them underneath its own store, each one as the backend vouches for it when the run begins,
+    // asked without a token of its own.
+    let fake = FakeBuild::start();
+    fake.set_scopes(
+        Some("protected/github.com/acme/shop"),
+        &["protected/github.com/acme/shop"],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let a = Machine::new(dir.path(), "a", None);
+    let (code, _, stderr) = ci_build(&a, &fake, |_| {});
+    assert_eq!(code, 0, "{stderr}");
+    let baked = dir.path().join("baked");
+    let mut bake = a.hushrun(&fake);
+    in_github_actions(&mut bake, &fake, &a.root.join("runner-temp-bake"));
+    let bake = bake
+        .args([
+            "build",
+            "bake",
+            "--from",
+            "backend",
+            "--check",
+            "build",
+            "--trusted",
+        ])
+        .args(["--format", "json", "--out"])
+        .arg(&baked)
+        .output()
+        .unwrap();
+    let said: serde_json::Value = serde_json::from_slice(&bake.stdout).unwrap_or_default();
+    assert!(bake.status.success(), "{bake:?}");
+    assert_eq!(said["blocks"], 2, "{said}");
+
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    set_origin(&b, "https://github.com/acme/shop.git");
+    fake.add_credentials_as_a_proxy();
+    let before = fake.seen().len();
+    let stderr = proxy_run(&b, &fake, |cmd| {
+        cmd.env("HUSHRUN_BUILD_LOWER", &baked);
+    });
+    assert!(!stderr.contains("nothing here verifies it"), "{stderr}");
+    assert!(stderr.contains("(2 from the baked store)"), "{stderr}");
+    let seen = &fake.seen()[before..];
+    assert!(seen.iter().any(|s| s.route == route::LOOKUP), "{seen:?}");
+    assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
 }
 
 /// [`workspace`] with a program beside `app`'s library: `app/src/main.rs`.

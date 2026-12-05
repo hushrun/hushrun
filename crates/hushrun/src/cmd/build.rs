@@ -2530,7 +2530,7 @@ fn run_here(
     // In a sandbox nobody chose a mode: reuse is on unless the settings file says `off`, and
     // `HUSHRUN_BUILD` sets this shell's over either, as the run reads them.
     let local = match caller {
-        Caller::Agent { sandbox: true } => place
+        Caller::Agent { sandbox: true, .. } => place
             .overrides()
             .and_then(|o| o.mode)
             .or_else(|| settings::sandbox_mode(&place.settings).ok())
@@ -2573,6 +2573,11 @@ fn sharing_here(place: &Place, effective: &settings::Settings) -> (&'static str,
     let (does, _) = run_here(place, effective);
     match does.sharing {
         Sharing::Off(off) => ("off", off.reason().to_string()),
+        // B-31, ADR 0193: an agent token in CI, or one the sandbox's network adds.
+        sharing if !does.uploads => (
+            sharing.word(),
+            "at most: reads the org's blocks as the org's mode decides, when the org shares, and uploads nothing from here".to_string(),
+        ),
         Sharing::Observe => (
             "observe",
             "at most: uploads what it builds and compares what it downloads, when the org shares"

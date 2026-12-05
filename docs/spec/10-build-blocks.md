@@ -1151,6 +1151,20 @@ person's settings, off by default, and reuse nothing until `HUSHRUN_BUILD=on`; o
 never signed in to the backend runs an agent token on their own machine: it is taken for a
 sandbox, reuses in the store and shares as one.
 
+**A credential the network adds** (ADR 0193). With `HUSHRUN_AUTH=proxy` (C-141) a run's build
+requests carry no token, as its results requests don't, and the sandbox's network adds the agent
+token for the backend's host: for this table it is an agent token's run
+(`results::BuildCredential::Proxy`), in a sandbox where no person is signed in to that backend. No
+machine key is there, and the backend stores no block a machine didn't sign (`begin`'s
+`Hushrun-Signature`), so the run reads only (`share::Caller::Agent`'s `signs`): it looks blocks up,
+downloads them and has the backend vouch for a baked store's (B-63) as any agent token's run does,
+and sends no `begin`, hint or manifest of its own, as an agent token in CI doesn't. In CI outside
+GitHub Actions and GitLab CI it takes that agent token's row. `hushrun build status` says the same,
+from the same function: sharing as the org's mode decides, uploading nothing. *Rests on:* the
+backend reading a keyless (`bearer`) agent token's repository's trusted scope as it reads an agent
+token's without the write setting. *Breaks if:* the network adds a person's token: the run is taken
+for an agent's in a sandbox, and reads that person's blocks without writing any.
+
 When `open` answers that sharing is off although the org shares, it gives one reason
 (`hushrun_core::blocks::OffReason`): `plan`, the org's plan includes no shared store; or
 `contract`, the org's plan sets its shared storage by contract alone and none is set yet. For
