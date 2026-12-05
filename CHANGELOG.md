@@ -27,6 +27,18 @@ codes, environment variables, event formats, the ledger layout) are listed first
   before. Keys of every linked output whose link environment is known change once (on macOS too,
   where `-lSystem`'s places leave the key), so those compile once more and are stored again.
 
+### Fixed
+
+- **A delayed run keeps its test results** ([ADR 0198](docs/adr/0198-a-large-runs-record-answers-before-its-test-results-are-written.md),
+  C-143): a run with test files' or tests' results whose record didn't reach hushrun's server, or
+  that the server failed after the retries, waits in the outbox with them, and `hushrun ready`,
+  `hushrun flush` or the next run sends them with it in the run's request (`POST
+  {base}/v0/runs/{key}`) for 2 tries, then the result alone. Before, the result waited without
+  them, so a large run whose record took past the 10 s budget (3,780 tests of this repository on a
+  Mac) recorded none of its tests, and a run the server failed with a 5xx wasn't kept at all.
+  hushrun's server now answers such a run before it writes its test results (7 to 13 s for 3,930
+  results before, about what a result alone takes now). The outbox entry's `units` is additive.
+
 ## [0.25.1] - 2026-12-05
 
 ### Changed

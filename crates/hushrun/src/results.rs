@@ -1957,7 +1957,7 @@ impl Backend {
                 loop {
                     let (status, answer) = match self.post_result(server, key, &path, &result) {
                         Ok(answer) => answer,
-                        Err(err) => return Err(self.kept_for_later(key, &result, err)),
+                        Err(err) => return Err(self.kept_for_later(key, &result, &[], err)),
                     };
                     if (200..300).contains(&status) {
                         server.took_a_record();
@@ -1967,7 +1967,7 @@ impl Backend {
                     if retryable(status) && status != 429 {
                         let err = server.refused(status, &answer, "recording the result");
                         let err = anyhow::Error::new(Unreachable(format!("{err:#}")));
-                        return Err(self.kept_for_later(key, &result, err));
+                        return Err(self.kept_for_later(key, &result, &[], err));
                     }
                     if refuses_saved(status, &answer)
                         && let Some(without) = without_saved(&result)
@@ -2025,11 +2025,13 @@ impl Backend {
     }
 
     /// \[ADR 0142\] Keeps `result` of `key` in the outbox when `err` says the server was out of
-    /// reach (C-143), outside CI: the error the run then says, which tells where it waits.
+    /// reach (C-143), outside CI: the error the run then says, which tells where it waits. \[ADR
+    /// 0198\] With `units`, the results of test files and tests it went with, which go with it.
     fn kept_for_later(
         &self,
         key: &Digest,
         result: &RunResult,
+        units: &[crate::units::store::UnitRecord],
         err: anyhow::Error,
     ) -> anyhow::Error {
         let Store::Server(server) = &self.store else {
@@ -2042,7 +2044,15 @@ impl Backend {
         let Some(dir) = crate::outbox::directory() else {
             return err;
         };
-        match crate::outbox::keep(&dir, key, &server.base, &server.outbox_credential(), result) {
+        let units: Vec<serde_json::Value> = units.iter().map(unit_json).collect();
+        match crate::outbox::keep_with_units(
+            &dir,
+            key,
+            &server.base,
+            &server.outbox_credential(),
+            result,
+            &units,
+        ) {
             Ok(()) => anyhow::Error::new(Delayed {
                 base: server.base.clone(),
                 why: format!("{err:#}"),
@@ -2346,7 +2356,24 @@ impl Backend {
             // \[ADR 0060\] What `hushrun ready` reads of a key nothing recorded (C-22) moves
             // with what comes of the result, as it does when the run records it itself.
             let pass = entry.result.result == Verdict::Pass;
-            match self.post_result(server, &key, &path, &entry.result) {
+            // \[ADR 0198\] A run's results of test files and tests go with it, for its first
+            // tries: answered, or out of reach, that is what came of it. Any other answer (a
+            // server from before them, 404 or 405; past an older server's limits) and the result
+            // goes alone, as it does after those tries.
+            let units = entry.units_to_send();
+            let sent = if units.is_empty() {
+                None
+            } else {
+                match self.post_run(server, &key, &entry.result, units) {
+                    Ok((status, answer)) if (200..300).contains(&status) || retryable(status) => {
+                        Some(Ok((status, answer)))
+                    }
+                    Ok(_) => None,
+                    Err(err) => Some(Err(err)),
+                }
+            };
+            let sent = sent.unwrap_or_else(|| self.post_result(server, &key, &path, &entry.result));
+            match sent {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     server.took_a_record();
                     if entry.result.result != Verdict::Skip {
@@ -3187,8 +3214,8 @@ impl Backend {
         loop {
             let (status, answer) = match self.post_units(server, key, &result, &units[..sent]) {
                 Ok(answer) => answer,
-                // \[ADR 0142\] The result waits, without its test files' results.
-                Err(err) => return Err(self.kept_for_later(key, &result, err)),
+                // \[ADR 0142\] The result waits, \[ADR 0198\] with its test files' results.
+                Err(err) => return Err(self.kept_for_later(key, &result, &units[..sent], err)),
             };
             if status == 404 || status == 405 {
                 return self.record(key, &result).map(|()| UnitsKept {
@@ -3203,6 +3230,13 @@ impl Backend {
                     dropped: units.len() - sent,
                     told: told(&answer),
                 });
+            }
+            // \[ADR 0198\] A server that failed after L-4's retries wasn't reached, as for a
+            // result alone (C-143): the run waits on this machine, with its test files' results.
+            if retryable(status) && status != 429 {
+                let err = server.refused(status, &answer, "recording the result");
+                let err = anyhow::Error::new(Unreachable(format!("{err:#}")));
+                return Err(self.kept_for_later(key, &result, &units[..sent], err));
             }
             if sent > OLDER_MOST_RESULTS && older_limit(status, &answer) {
                 sent = OLDER_MOST_RESULTS;
@@ -3235,6 +3269,18 @@ impl Backend {
     ) -> anyhow::Result<(u16, Vec<u8>)> {
         // Keys as the protocol has them: 64 lowercase hex characters.
         let units: Vec<serde_json::Value> = units.iter().map(unit_json).collect();
+        self.post_run(server, key, result, &units)
+    }
+
+    /// `POST {base}/v0/runs/{key}` with `result` and `units`, each as a run's body carries it,
+    /// signed (ADR 0028): the status and the answer.
+    fn post_run(
+        &self,
+        server: &Server,
+        key: &Digest,
+        result: &RunResult,
+        units: &[serde_json::Value],
+    ) -> anyhow::Result<(u16, Vec<u8>)> {
         let body = serde_json::to_vec(&json!({
             "schema": RUN_UNITS_SCHEMA,
             "result": result,

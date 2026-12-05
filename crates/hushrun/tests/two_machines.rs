@@ -2382,3 +2382,60 @@ fn with_reads_test_a_fresh_machine_reuses_each_test_on_the_list_another_machine_
         )
     );
 }
+
+// covers: C-143, ADR 0198
+#[test]
+fn a_delayed_runs_test_results_wait_with_it_and_go_when_it_is_sent() {
+    if !tools("Go", succeeds("go", &["version"])) {
+        return;
+    }
+    let s = go_scenario();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("real path");
+    let results = FakeResults::start();
+    let first = Machine::at(root.join("first"));
+    std::fs::create_dir_all(&first.repo).expect("mkdir");
+    git::init(&first.repo, "sha1");
+    for (path, text) in &s.files {
+        first.write(path, text);
+    }
+    (s.prepare)(&first.repo);
+    git::commit_all(&first.repo, "init");
+
+    // The server fails the run's record, after every retry: the run waits on this machine.
+    results.answer(
+        "POST",
+        "v0/runs/",
+        503,
+        serde_json::json!({"error": {"code": "unavailable", "message": "not now"}}),
+        4,
+    );
+    let ran = first.run(&s, &results);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(
+        ran.stderr.contains("unit passed in ")
+            && ran
+                .stderr
+                .contains("; its record is delayed: the result waits on this machine"),
+        "{}",
+        ran.stderr
+    );
+    assert!(results.recorded().is_empty());
+    assert_eq!(results.unit_results(), 0);
+
+    // What sends it sends the test files' results with it, in the run's request.
+    let flushed = first.hushrun(&s, &results, &["flush".to_string()]);
+    assert_eq!(flushed.code, 0, "{}\n{}", flushed.stdout, flushed.stderr);
+    assert_eq!(results.recorded().len(), 1, "{}", flushed.stderr);
+    assert_eq!(
+        results.unit_results(),
+        s.all.len() - s.not_followed.len(),
+        "the test files' results go with the run they came from"
+    );
+    let runs = results
+        .requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.starts_with("v0/runs/"))
+        .count();
+    assert_eq!(runs, 4 + 1, "the run's four tries, then the flush's one");
+}
