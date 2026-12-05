@@ -2366,6 +2366,88 @@ fn a_library_found_in_the_drivers_folders_is_keyed_and_its_scripts_followed() {
     assert_eq!(link(), not_stored(NotStored::LinkInputs));
 }
 
+// covers: B-6, B-37
+#[cfg(unix)]
+#[test]
+fn a_glibc_patch_release_reuses_a_link_and_another_release_does_not() {
+    // Two images whose libc6 differ only in a distribution's patch release (Ubuntu's
+    // 2.39-0ubuntu8.9 and 8.12): `libc.so.6` holds other code and one function of another size,
+    // its interface and release the same, and `libc.a` other bytes, which a dynamic link doesn't
+    // read. E takes the library by that interface and holds the file `ld` takes for `-lc`, in
+    // place of every place of the C runtime (ADR 0199), so a build script or proc macro linked
+    // against one is reused against the other; another release is another link.
+    use crate::linkenv::fixture::Library;
+    let w = world(Mode::On);
+    let ws = w.checkout("ws");
+    let early = w.dir.path().join("early");
+    let bin = w.dir.path().join("bin");
+    fs::create_dir_all(&early).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    gcc_setup(&ws, &bin);
+    let sys = w.dir.path().join("sys");
+    fs::create_dir_all(&sys).unwrap();
+    fs::write(sys.join("libc.so.6"), Library::glibc(9).bytes()).unwrap();
+    // The static library beside it, which a dynamic link doesn't take.
+    fs::write(sys.join("libc.a"), b"!<arch>\nc of patch 9").unwrap();
+    fs::write(
+        sys.join("libc.so"),
+        format!(
+            "/* GNU ld script */\nGROUP ( {}/libc.so.6 )\n",
+            sys.display()
+        ),
+    )
+    .unwrap();
+    let (w_, s) = (ws.display(), sys.display());
+    let dry_run = format!(
+        "Using built-in specs.\ngcc version 99.1.0 (fixture)\nCOMPILER_PATH={w_}/tools/\n {w_}/tools/collect2 {w_}/lib/crt1.o -L{s} -lc\n"
+    );
+    let path = std::env::join_paths([&early, &bin]).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let libraries = format!("{s}/");
+    let vars = [
+        ("PATH", path.as_str()),
+        ("FAKE_LD", "ld"),
+        ("FAKE_DRY_RUN", dry_run.as_str()),
+        ("FAKE_LIBRARIES", libraries.as_str()),
+    ];
+    let target = ["--target", "x86_64-unknown-linux-gnu"];
+    let line = format!(
+        r#""{}/cc" "{{ws}}/target/debug/deps/x.o" "-lc" "-o" "{{ws}}/target/debug/deps/liba-xa.so""#,
+        bin.display()
+    );
+    let link = || link_proc_macro(&w, &ws, &line, &vars, &target);
+    assert_eq!(link(), STORED);
+    let description = last_block(&w).description;
+    let items = description["link_environment"]["known"]["items"].clone();
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == format!("{s}/libc.so.6")),
+        "E holds the library the script names: {description}"
+    );
+    assert_eq!(link(), REUSED);
+    fs::write(sys.join("libc.so.6"), Library::glibc(12).bytes()).unwrap();
+    fs::write(sys.join("libc.a"), b"!<arch>\nc of patch 12").unwrap();
+    assert_eq!(link(), REUSED, "another patch release of glibc 2.39");
+    let next = Library {
+        banner: Library::glibc(12)
+            .banner
+            .replace("release version 2.39", "release version 2.40"),
+        ..Library::glibc(12)
+    };
+    fs::write(sys.join("libc.so.6"), next.bytes()).unwrap();
+    assert_eq!(link(), STORED, "another release");
+    assert_eq!(link(), REUSED);
+    fs::write(sys.join("libc.so.6"), b"\x7fELF not glibc's").unwrap();
+    assert_eq!(
+        link(),
+        STORED,
+        "a library that is not glibc's, by its bytes"
+    );
+}
+
 // covers: B-4
 #[test]
 fn a_target_that_is_not_one_of_the_compilers_own_passes_through() {

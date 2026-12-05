@@ -277,7 +277,12 @@ metadata can't be found, and a tied proc macro,
   the C runtime the standard library asks for (`-lc`, `-lm`, `-lrt`, `-lpthread`, `-ldl`,
   `-lutil`, `-lgcc_s`, `-lgcc`, `-lgcc_eh`, `-lSystem`), with what their scripts name, and the
   folders themselves are, like E, the linker and the SDK, left out of what a dependent names a
-  movable proc macro by; any other library found there, which a crate asked for, is in it. *Rests
+  movable proc macro by; any other library found there, which a crate asked for, is in it.
+  [ADR 0199] When E is known the C runtime's places are not in the key either: E holds the file
+  `ld` takes for each of those names, found again at every link and lookup (B-37), and a place
+  it doesn't take decides nothing (a static `libc.a` beside `libc.so` in a dynamic link, which a
+  glibc patch release rewrites). They stay in the hint, for B-11, and in the key where E is
+  unknown. *Rests
   on:* the standard library calling the C runtime for services whose answer, for one input,
   doesn't follow its version. *Breaks if:* a macro's expansion depended on the C library's version
   (a locale, a time zone): B-24's inputs not told;
@@ -795,6 +800,42 @@ dependencies layer of its image (B-65), new bytes at every bake. E is the SHA-25
    `System/Library/CoreServices/SystemVersion.plist` by content, and the `-platform_version`
    triple.
 
+[ADR 0199] **A shared library of the GNU C Library** (an ELF shared library that defines a version
+named `GLIBC_` and a digit: `libc.so.6`, `libm.so.6`, the loader `ld-linux-x86-64.so.2`, …) is in
+the list, wherever it is met (a library a program on the way loads, a program's loader, a library
+a `-l` or a script leads to), by its **interface and release** instead of its SHA-256, and its
+entry says so (`by`: `glibc-interface`). That is: its ELF header (class, byte order, OS ABI and
+its version, type, machine, flags); the release its banner names, the version after
+`release version ` (`2.39`), without the words before it, which carry a distribution's patch level
+(`Ubuntu GLIBC 2.39-0ubuntu8.12`); its `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH`,
+`DT_FLAGS` and `DT_FLAGS_1`; the versions it defines and those it needs; the digest of its
+`.note.gnu.property` and of its processor attributes section; and each dynamic symbol by name,
+version and whether that version is hidden, binding and type, visibility, and whether it is
+undefined, absolute, common or defined, with the size of an object, a thread-local or a common
+symbol, and an object's or thread-local's alignment as a linker derives it for a copy (its
+section's, lowered to the largest power of two its address is a multiple of). No address and no
+function's size: a linker writes a reference to a shared library's function with neither. One
+function computes it (`linkenv::c_library_identity`), remembered in a process by path and stat.
+So two patch releases of one glibc release with the same interface are one E (Ubuntu 24.04's
+`libc6` `2.39-0ubuntu8.9` and `8.12`, whose `libc.so.6` and loader hold other code and one function
+of another size, and whose start files, `libc_nonshared.a` and scripts are the same bytes), and
+another release, a symbol or version more or less, or an object of another size is another. A
+static `libc.a`, the start files, `libc_nonshared.a` and any library that defines no such version
+(musl's `libc.so`, `libgcc_s.so.1`) stay by SHA-256: what a link copies into its output is in E by
+its bytes. *Rests on:* a linker taking from a shared library only what this lists: the names,
+versions and symbols that decide which references it binds, the version each records and the
+`DT_NEEDED` it writes, and an object's size and alignment, which decide a copy relocation (the
+same objects linked against either of those Ubuntu packages gave the same bytes with GNU `ld`
+2.42 and `rust-lld`: a proc macro, a build script, and C programs as PIE and not, with a copy
+relocation and a function whose address is taken; and mdBook's 572 blocks baked in the one image,
+each compiled and linked again in the other, 59 of them linked, were the same bytes); and a
+linker program loading two patch releases of one glibc release behaving alike, as it already does
+with the different code one `libc.so.6` runs on two CPUs (its string and memory functions are
+chosen by CPU as it loads, `IFUNC`), which E never held. *Breaks if:* a linker read more of a
+shared library than this lists; or a patch release changed the result a function a linker program
+calls gives for that program's input, beyond a crash or a vulnerability fixed: that program would
+write other bytes for one E, which the audit (B-16) finds.
+
 Where a file lies is in E only as far as the dry run's text says it (two installs of one image
 have the same text); the places searched and found empty are not in it. A file that appears
 earlier in a search (another `ld` earlier on `PATH`, a newer GCC beside the old one) changes
@@ -841,7 +882,9 @@ The first link of a run also hashes what no earlier link of the run did, about 2
 (`rust-lld` 122 MB, `libLTO.dylib` 69 MB) and 330 MB on Linux (`libLLVM` 155 MB, which the
 toolchain's tools load): 0.4 to 0.5 s on Linux and about 0.7 s on this Mac, whose SHA-256 is
 slow under load. A file of 8 MiB or more is hashed under a lock on its run digest's name, so the
-links a cold build starts at once hash it once and the others wait for it and read it.
+links a cold build starts at once hash it once and the others wait for it and read it. Reading a
+GNU C Library's interface costs about 1 ms for Ubuntu 24.04's `libc.so.6` (3156 symbols) and less
+for the others, once per process for each library and stat.
 
 **B-19 Every failure runs rustc.** An error computing a key or reading the store MUST end in
 rustc running as asked with nothing stored; an error putting a block's files in place ends in a

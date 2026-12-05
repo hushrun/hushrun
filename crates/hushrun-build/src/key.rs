@@ -490,7 +490,14 @@ impl Observed {
                         sdk: link.sdk.clone(),
                         environment: link.environment,
                         folders: link.folders.clone(),
-                        system: normalize(&link.system, "link system", |r| r.at.clone())?,
+                        // With E known, E holds the file `ld` takes for each name of the C
+                        // runtime, found again at every link and lookup (B-37); a place it
+                        // doesn't take (a static `libc.a` beside `libc.so` in a dynamic link)
+                        // decides nothing ([ADR 0199]).
+                        system: match link.environment {
+                            Some(_) => Vec::new(),
+                            None => normalize(&link.system, "link system", |r| r.at.clone())?,
+                        },
                     })
                 })
                 .transpose()?,
@@ -1250,6 +1257,11 @@ mod tests {
         assert_ne!(known.key().unwrap(), base.key().unwrap());
         assert_eq!(known.known_by().unwrap(), other_e.known_by().unwrap());
         assert_eq!(known.known_by().unwrap(), base.known_by().unwrap());
+        // With E known, the C runtime's places are E's: a place `ld` doesn't take (a static
+        // `libc.a` beside `libc.so`, which a glibc patch release rewrites) changes no key.
+        let mut known_other_c = with(&["/usr/lib/gcc/14", "/usr/lib"], 2, 1);
+        known_other_c.link.as_mut().unwrap().environment = Some(d(7));
+        assert_eq!(known.key().unwrap(), known_other_c.key().unwrap());
         // A library a crate asked for is in the name too.
         let asked = with(&["/usr/lib/gcc/14", "/usr/lib"], 1, 2);
         assert_ne!(base.key().unwrap(), asked.key().unwrap());

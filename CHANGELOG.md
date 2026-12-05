@@ -14,6 +14,19 @@ codes, environment variables, event formats, the ledger layout) are listed first
   with the same toolchain, so a sandbox whose toolchain lies elsewhere than CI's reuses the
   members' checks CI stored. Each member's clippy check compiles once more after the update.
 
+- **A glibc security update no longer rebuilds every build script and proc macro** ([ADR 0199](docs/adr/0199-a-glibc-patch-release-is-the-same-link.md),
+  B-37, B-6): a linked output's link environment holds a shared library of the GNU C Library
+  (`libc.so.6`, `libm.so.6`, the loader) by its interface and release (its symbols and versions,
+  an object's size, `2.39`) instead of its bytes, which a distribution's patch release changes
+  without changing what a link writes; and where the link environment is known, the places the C
+  runtime could be found in (a static `libc.a` a dynamic link never reads among them) are no
+  longer in the key beside it. A store baked on an image with Ubuntu's glibc 2.39-0ubuntu8.12 is
+  now reused in one with 8.9: clippy on mdBook reused 285 of 328 crates there, 248 before, and
+  every build script and proc macro had the key it had where it was baked. Another glibc
+  release, the start files, a static link's `libc.a` and every other library are keyed as
+  before. Keys of every linked output whose link environment is known change once (on macOS too,
+  where `-lSystem`'s places leave the key), so those compile once more and are stored again.
+
 ## [0.25.1] - 2026-12-05
 
 ### Changed
