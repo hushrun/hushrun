@@ -139,14 +139,14 @@ impl Source {
             let _ = fs::remove_dir_all(&staging);
             let _ = fs::remove_dir_all(&downloads);
         };
-        let digests = hushrun_artifact::Artifacts::layer_digests(image, manifest)
+        let served = hushrun_artifact::Artifacts::layers(image, manifest)
             .map_err(|e| self.refused(tag, e))?;
         let record = pulled::read(dest);
         let attempt = |carry: bool| -> Result<(u64, T, pulled::Record), String> {
             clean();
             let mut downloaded = 0;
             let mut layers = Vec::new();
-            for digest in &digests {
+            for (digest, size) in &served {
                 if carry
                     && let Some(files) = record.as_ref().and_then(|r| r.files_of(digest))
                     && pulled::carry(dest, &staging, unpack.root, files).is_ok()
@@ -160,7 +160,7 @@ impl Source {
                 }
                 let layer = downloads.join(digest.hex());
                 self.artifacts
-                    .pull_layer(image, digest, MOST_LAYER, &layer)
+                    .pull_layer(image, digest, *size, MOST_LAYER, &layer)
                     .map_err(|e| self.refused(tag, e))?;
                 downloaded += fs::metadata(&layer).map(|m| m.len()).unwrap_or(0);
                 let file = fs::File::open(&layer)

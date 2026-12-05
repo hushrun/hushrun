@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use hushrun_core::digest::Digest;
-use oci_client::client::{ClientConfig, ClientProtocol};
+use oci_client::client::{BlobResponse, ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::OciDescriptor;
 use oci_client::secrets::RegistryAuth;
@@ -29,7 +29,8 @@ use sha2::{Digest as _, Sha256};
 use crate::copy::media_type_of;
 use crate::credentials::{Credential, DockerConfig};
 use crate::registry::{
-    ArtifactError, BlobStream, Descriptor, MANIFEST_TYPES, Manifest, Mount, Registry, Repository,
+    ArtifactError, BlobStream, Descriptor, MANIFEST_TYPES, Manifest, Mount, Ranged, Registry,
+    Repository,
 };
 
 pub struct OciRegistry {
@@ -720,6 +721,41 @@ impl Registry for OciRegistry {
             });
         }
         Ok(written)
+    }
+
+    async fn pull_blob_range(
+        &self,
+        repository: &Repository,
+        digest: &Digest,
+        from: u64,
+        to: u64,
+        out: &mut (dyn for<'b> FnMut(&'b [u8]) -> Result<(), ArtifactError> + Send),
+    ) -> Result<Ranged, ArtifactError> {
+        let (source, _) = self.reference(repository, "latest").await?;
+        let descriptor = OciDescriptor {
+            media_type: "application/octet-stream".into(),
+            digest: digest.to_string(),
+            size: 0,
+            urls: None,
+            annotations: None,
+            ..OciDescriptor::default()
+        };
+        let what = repository.at_digest(digest);
+        let answer = self
+            .client
+            .pull_blob_stream_partial(&source, &descriptor, from, Some(to.saturating_sub(from)))
+            .await
+            .map_err(|e| map(&repository.host, &what, e))?;
+        // A 200 is the whole blob: dropped unread, so the connection closes.
+        let BlobResponse::Partial(pulled) = answer else {
+            return Ok(Ranged::Whole);
+        };
+        let mut stream = pulled.stream;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ArtifactError::Network(format!("{what}: {e}")))?;
+            out(&chunk)?;
+        }
+        Ok(Ranged::Part)
     }
 
     async fn referrers(

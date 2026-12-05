@@ -9,6 +9,7 @@ mod fake;
 pub mod hints;
 pub mod image;
 mod oci;
+mod ranged;
 mod registry;
 
 use std::sync::{Arc, Once};
@@ -19,7 +20,7 @@ pub use copy::{CopyReport, DEFAULT_CONCURRENCY, copy, media_type_of};
 pub use oci::OciRegistry;
 pub use registry::{
     ArtifactError, DOCKER_LIST, DOCKER_MANIFEST, Descriptor, ImageRef, MANIFEST_TYPES, Manifest,
-    Mount, OCI_INDEX, OCI_MANIFEST, Registry, Repository, valid_tag,
+    Mount, OCI_INDEX, OCI_MANIFEST, Ranged, Registry, Repository, valid_tag,
 };
 
 /// How to reach registries.

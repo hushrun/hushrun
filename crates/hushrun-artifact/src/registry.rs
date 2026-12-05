@@ -162,6 +162,15 @@ pub enum Mount {
     Declined,
 }
 
+/// \[ADR 0195\] How a registry answered a ranged GET of a blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ranged {
+    /// `206`: the bytes asked for, all handed on (or as many as came before the body ended).
+    Part,
+    /// `200`: the whole blob instead, none of it read.
+    Whole,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArtifactError {
     #[error("{host}: access denied: {detail}")]
@@ -278,6 +287,22 @@ pub trait Registry: Send + Sync + fmt::Debug {
         out.write_all(&bytes)
             .map_err(|e| ArtifactError::Invalid(format!("writing {digest}: {e}")))?;
         Ok(bytes.len() as u64)
+    }
+
+    /// \[ADR 0195\] Bytes `from..to` of a blob, each piece handed to `out` as it arrives, unchecked:
+    /// the caller checks the whole blob's digest. [`Ranged::Whole`] when the registry answered
+    /// with the whole blob instead (it knows no ranges), of which nothing was read. By default,
+    /// [`Ranged::Whole`]: a registry this client reads only whole.
+    async fn pull_blob_range(
+        &self,
+        repository: &Repository,
+        digest: &Digest,
+        from: u64,
+        to: u64,
+        out: &mut (dyn for<'b> FnMut(&'b [u8]) -> Result<(), ArtifactError> + Send),
+    ) -> Result<Ranged, ArtifactError> {
+        let _ = (repository, digest, from, to, out);
+        Ok(Ranged::Whole)
     }
 
     /// \[B-67\] The OCI referrers API's answer for `digest`, an image index, or `None` when the
