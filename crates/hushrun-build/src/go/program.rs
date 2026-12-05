@@ -45,7 +45,7 @@ use super::gocache::{self, GoCache};
 use super::toolchain::Toolchain;
 use crate::model::{Class, Kind, Mode, NotStored, Outcome};
 use crate::origin::Origin;
-use crate::relay::{self, Answer, Problem, Request};
+use crate::relay::{self, Answer, Problem, Request, Waiting};
 use crate::session::{Current, Entry, GoEntry};
 use crate::store::{NewFile, Store};
 
@@ -132,6 +132,11 @@ pub(crate) enum Clock {
     Wall,
     #[cfg(test)]
     Manual(Arc<Mutex<Instant>>),
+    /// [`Clock::Manual`], which also tells the test each time a wait on the relay found it silent,
+    /// at the time it read: the test's relay writes its next heartbeat only once the program
+    /// looked at the clock the relay moved, and found nothing.
+    #[cfg(test)]
+    Paced(Arc<Mutex<Instant>>, std::sync::mpsc::Sender<Instant>),
 }
 
 impl Clock {
@@ -139,8 +144,18 @@ impl Clock {
         match self {
             Clock::Wall => Instant::now(),
             #[cfg(test)]
-            Clock::Manual(at) => *lock(at),
+            Clock::Manual(at) | Clock::Paced(at, _) => *lock(at),
         }
+    }
+
+    /// A wait on the relay found it silent at `at`, read on this clock.
+    fn found_silent(&self, at: Instant) {
+        #[cfg(test)]
+        if let Clock::Paced(_, silent) = self {
+            let _ = silent.send(at);
+        }
+        #[cfg(not(test))]
+        let _ = (self, at);
     }
 }
 
@@ -788,7 +803,10 @@ impl Program {
     /// The program's own folder goes: Go reads nothing after `close`.
     fn close(&self, slot: &Slot) {
         self.drain();
-        for open in lock(&self.open).values().cloned().collect::<Vec<_>>() {
+        // Taken out of the lock first: an answer takes it again, and a guard in the `for` line
+        // would be held for the whole loop.
+        let open: Vec<Arc<Slot>> = lock(&self.open).values().cloned().collect();
+        for open in open {
             self.fall_back(&open);
         }
         // B-41: Go trims its cache only when its own disk cache closes, which a cache program
@@ -1438,15 +1456,25 @@ impl Program {
         }
         let share = self.current.as_ref()?.share.relay()?;
         // Each heartbeat of a relay still working on the answer is this request's life.
-        let answer = relay::ask_alive(&share.socket, request, wait, &mut || {
-            let now = self.clock.now();
-            *lock(&self.alive) = now;
-            WORKING.with(|working| {
-                if let Some(slot) = working.borrow().as_ref() {
-                    slot.touch(now);
+        // The silence is measured on the clock the watchdog reads.
+        let answer = relay::ask_alive(
+            &share.socket,
+            request,
+            wait,
+            &|| self.clock.now(),
+            &mut |waiting| match waiting {
+                Waiting::Heartbeat => {
+                    let now = self.clock.now();
+                    *lock(&self.alive) = now;
+                    WORKING.with(|working| {
+                        if let Some(slot) = working.borrow().as_ref() {
+                            slot.touch(now);
+                        }
+                    });
                 }
-            });
-        });
+                Waiting::Silent(at) => self.clock.found_silent(at),
+            },
+        );
         // No answer and no heartbeat for the whole wait: the relay is frozen or gone (ADR 0144).
         if answer.is_none() {
             self.set_relay_down();

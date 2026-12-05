@@ -80,6 +80,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
         .collect();
     let jobs = o.jobs.to_string();
 
+    // What the assertions accept and refuse, on fixtures: a scorer that drifted from init fails
+    // here, in seconds, not after the fetch and the runs.
+    step("testing the scorer");
+    python_run(&python, &tools.join("test_score.py"), &[], &[])?;
+
     step("fetching the corpus");
     let mut fetch = vec!["fetch", "--corpus"];
     let corpus_s = corpus.to_str().context("a UTF-8 path")?;

@@ -94,9 +94,9 @@ What a sandbox with `HUSHRUN_AGENT` has that a proxy sandbox lacks:
 - A proxy sandbox never uploads. What it compiles stays in its own store for the session, as an
   agent token's in CI. Sharing what such sandboxes build would need the backend to accept an
   unsigned writer, which this ADR rejects.
-- `HUSHRUN_AUTH=bearer` (`HUSHRUN_TOKEN` sent with no key) is the same kind of credential and still
-  maps to a person's row (reuse off until `build on`, and uploads that a machine-signing token gets
-  refused). Treating it as `Proxy` is a small follow-up, left out to keep this change to the proxy.
+- `HUSHRUN_AUTH=bearer` (`HUSHRUN_TOKEN` sent with no key) is the same kind of credential. This
+  change left it a person's row; [0197](0197-a-token-sent-with-no-key-is-a-build-credential-too.md)
+  makes both one build credential, decided in one place.
 - The registry pull of a baked store (`hushrun build pull`) still takes `HUSHRUN_REGISTRY_TOKEN`; it
   never sent the network's credential, and this changes nothing there.
 - A network that adds a person's token instead of an agent token is taken for an agent's sandbox:

@@ -110,7 +110,13 @@ impl Credential {
     ) -> Result<Credential, String> {
         Ok(match access {
             crate::results::BuildCredential::Token(token) => Credential::Token(token.clone()),
-            crate::results::BuildCredential::Proxy => Credential::Proxy(audience.to_string()),
+            // ADR 0193: an agent token with no key here is sent as the results requests send it.
+            crate::results::BuildCredential::Keyless(crate::results::Keyless::Bearer(token)) => {
+                Credential::Token(token.clone())
+            }
+            crate::results::BuildCredential::Keyless(crate::results::Keyless::Proxy) => {
+                Credential::Proxy(audience.to_string())
+            }
             crate::results::BuildCredential::Gitlab(crate::results::GitlabCi::Usable {
                 job,
                 ..

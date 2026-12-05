@@ -1173,7 +1173,7 @@ sandbox, reuses in the store and shares as one.
 **A credential the network adds** (ADR 0193). With `HUSHRUN_AUTH=proxy` (C-141) a run's build
 requests carry no token, as its results requests don't, and the sandbox's network adds the agent
 token for the backend's host: for this table it is an agent token's run
-(`results::BuildCredential::Proxy`), in a sandbox where no person is signed in to that backend. No
+(`results::BuildCredential::Keyless`), in a sandbox where no person is signed in to that backend. No
 machine key is there, and the backend stores no block a machine didn't sign (`begin`'s
 `Hushrun-Signature`), so the run reads only (`share::Caller::Agent`'s `signs`): it looks blocks up,
 downloads them and has the backend vouch for a baked store's (B-63) as any agent token's run does,
@@ -1183,6 +1183,12 @@ from the same function: sharing as the org's mode decides, uploading nothing. *R
 backend reading a keyless (`bearer`) agent token's repository's trusted scope as it reads an agent
 token's without the write setting. *Breaks if:* the network adds a person's token: the run is taken
 for an agent's in a sandbox, and reads that person's blocks without writing any.
+
+**A token sent with no key** (ADR 0197). `HUSHRUN_AUTH=bearer` (C-141), or a placeholder a hosted
+sandbox's network replaces, is the same row: an agent token with no machine key here, which reads
+only. Its build requests carry `HUSHRUN_TOKEN` as its results requests do. One function decides
+both modes for the results client and every build client (`results::Server::keyless`, giving
+`results::Keyless::Bearer` or `Proxy`).
 
 When `open` answers that sharing is off although the org shares, it gives one reason
 (`hushrun_core::blocks::OffReason`): `plan`, the org's plan includes no shared store; or

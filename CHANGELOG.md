@@ -6,6 +6,16 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `go` command no longer hangs when `close` finds a request still open** (B-40): the Go cache
+  program answered the requests a silent handler left open while it held the lock that each answer
+  takes, so `close` waited on itself and the `go` command never ended. It happened only when a
+  handler showed no life for the whole budget and `close` came before the watchdog answered.
+- **Build reuse honours `HUSHRUN_AUTH=bearer` too** ([ADR 0197](docs/adr/0197-a-token-sent-with-no-key-is-a-build-credential-too.md),
+  B-25): a token sent with no key is an agent token's that reads only, as with `proxy`, and build
+  requests carry it as results lookups do. One function decides both modes for every client.
+
 ## [0.25.1] - 2026-12-05
 
 ### Changed
