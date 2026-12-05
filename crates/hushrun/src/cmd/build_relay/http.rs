@@ -294,6 +294,54 @@ impl Client {
         }
     }
 
+    /// \[ADR 0202\] `POST {base}/{path}` with `body`, as [`Client::post_raw`] sends it (the
+    /// credential and the headers every build request carries), whose answer's body is read by
+    /// the caller as it comes: a pack. Its head waits at most `silence`, and each piece of the
+    /// body the client's own read timeout. A connection that failed at once is tried once more.
+    pub(crate) async fn post_for_body<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        silence: Duration,
+    ) -> Result<reqwest::Response, Failure> {
+        let bytes = serde_json::to_vec(body).map_err(|e| Failure::Failed(e.to_string()))?;
+        let url = format!("{}/{path}", self.base);
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let token = self.credential.authorization(&self.http, None).await?;
+            let mut request = self
+                .http
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(bytes.clone());
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
+            for (name, value) in self.credential.job_headers(path, &bytes) {
+                request = request.header(name, value);
+            }
+            if self.says_ci() {
+                request = request.header(hushrun_core::blocks::CI_HEADER, "1");
+            }
+            match tokio::time::timeout(silence, request.send()).await {
+                Err(_) => {
+                    return Err(Failure::Unreachable(format!(
+                        "{url}: no answer, and nothing for {}s",
+                        silence.as_secs_f32()
+                    )));
+                }
+                Ok(Ok(response)) => return Ok(response),
+                Ok(Err(err)) if tries < 2 && err.is_connect() && !err.is_timeout() => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(Err(err)) => {
+                    return Err(Failure::Unreachable(format!("{url}: {}", chain(&err))));
+                }
+            }
+        }
+    }
+
     /// The bearer token this client's requests carry now (B-31: an ID token minted for the org's
     /// URL, once its mint ends): what the backend's registry takes as a password, for the same
     /// caller.

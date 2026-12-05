@@ -481,7 +481,7 @@ impl Relay {
                                 // B-26: the store's host, named once, by its name alone.
                                 Err(err) => {
                                     if err.is_connect() {
-                                        relay.state().store_unreachable(&link.url);
+                                        relay.state().store_put_out_of_reach(&link.url);
                                     }
                                     None
                                 }

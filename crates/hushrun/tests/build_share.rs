@@ -1733,6 +1733,96 @@ fn a_sandbox_whose_network_adds_the_credential_reads_the_shared_store_and_upload
     assert!(!b.root.join("build.json").exists());
 }
 
+/// A machine that built and uploaded, and a sandbox beside it whose network adds the credential:
+/// what the store-detour tests start from.
+fn built_and_a_proxy_sandbox(dir: &Path, fake: &FakeBuild) -> Machine {
+    let a = Machine::new(dir, "a", None);
+    let (code, stderr) = a.build(fake);
+    assert_eq!(code, 0, "{stderr}");
+    let b = Machine::new(dir, "b", Some(&a.repo));
+    fake.add_credentials_as_a_proxy();
+    b
+}
+
+// covers: B-26
+#[test]
+fn packs_come_through_the_backend_when_the_stores_host_cant_be_reached_and_it_is_said_once() {
+    // ADR 0202: the sandbox's network allows the backend's host and not the store's: the first
+    // link fails to connect, and every pack comes through the backend's `get`, with no token.
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let b = built_and_a_proxy_sandbox(dir.path(), &fake);
+    fake.set_store_origin("http://127.0.0.1:9");
+    let before = fake.seen().len();
+    let stderr = proxy_run(&b, &fake, |_| {});
+    assert!(
+        stderr.contains("2 of 2 crates reused (2 from the shared store)"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("the shared store's host, 127.0.0.1, can't be reached from here: downloading through")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    let seen = &fake.seen()[before..];
+    let gets = seen.iter().filter(|s| s.route == route::GET).count();
+    assert_eq!(gets, 2, "{seen:?}");
+    assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
+}
+
+// covers: B-26
+#[test]
+fn a_proxys_refusal_of_the_stores_host_is_taken_for_out_of_reach_and_the_stores_own_403_isnt() {
+    // ADR 0202: an egress proxy that answers a host it doesn't allow with its own 403 (a page,
+    // not the store's XML error) is the network's refusal: packs come through the backend.
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let b = built_and_a_proxy_sandbox(dir.path(), &fake);
+    fake.set_store_refusal(Some((403, "Host not in allowlist\n")));
+    let stderr = proxy_run(&b, &fake, |_| {});
+    assert!(
+        stderr.contains("2 of 2 crates reused (2 from the shared store)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("downloading through"), "{stderr}");
+    // The store's own 403 (an expired link) is the store's word: nothing comes another way.
+    fake.set_store_refusal(Some((
+        403,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>",
+    )));
+    let c = Machine::new(dir.path(), "c", Some(&b.repo));
+    let gets = fake.count(route::GET);
+    let stderr = proxy_run(&c, &fake, |_| {});
+    assert!(stderr.contains("2 crates built, none reused"), "{stderr}");
+    assert!(!stderr.contains("downloading through"), "{stderr}");
+    assert_eq!(fake.count(route::GET), gets);
+}
+
+// covers: B-26
+#[test]
+fn a_backend_from_before_get_leaves_the_line_that_names_the_host_to_allow() {
+    // ADR 0202: a server without the route answers 404 as for any route it lacks: the run says
+    // which host to allow, as before, and asks the route no more.
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let b = built_and_a_proxy_sandbox(dir.path(), &fake);
+    fake.set_store_origin("http://127.0.0.1:9");
+    fake.fail(route::GET, 404, usize::MAX);
+    let stderr = proxy_run(&b, &fake, |_| {});
+    assert!(stderr.contains("2 crates built, none reused"), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("the shared store's host, 127.0.0.1, can't be reached from here: where this network allows only some hosts")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    // One `get` for each pack asked before the first answered, and none after.
+    assert!((1..=2).contains(&fake.count(route::GET)), "{stderr}");
+}
+
 /// Signs a person in on `m` for the fake's host, as `hushrun login` leaves the machine.
 fn sign_in(m: &Machine, fake: &FakeBuild) {
     let mut hosts = serde_json::Map::new();
@@ -1902,8 +1992,10 @@ fn a_fetch_whose_store_host_cant_be_reached_names_the_host_to_allow() {
     assert_eq!(code, 0, "{stderr}");
     let b = Machine::new(dir.path(), "b", Some(&a.repo));
     set_origin(&b, "https://github.com/acme/shop.git");
-    // The backend answers; its store's host doesn't.
+    // The backend answers; its store's host doesn't, and the backend is from before `get`
+    // (ADR 0202).
     fake.set_store_origin("http://127.0.0.1:9");
+    fake.fail(route::GET, 404, usize::MAX);
     let (said, stderr) = fetch(&b, &fake, &[]);
     assert!(said.contains("Fetched 0 compiled crates"), "{said}{stderr}");
     assert_eq!(
@@ -3480,6 +3572,65 @@ fn a_sandbox_whose_network_adds_the_credential_reads_a_store_baked_from_the_back
     let seen = &fake.seen()[before..];
     assert!(seen.iter().any(|s| s.route == route::LOOKUP), "{seen:?}");
     assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
+}
+
+// covers: B-25, B-63
+#[test]
+fn a_results_lookup_slower_than_the_checks_wait_leaves_open_to_decide_and_the_baked_store_is_vouched()
+ {
+    // ADR 0202: in a sandbox whose network adds the credential, the first request goes through
+    // the network's proxy (its name, TLS and the proxy), slower than the wait for a check never
+    // run here. The check starts before the run's results lookup has said whether the org
+    // shares; the build layer asks `open` instead of taking the silence for "no", so the baked
+    // store is vouched for and the shared store read.
+    let fake = FakeBuild::start();
+    fake.set_scopes(
+        Some("protected/github.com/acme/shop"),
+        &["protected/github.com/acme/shop"],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let a = Machine::new(dir.path(), "a", None);
+    let (code, _, stderr) = ci_build(&a, &fake, |_| {});
+    assert_eq!(code, 0, "{stderr}");
+    let baked = dir.path().join("baked");
+    let mut bake = a.hushrun(&fake);
+    in_github_actions(&mut bake, &fake, &a.root.join("runner-temp-bake"));
+    let bake = bake
+        .args([
+            "build",
+            "bake",
+            "--from",
+            "backend",
+            "--check",
+            "build",
+            "--trusted",
+        ])
+        .args(["--format", "json", "--out"])
+        .arg(&baked)
+        .output()
+        .unwrap();
+    assert!(bake.status.success(), "{bake:?}");
+
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    set_origin(&b, "https://github.com/acme/shop.git");
+    fake.add_credentials_as_a_proxy();
+    // The results lookup answers after the check has started: the check waits 300 ms for it.
+    fake.delay(route::RESULTS, Duration::from_secs(2));
+    let output = b
+        .hushrun(&fake)
+        .env_remove("HUSHRUN_TOKEN")
+        .env_remove("HUSHRUN_BUILD")
+        .env("HUSHRUN_AUTH", "proxy")
+        .env("HUSHRUN_BUILD_LOWER", &baked)
+        .env("HUSHRUN_LOOKUP_WAIT_MS", "300")
+        .args(["run", "build", "--", "cargo", "build", "--offline"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("didn't answer within"), "{stderr}");
+    assert!(!stderr.contains("nothing here verifies it"), "{stderr}");
+    assert!(stderr.contains("(2 from the baked store)"), "{stderr}");
 }
 
 /// [`workspace`] with a program beside `app`'s library: `app/src/main.rs`.

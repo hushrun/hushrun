@@ -148,18 +148,25 @@ fn sharing_of(mode: Mode, why_off: Off) -> Sharing {
 /// says so.
 pub fn what_a_run_does(caller: Caller, local: Mode, own: Mode, org: Org) -> Does {
     let (local, sharing) = modes(caller, local, own, org);
-    let reads_only = matches!(
-        caller,
-        Caller::Ci {
-            id_token: false,
-            ..
-        } | Caller::Agent { signs: false, .. }
-    );
+    let reads_only = reads_only(caller);
     Does {
         local,
         sharing,
         uploads: !reads_only && !matches!(sharing, Sharing::Off(_)),
     }
+}
+
+/// Whether `caller` uploads nothing whatever the org says, the one definition: a CI job without
+/// its own ID token (an agent token there, B-31), or an agent whose machine key isn't here (the
+/// sandbox's network adds its token, ADR 0193).
+pub fn reads_only(caller: Caller) -> bool {
+    matches!(
+        caller,
+        Caller::Ci {
+            id_token: false,
+            ..
+        } | Caller::Agent { signs: false, .. }
+    )
 }
 
 fn modes(caller: Caller, local: Mode, own: Mode, org: Org) -> (Mode, Sharing) {

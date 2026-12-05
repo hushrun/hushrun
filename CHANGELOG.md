@@ -53,6 +53,24 @@ codes, environment variables, event formats, the ledger layout) are listed first
   printed no `build:` line; its test build reused 176 of 296 crates, against 234 with 0.25.0).
   What the server's last lookup answer here said of sharing now stands, and `open` decides as
   before.
+- **A slow first lookup no longer costs a sandbox its shared store** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-25, B-63): outside CI, when the check starts before the run's results lookup has answered (a
+  sandbox's first request through its network's proxy is slower than the wait for a check never run
+  there), `hushrun run NAME -- COMMAND` lets the build layer's `open` say whether the org shares
+  instead of taking the silence for "no". In Claude Code on the web a pulled baked store is vouched
+  for again, and the shared store is read.
+- **Packs come through the backend when the store's host is out of reach** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-26): a download whose link can't connect, or that a proxy refuses with an answer of its own, is
+  asked of the backend (`POST {base}/v0/build/blocks/get`, a backend route deployed with this), and
+  every later pack of the run goes there at once; one line names the host to allow for faster
+  downloads. A backend without the route leaves the line that names the host to allow, as before.
+- **A proxy's refusal of the storage host is taken for out of reach** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-240): `hushrun build pull` and `hushrun packages pull` pull through the registry also when the
+  network answers the redirect's host with its own 403 (or 407, 451, 502, 503, 504, 511) instead of
+  the store's XML error, as they did for a failed connection.
+- **No unkeyed-values line from a run that uploads nothing** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-24): `build: N crates stay on this machine: their outputs hold the value of …` is said only by a
+  run that would upload; a sandbox whose network adds the credential reads only.
 
 ## [0.25.1] - 2026-12-05
 

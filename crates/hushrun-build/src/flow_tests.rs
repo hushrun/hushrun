@@ -690,6 +690,11 @@ fn settle() {
 impl World {
     /// Gives the run a relay (B-26): `session.json` names one, run by `org` on a fake host.
     fn share(&mut self, org: &str) {
+        self.share_as(org, false);
+    }
+
+    /// [`World::share`], for a run that reads only (`reads_only`, ADR 0202) or uploads too.
+    fn share_as(&mut self, org: &str, reads_only: bool) {
         let socket = self.dir.path().join("no-relay.sock");
         self.session
             .set_share(session::Share {
@@ -701,6 +706,7 @@ impl World {
                     credential: crate::origin::fingerprint("hru_test"),
                 },
                 repository: "test/repo".into(),
+                reads_only,
             })
             .unwrap();
     }
@@ -5596,6 +5602,23 @@ fn an_output_holding_an_unkeyed_secret_stays_here_and_only_its_name_is_written()
     let counts = session::Counts::of(Mode::On, 0, &w.session.current().entries());
     assert_eq!(counts.unkeyed, 1);
     assert_eq!(counts.unkeyed_variables, ["FOO_TOKEN"]);
+}
+
+// covers: B-24
+#[test]
+fn a_run_that_uploads_nothing_says_nothing_of_the_unkeyed_values_that_would_hold_blocks_back() {
+    // ADR 0202: the line says why blocks don't go up; from a run that reads only (a sandbox
+    // whose network adds the credential), none would go up anyway.
+    for (reads_only, said) in [(false, true), (true, false)] {
+        let (mut w, _) = with_value_in_output("FOO_TOKEN", "s3cr3t-value-1234", false);
+        w.share_as("acme", reads_only);
+        let summary = w.session.finish(SystemTime::now());
+        let line = summary
+            .lines()
+            .iter()
+            .any(|line| line.contains("FOO_TOKEN, which no key holds"));
+        assert_eq!(line, said, "{reads_only}: {:?}", summary.lines());
+    }
 }
 
 // covers: B-24

@@ -968,8 +968,10 @@ fn a_store_host_that_cant_be_reached_is_named_once_and_nothing_more() {
         pairs.push(Pair(address(&step), address(&key)));
     }
     fake.set_manifest(pairs.clone());
-    // The backend answers; its links point at a host nothing listens on.
+    // The backend answers; its links point at a host nothing listens on, and it sends no pack
+    // itself (a server from before `get`, ADR 0202).
     fake.set_store_origin("http://127.0.0.1:9");
+    fake.fail(route::GET, 404, usize::MAX);
     let b = machine();
     let relay = start(&fake, &b, |_| {});
     begin(&relay, &b);

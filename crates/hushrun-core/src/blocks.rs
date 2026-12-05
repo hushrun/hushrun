@@ -51,6 +51,9 @@ pub const BEGIN_PATH: &str = "v0/build/blocks/begin";
 pub const COMMIT_PATH: &str = "v0/build/blocks/commit";
 pub const CLOSE_PATH: &str = "v0/build/close";
 pub const REPORT_PATH: &str = "v0/build/blocks/report";
+/// \[ADR 0202\] One block's pack, sent by the server from its object store: for a client that
+/// can't reach the store a `get` link points at.
+pub const GET_PATH: &str = "v0/build/blocks/get";
 
 /// The most addresses one lookup, of blocks or of hints, asks for.
 pub const MOST_LOOKUP: usize = 500;
@@ -625,6 +628,53 @@ pub struct LookupRequest {
     /// again for every request. A server that doesn't read it ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+}
+
+/// \[ADR 0202\] `POST v0/build/blocks/get`: the pack of one block a lookup with `fetch` would
+/// link to, sent by the server, as `application/octet-stream` of the row's size. 404 with the code
+/// [`NOT_SERVED`] for a block the caller's lookup wouldn't find; any other 404 or a 405 is a
+/// server from before the route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequest {
+    pub kind: String,
+    pub address: Hex32,
+    /// The run's repository, as in [`OpenRequest::repository`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// The workspace's commit, as in [`OpenRequest::commit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// \[ADR 0202\] The error code of a `get` for a block the caller isn't served.
+pub const NOT_SERVED: &str = "not_served";
+
+/// \[ADR 0202\] Whether `body`, the start of an answer that isn't a success, is an object store's
+/// own error: the XML `<Error>` with a `<Code>` that every store taking the S3 way of signing
+/// answers (R2, S3, GCS's XML API, MinIO), for an expired link's 403 as for a missing object's
+/// 404. Anything else on a link's host (a proxy's refusal page, a text, nothing) didn't come from
+/// the store: the network between refused the request.
+pub fn is_store_error(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let text = match text.strip_prefix("<?xml") {
+        Some(rest) => rest
+            .split_once("?>")
+            .map_or("", |(_, after)| after)
+            .trim_start(),
+        None => text,
+    };
+    text.starts_with("<Error>") && text.contains("<Code>")
+}
+
+/// \[ADR 0202\] Whether an answer of `status` with `body` (its start) to a request for an
+/// object store's link is the network's refusal rather than the store's: a status a proxy refuses
+/// with (403, 407, 451, 502, 503, 504, 511) and a body that isn't the store's own error
+/// ([`is_store_error`]). The store's expired link (an XML 403), its missing object (404) and its
+/// own failures stay the store's.
+pub fn refused_by_network(status: u16, body: &[u8]) -> bool {
+    matches!(status, 403 | 407 | 451 | 502 | 503 | 504 | 511) && !is_store_error(body)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2987,6 +2987,14 @@ impl BuildAccess {
         self.credential.as_ref().is_some_and(BuildCredential::sends)
     }
 
+    /// \[ADR 0202\] The run can send, and no answer of this run's said whether the org shares:
+    /// its results lookup got no answer, or none yet when the wait for a check ran out (a
+    /// sandbox's first request through its network's proxy is slower than that wait). Silence
+    /// is no "the org doesn't share": outside CI `open` says ([`crate::cmd::wrap`]).
+    pub fn unanswered(&self) -> bool {
+        self.sends() && !self.answered && !self.shares
+    }
+
     /// B-25, B-48: no results lookup of this run said whether the org shares, though the run can
     /// send (a GitLab job with its ID token and no token to look results up with): `open` does.
     pub fn open_decides(&self) -> bool {
