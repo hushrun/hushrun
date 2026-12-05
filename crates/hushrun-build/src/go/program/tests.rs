@@ -193,19 +193,35 @@ impl Machine {
     /// Serves `steps` in order, each sent once that many lines were answered (the first line
     /// counts), with the `go` command's arguments `args`: every answer.
     fn serve_steps(&self, steps: &[(usize, String)], args: &'static str) -> Vec<Value> {
+        self.serve_steps_on(steps, args, Clock::Wall)
+    }
+
+    /// [`Machine::serve_steps`], the program reading the time from `clock`.
+    fn serve_steps_on(
+        &self,
+        steps: &[(usize, String)],
+        args: &'static str,
+        clock: Clock,
+    ) -> Vec<Value> {
         let out = Out::default();
         let input = Steps {
             out: out.clone(),
             steps: steps.iter().cloned().collect(),
             now: Vec::new(),
         };
-        serve_with(
+        serve_clocked(
             BufReader::new(input),
             Box::new(out.clone()),
             self.env.clone(),
             Box::new(move |_| Ok(args.to_string())),
+            clock,
         );
         out.lines()
+    }
+
+    /// Whether a call to the run's relay failed or timed out, as the session says (F10).
+    fn relay_down(&self) -> bool {
+        self.current().folder.join(RELAY_DOWN).exists()
     }
 
     /// Serves `input` with the `go` command's arguments `args`: every answer.
@@ -555,14 +571,73 @@ impl Machine {
 }
 
 /// What the test relay does with each line, once it has passed the line on to the test.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Says {
     /// Answers this line.
     Line(&'static str),
-    /// Never answers: the asker's wait runs out.
-    Nothing,
+    /// Never answers, and moves `clock` on by `by` once it heard the line: the asker's wait
+    /// runs out on the clock the program reads, however fast the machine is. It holds the
+    /// connection until the asker hangs up.
+    Nothing {
+        clock: Arc<Mutex<Instant>>,
+        by: Duration,
+    },
     /// Closes the connection unanswered: the asker's call fails at once.
     HangsUp,
+    /// Works on a `go_fetch` for a while, then answers `none`; answers anything else at once.
+    Working(Paced),
+}
+
+/// A fetch the relay works on for `beats` heartbeats (ADR 0144), on the clock the program reads
+/// ([`Clock::Paced`]): before each it moves the clock on by `step`, and writes it only once the
+/// program looked at the clock since and found the relay silent, so that the program measured
+/// that silence. How long the fetch takes, and every silence in it, are the test's to say,
+/// whatever the machine's speed.
+#[derive(Clone)]
+struct Paced {
+    clock: Arc<Mutex<Instant>>,
+    silent: Arc<Mutex<mpsc::Receiver<Instant>>>,
+    step: Duration,
+    beats: u32,
+}
+
+impl Paced {
+    /// The fetch, and the clock the program reads, which tells it of each silence found.
+    fn new(step: Duration, beats: u32) -> (Paced, Clock) {
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let (tx, rx) = mpsc::channel();
+        let paced = Paced {
+            clock: clock.clone(),
+            silent: Arc::new(Mutex::new(rx)),
+            step,
+            beats,
+        };
+        (paced, Clock::Paced(clock, tx))
+    }
+
+    fn work(&self, mut stream: &std::os::unix::net::UnixStream) {
+        for _ in 0..self.beats {
+            let moved = {
+                let mut clock = lock(&self.clock);
+                *clock += self.step;
+                *clock
+            };
+            // A silence found at an earlier time was before the clock moved. Five minutes with
+            // none found is a hang (the program gave up on the relay): the relay goes, and the
+            // test fails on what the program did rather than going on.
+            loop {
+                match lock(&self.silent).recv_timeout(Duration::from_secs(300)) {
+                    Ok(at) if at >= moved => break,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+            if stream.write_all(b" ").is_err() {
+                return;
+            }
+        }
+        let _ = stream.write_all(b"{\"answer\":\"none\"}\n");
+    }
 }
 
 /// A relay that takes every connection and does what `says` says with each line. A line is in
@@ -575,17 +650,26 @@ fn relay(dir: &Path, says: Says) -> (PathBuf, mpsc::Receiver<Value>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
-            let tx = tx.clone();
+            let (tx, says) = (tx.clone(), says.clone());
             std::thread::spawn(move || {
                 let mut line = String::new();
                 if BufReader::new(&stream).read_line(&mut line).is_ok() && !line.is_empty() {
-                    let _ = tx.send(serde_json::from_str::<Value>(line.trim()).unwrap());
+                    let asked: Value = serde_json::from_str(line.trim()).unwrap();
+                    let fetch = asked["op"] == "go_fetch";
+                    let _ = tx.send(asked);
                     match says {
                         Says::Line(answer) => {
                             let _ = (&stream).write_all(format!("{answer}\n").as_bytes());
                         }
-                        Says::Nothing => std::thread::sleep(Duration::from_secs(30)),
+                        Says::Nothing { clock, by } => {
+                            *lock(&clock) += by;
+                            let _ = (&stream).read(&mut [0u8; 1]);
+                        }
                         Says::HangsUp => {}
+                        Says::Working(paced) if fetch => paced.work(&stream),
+                        Says::Working(_) => {
+                            let _ = (&stream).write_all(b"{\"answer\":\"none\"}\n");
+                        }
                     }
                 }
             });
@@ -675,13 +759,22 @@ fn an_archive_whose_compile_printed_or_that_holds_native_code_stays_here() {
         let key = crate::go::key(&action, &identity);
         assert!(m.store().block(&key).unwrap().is_none());
     }
-    let locals: Vec<Local> = m
+    // Each package's reason, by its key: Go has its answer before the program decides what to
+    // keep, so the next put's handler may log first, and the order of the lines is not promised.
+    let locals: HashMap<Digest, Local> = m
         .current()
         .entries()
         .into_iter()
-        .filter_map(|e| e.go.and_then(|g| g.local))
+        .filter_map(|e| Some((e.key?, e.go?.local?)))
         .collect();
-    assert_eq!(locals, vec![Local::Printed, Local::Native]);
+    let key = |action: &[u8; 32]| crate::go::key(action, &identity);
+    assert_eq!(
+        locals,
+        HashMap::from([
+            (key(&printed), Local::Printed),
+            (key(&native), Local::Native)
+        ])
+    );
     assert!(heard.try_iter().all(|t| t["op"] != "go_built"));
 }
 
@@ -689,11 +782,19 @@ fn an_archive_whose_compile_printed_or_that_holds_native_code_stays_here() {
 #[test]
 fn after_one_relay_call_times_out_the_command_asks_it_nothing_more() {
     let dir = tempfile::tempdir().unwrap();
-    let (socket, heard) = relay(dir.path(), Says::Nothing);
+    // A budget of ten minutes, the relay's wait half of it, on a clock that moves only when the
+    // relay moves it: once it heard the first fetch, by the whole wait and no more, so the wait
+    // runs out and the watchdog's budget doesn't, however fast the machine is.
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let says = Says::Nothing {
+        clock: clock.clone(),
+        by: Duration::from_secs(300),
+    };
+    let (socket, heard) = relay(dir.path(), says);
     let mut m = Machine::new().with_session(Some("none"), Some(&socket));
-    m.env.insert(BUDGET_VAR.into(), "600".into());
+    m.env.insert(BUDGET_VAR.into(), "600000".into());
     // One after another, as Go asks for a package once its imports are done.
-    let lines = m.serve_steps(
+    let lines = m.serve_steps_on(
         &[
             (1, get(1, &[13u8; 32])),
             (2, get(2, &[14u8; 32])),
@@ -701,6 +802,7 @@ fn after_one_relay_call_times_out_the_command_asks_it_nothing_more() {
             (4, close(4)),
         ],
         "go build ./...",
+        Clock::Manual(clock),
     );
     let answers = by_id(&lines);
     for id in 1..=3 {
@@ -712,8 +814,10 @@ fn after_one_relay_call_times_out_the_command_asks_it_nothing_more() {
     let asked: Vec<Value> = heard.try_iter().collect();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0]["op"], "go_fetch");
+    assert!(m.relay_down());
     let lines = m.serve(&[get(1, &[16u8; 32]), close(2)].concat(), "go build ./...");
     assert_eq!(by_id(&lines)[&1]["Miss"], true);
+    assert_eq!(heard.try_iter().count(), 0);
 }
 
 // covers: B-40
@@ -783,6 +887,36 @@ fn a_store_hit_the_watchdog_answered_first_records_no_reuse() {
 
 // covers: B-40
 #[test]
+fn close_answers_a_request_its_handler_left_open() {
+    // `close` gives up on a handler silent past the budget and answers what it left open itself,
+    // whether or not the watchdog got there first. An answer takes the lock on the open requests,
+    // so it must not be given while `close` still holds that lock.
+    let m = Machine::new();
+    let out = Out::default();
+    let program = Arc::new(Program::new(
+        Box::new(out.clone()),
+        m.env.clone(),
+        Box::new(|_| Ok("go build".into())),
+    ));
+    lock(&program.open).insert(1, Arc::new(Slot::new(1, Fallback::Miss, Instant::now())));
+    let (closed, done) = mpsc::channel();
+    {
+        let program = program.clone();
+        std::thread::spawn(move || {
+            program.close(&Slot::new(2, Fallback::Close, Instant::now()));
+            let _ = closed.send(());
+        });
+    }
+    // Five minutes with `close` not done is a hang, and fails the test rather than going on.
+    done.recv_timeout(Duration::from_secs(300))
+        .expect("close hung answering the request left open");
+    let answers = by_id(&out.lines());
+    assert_eq!(answers[&1]["Miss"], true);
+    assert_eq!(answers[&2], json!({"ID": 2}));
+}
+
+// covers: B-40
+#[test]
 fn a_relay_that_failed_is_asked_nothing_by_the_runs_later_go_commands() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, heard) = relay(dir.path(), Says::HangsUp);
@@ -804,50 +938,30 @@ fn a_relay_that_failed_is_asked_nothing_by_the_runs_later_go_commands() {
 #[test]
 fn a_fetch_that_outlasts_its_wait_on_a_live_relay_leaves_it_on() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("relay.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let (tx, heard) = mpsc::channel::<Value>();
-    // A fetch takes longer than the program waits on a silent relay, and the relay says it is
-    // working all along (ADR 0144): a heartbeat many times within the silence.
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut line = String::new();
-                if BufReader::new(&stream).read_line(&mut line).is_ok() && !line.is_empty() {
-                    let asked: Value = serde_json::from_str(line.trim()).unwrap();
-                    let fetch = asked["op"] == "go_fetch";
-                    let _ = tx.send(asked);
-                    if fetch {
-                        let working = Instant::now() + Duration::from_secs(3);
-                        while Instant::now() < working {
-                            std::thread::sleep(Duration::from_millis(20));
-                            let _ = (&stream).write_all(b" ");
-                        }
-                    }
-                    let _ = (&stream).write_all(b"{\"answer\":\"none\"}\n");
-                }
-            });
-        }
-    });
+    // A budget of ten minutes, the relay's wait half of it, on a clock that moves only when the
+    // relay moves it. Each fetch takes 700 s, past the wait and the budget both, and the relay
+    // says it is working all along (ADR 0144): a heartbeat every 100 s, a third of the wait.
+    let (paced, clock) = Paced::new(Duration::from_secs(100), 7);
+    let (socket, heard) = relay(dir.path(), Says::Working(paced));
     let mut m = Machine::new().with_session(Some("none"), Some(&socket));
-    // A silence of 1.5 s against heartbeats every 20 ms; the fetch takes twice the silence.
-    m.env.insert(BUDGET_VAR.into(), "3000".into());
-    let lines = m.serve_steps(
+    m.env.insert(BUDGET_VAR.into(), "600000".into());
+    let lines = m.serve_steps_on(
         &[
             (1, get(1, &[32u8; 32])),
             (2, get(2, &[33u8; 32])),
             (3, close(3)),
         ],
         "go build ./...",
+        clock,
     );
     assert_eq!(by_id(&lines).len(), 4);
-    let fetches = |told: &[Value]| told.iter().filter(|a| a["op"] == "go_fetch").count();
-    let asked = hear_until(&heard, |told| fetches(told) >= 2);
+    // Each fetch line is heard before the relay works on it, and the program waited for both
+    // answers: all of them are in the channel by now.
+    let fetches: Vec<Value> = heard.try_iter().filter(|a| a["op"] == "go_fetch").collect();
     assert_eq!(
-        fetches(&asked),
+        fetches.len(),
         2,
-        "the second get asked the relay too: {asked:?}"
+        "the second get asked the relay too: {fetches:?}"
     );
+    assert!(!m.relay_down());
 }

@@ -25,6 +25,10 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Fixed
 
+- **A `go` command no longer hangs when `close` finds a request still open** (B-40): the Go cache
+  program answered the requests a silent handler left open while it held the lock that each answer
+  takes, so `close` waited on itself and the `go` command never ended. It happened only when a
+  handler showed no life for the whole budget and `close` came before the watchdog answered.
 - **Build reuse works where the sandbox's network adds the credential** ([ADR 0193](docs/adr/0193-build-reuse-with-a-credential-the-network-adds.md),
   B-25): with `HUSHRUN_AUTH=proxy`, as in Claude Code on the web, `hushrun run NAME -- COMMAND`
   reuses compiled code as an agent's sandbox does, following the org's sharing with no `hushrun
