@@ -34,6 +34,8 @@ pub const CLEARED: &[&str] = &[
     "HUSHRUN_PROVIDER",
     "HUSHRUN_INSIDE_RUN",
     "HUSHRUN_UNITS",
+    // Its log lines on stderr are no line a test reads.
+    "HUSHRUN_LOG",
     "HUSHRUN_TESTS_LEAVE_OUT",
     "HUSHRUN_TESTS_EVENTS",
     "HUSHRUN_INVOKED_BY",
