@@ -1110,6 +1110,7 @@ fn linked_description(
             reasons: Vec::new(),
             externs: Vec::new(),
             variables: Vec::new(),
+            proof: Default::default(),
             link_environment: None,
         },
         outputs: vec![Output {

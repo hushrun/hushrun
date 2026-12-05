@@ -5621,6 +5621,163 @@ fn a_run_that_uploads_nothing_says_nothing_of_the_unkeyed_values_that_would_hold
     }
 }
 
+/// How a run takes part in a shared store, for [`with_value_by_chance`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sharing {
+    Uploads,
+    ReadsOnly,
+    Not,
+}
+
+/// [ADR 0203] One compile of library `a` whose source holds `value` (a doc comment that happens
+/// to hold it, as `clap_complete`'s holds `/bin/bash`), with `name` set to it; `leak`, a variable
+/// the compile also writes into its outputs without the dep-info naming it. The relay that heard
+/// of the block, and what it was told.
+fn with_value_by_chance(
+    vars: &[(&str, &str)],
+    value: &str,
+    leak: Option<&str>,
+    sharing: Sharing,
+) -> (World, Result, Rc<RefCell<RelayStandIn>>, PathBuf) {
+    let mut w = world(Mode::On);
+    match sharing {
+        Sharing::Uploads => w.share_as("acme", false),
+        Sharing::ReadsOnly => w.share_as("acme", true),
+        Sharing::Not => {}
+    }
+    let ws = w.checkout("ws");
+    fs::write(
+        ws.join("a/src/lib.rs"),
+        format!("//! Completes for a shell such as `{value}`.\nmod foo;\n"),
+    )
+    .unwrap();
+    w.plan(
+        "a",
+        Plan {
+            leak_var: leak.map(str::to_string),
+            ..Plan::default()
+        },
+    );
+    settle();
+    let relay = relay_answering(|_| Some(Answer::Ok));
+    let r = call_by_chance(&w, &ws, vars, &relay, false);
+    assert_eq!(r.outcome(), STORED, "{}", r.stderr);
+    (w, r, relay, ws)
+}
+
+fn call_by_chance(
+    w: &World,
+    ws: &Path,
+    vars: &[(&str, &str)],
+    relay: &Rc<RefCell<RelayStandIn>>,
+    audit: bool,
+) -> Result {
+    let vars: Vec<(String, String)> = vars
+        .iter()
+        .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+        .collect();
+    let stand_in = relay.clone();
+    w.call_with(ws, "a", &[], move |fake| {
+        from_a_registry(fake);
+        fake.vars.extend(vars);
+        fake.relay = Some(stand_in);
+        fake.audit = audit;
+    })
+}
+
+/// Whether the relay was told of a block that may leave the machine.
+fn heard_portable(relay: &Rc<RefCell<RelayStandIn>>) -> bool {
+    relay
+        .borrow()
+        .asked
+        .iter()
+        .any(|r| matches!(r, Request::Built { portable: true, .. }))
+}
+
+// covers: B-24
+#[test]
+fn a_value_in_the_outputs_by_chance_is_proved_by_a_second_compile_and_the_block_may_leave() {
+    // ADR 0203: `/bin/bash` is in a dependency's doc comment, so in its metadata; a second
+    // compile with `SHELL` set to another value gives the same bytes, and the block goes up.
+    let shell = [("SHELL", "/bin/bash")];
+    let (w, r, relay, _) = with_value_by_chance(&shell, "/bin/bash", None, Sharing::Uploads);
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert_eq!(r.seen.compiles.len(), 2, "the compile and its proof");
+    assert!(portable.portable, "{portable:?}");
+    assert_eq!(portable.variables, ["SHELL"], "named, with the verdict");
+    assert_eq!(portable.proof, crate::portable::ValueProof::Same);
+    assert!(heard_portable(&relay));
+    let counts = session::Counts::of(Mode::On, 0, &w.session.current().entries());
+    assert_eq!(counts.unkeyed, 0);
+
+    // The same compile that also writes `SHELL`'s value into its outputs: the second compile's
+    // bytes differ, and the block stays here as before.
+    let (_, r, relay, _) =
+        with_value_by_chance(&shell, "/bin/bash", Some("SHELL"), Sharing::Uploads);
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert_eq!(r.seen.compiles.len(), 2);
+    assert!(!portable.portable, "{portable:?}");
+    assert_eq!(portable.variables, ["SHELL"]);
+    assert_eq!(portable.proof, crate::portable::ValueProof::Differed);
+    assert!(!heard_portable(&relay));
+
+    // Another variable with the same value, one the search doesn't look for (the shell's `_`),
+    // is what the compile writes: it is changed in the proof too, and the block stays.
+    let (_, r, relay, _) = with_value_by_chance(
+        &[("SHELL", "/bin/bash"), ("_", "/bin/bash")],
+        "/bin/bash",
+        Some("_"),
+        Sharing::Uploads,
+    );
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert!(!portable.portable, "{portable:?}");
+    assert_eq!(portable.variables, ["SHELL"]);
+    assert!(!heard_portable(&relay));
+}
+
+// covers: B-24
+#[test]
+fn a_value_by_chance_is_proved_only_where_the_block_could_leave() {
+    let shell = [("SHELL", "/bin/bash")];
+    // A run that uploads nothing, and one that doesn't share: no block would go up.
+    for sharing in [Sharing::ReadsOnly, Sharing::Not] {
+        let (_, r, _, _) = with_value_by_chance(&shell, "/bin/bash", None, sharing);
+        let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+        assert_eq!(r.seen.compiles.len(), 1, "{sharing:?}");
+        assert_eq!(portable.variables, ["SHELL"], "{sharing:?}");
+        assert!(portable.proof.not_tried(), "{sharing:?}");
+    }
+    // A secret's value stays here even where it is in the sources: the block would carry it.
+    let (_, r, relay, _) = with_value_by_chance(
+        &[("FOO_TOKEN", "s3cr3t-value-1234")],
+        "s3cr3t-value-1234",
+        None,
+        Sharing::Uploads,
+    );
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert_eq!(r.seen.compiles.len(), 1);
+    assert_eq!(portable.variables, ["FOO_TOKEN"]);
+    assert!(!heard_portable(&relay));
+}
+
+// covers: B-24
+#[test]
+fn a_value_by_chance_is_proved_once_per_block() {
+    for leak in [None, Some("SHELL")] {
+        let shell = [("SHELL", "/bin/bash")];
+        let (w, first, relay, ws) =
+            with_value_by_chance(&shell, "/bin/bash", leak, Sharing::Uploads);
+        let verdict = first.entry.unwrap().portable.unwrap();
+        // The audit compiles the block it found again: the verdict stored with it holds.
+        fs::remove_file(w.rlib(&ws, "a")).unwrap();
+        let again = call_by_chance(&w, &ws, &shell, &relay, true);
+        let entry = again.entry.unwrap();
+        assert!(entry.found, "{leak:?}: {entry:?}");
+        assert_eq!(again.seen.compiles.len(), 1, "{leak:?}");
+        assert_eq!(entry.portable.unwrap(), verdict, "{leak:?}");
+    }
+}
+
 // covers: B-24
 #[test]
 fn a_long_value_no_ci_set_holds_its_block_back_and_ci_values_and_keyed_ones_dont() {

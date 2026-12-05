@@ -8,6 +8,16 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Changed
 
+- **A block whose outputs hold a variable's value by coincidence goes up after a second compile**
+  ([ADR 0203](docs/adr/0203-a-value-in-the-outputs-by-coincidence-is-proved-by-a-second-compile.md),
+  B-24): a value no key holds found in a block's outputs, such as `SHELL=/bin/bash` or
+  `DEBIAN_FRONTEND=noninteractive` in the doc comments of mdBook's dependencies, no longer keeps
+  the block on its machine when the compile, made once more with every variable holding that
+  value set to another, writes the same bytes. Other bytes keep it there, as before. The proof
+  costs one compile per such crate, once per block, and is made only in a run that uploads, for a
+  block nothing else keeps here, and never for a name that reads like a secret. The block's
+  description records the verdict (`"proof": "same"` or `"differed"`, additive).
+
 - **Clippy's checks of a workspace's crates are reused wherever the toolchain lies** ([ADR 0200](docs/adr/0200-clippys-driver-under-one-name.md),
   B-161): in a run with build reuse, `cargo clippy` hands cargo its driver through a link at
   `/tmp/hushrun-clippy-<the driver's digest>/clippy-driver`, the same path on every Unix machine

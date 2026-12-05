@@ -1087,8 +1087,23 @@ that catches it, by compiling a reused block again and comparing. The reasons:
   without telling names it in `build: env:` (B-35). It also breaks if a project gives its
   own setting a name that a detected CI system documents as its own: that value travels. Other
   values turn up by chance too: `/bin/bash` (`SHELL`) and `noninteractive` (`DEBIAN_FRONTEND`) are
-  in dependencies' doc comments, which rustc puts in a crate's metadata, and they hold those blocks
-  back where they are set (ADR 0202). A run with a shared store says the blocks held back and the
+  in dependencies' doc comments, which rustc puts in a crate's metadata (ADR 0202). Such values
+  are proved as a variable that names a base is (B-10, ADR 0203): the compile once more, into a
+  scratch folder, with every variable whose value holds one of the values found set to another
+  value, whatever its name (the shell's `_`, a CI system's own), less those either key holds. The
+  same bytes in every output: the values are there by coincidence and the reason doesn't hold;
+  other bytes, or a second compile that fails: it holds as before. The description records the
+  verdict beside the names (`proof`: `same` or `differed`; `not-tried` is left out). The proof is
+  made only where it could change where the block goes (`portable::worth_proving`): nothing
+  changed while compiling, the run would upload (a relay that isn't `reads_only`), no name found
+  reads like a secret (whose value in a block is a secret shared, however it got there), and
+  without this reason the block would be portable or bound only to folders. It is made once per
+  block: a compile whose block the store already holds (an audit's) takes the verdict recorded
+  with it for the same variables. *Rests on:* a compile that reads a value from the environment
+  writing other bytes for another value. *Breaks if:* it writes something of the value only for
+  some values (a proc macro that writes `/bin/bash` when `SHELL` ends in `bash`): the block
+  leaves with the first machine's choice, and only the audit (B-16) and shared `observe` (B-33)
+  catch it. A run with a shared store says the blocks held back and the
   variables in one line, `build: N crates stay on this machine: their outputs hold the value of …,
   which no key holds`, only when it would upload (`session::Share::reads_only`, from
   `share::reads_only`): a run that reads only (B-25's agent token whose key isn't here, a token in

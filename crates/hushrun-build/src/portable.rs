@@ -62,9 +62,10 @@ pub enum Reason {
     /// A proc macro among the externs is one another machine would name differently: it is not
     /// named by what it was built from, or that names this machine.
     Extern,
-    /// An output holds the value of a variable that looks like a secret and is not in the
-    /// block's key ([`unkeyed_candidate`]): anyone who can open the block could read it, and
-    /// another machine with another value would reuse this one's bytes.
+    /// An output holds the value of a variable that is not in the block's key
+    /// ([`unkeyed_candidate`]): anyone who can open the block could read it, and another machine
+    /// with another value would reuse this one's bytes. Not when a second compile with those
+    /// variables set to other values gave the same bytes ([`ValueProof::Same`], ADR 0203).
     UnkeyedValue,
     /// It was compiled for `-C target-cpu=native` (B-5). rustc hands the code generator every
     /// feature of this machine's CPU, more than any of its own words print, so no key can say
@@ -123,10 +124,15 @@ pub struct Portability {
     /// The externs [`Reason::Extern`] is about, by crate name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub externs: Vec<String>,
-    /// The variables [`Reason::UnkeyedValue`] is about, by name only: a value is never
-    /// recorded.
+    /// The variables whose value an output holds and no key holds, by name only: a value is
+    /// never recorded. [`Reason::UnkeyedValue`] is about them, unless [`Portability::proof`] is
+    /// [`ValueProof::Same`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    /// \[ADR 0203\] What a second compile with [`Portability::variables`] set to other values
+    /// said of them.
+    #[serde(default, skip_serializing_if = "ValueProof::not_tried")]
+    pub proof: ValueProof,
     /// Why a linked output's environment is unknown ([`Reason::LinkEnvironmentUnknown`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_environment: Option<String>,
@@ -191,6 +197,48 @@ impl Portability {
     }
 }
 
+/// \[ADR 0203\] B-24's proof of the values found in a block's outputs that no key holds: the
+/// compile made once more with every variable that holds one of them set to another value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ValueProof {
+    /// Not made: no such value, or a block it couldn't let leave ([`worth_proving`]).
+    #[default]
+    NotTried,
+    /// The same bytes: the values are in the outputs by coincidence (a doc comment, a string in
+    /// the sources), not read from the environment. They hold nothing back.
+    Same,
+    /// Other bytes, or a second compile that couldn't be made: the block stays on its machine.
+    Differed,
+}
+
+impl ValueProof {
+    /// Whether no proof was made.
+    pub fn not_tried(&self) -> bool {
+        *self == ValueProof::NotTried
+    }
+
+    /// The verdict a block stored before with the same key holds for `variables`, when it was
+    /// proved for exactly those: the proof is made once per block, not once per compile.
+    pub fn stored(stored: &Portability, variables: &[String]) -> Option<ValueProof> {
+        (!stored.proof.not_tried() && stored.variables == variables).then_some(stored.proof)
+    }
+}
+
+/// \[ADR 0203\] Whether a second compile could change where the block may go, so that it is
+/// worth its cost: values were found (`found`, by the variables' names), none of them a
+/// secret's (a secret's value in a block is a secret shared, however it got there), the run
+/// would upload the block (`uploads`), and, with the values proved coincidental, the block would
+/// be portable or bound only to folders (`if_same`), which is what may leave the machine.
+pub fn worth_proving(found: &[String], uploads: bool, if_same: &Portability) -> bool {
+    !found.is_empty()
+        && uploads
+        && !found
+            .iter()
+            .any(|name| hushrun_core::secret_names::is_secret_name(name))
+        && (if_same.portable || if_same.bound_only())
+}
+
 /// What [`portable`] decides from.
 pub struct Facts<'a> {
     /// What the compile produces.
@@ -217,6 +265,8 @@ pub struct Facts<'a> {
     /// The variables whose value an output holds, of those [`unkeyed_candidate`] chose: by
     /// name.
     pub unkeyed: &'a [String],
+    /// \[ADR 0203\] What a second compile with them set to other values said.
+    pub proof: ValueProof,
     /// It is compiled for this machine's CPU: `-C target-cpu=native`, or `-mcpu=native` handed to
     /// the code generator.
     pub native_cpu: bool,
@@ -307,7 +357,12 @@ pub fn portable(facts: &Facts<'_>) -> Portability {
     let mut variables: Vec<String> = facts.unkeyed.to_vec();
     variables.sort();
     variables.dedup();
-    if !variables.is_empty() {
+    let proof = if variables.is_empty() {
+        ValueProof::NotTried
+    } else {
+        facts.proof
+    };
+    if !variables.is_empty() && proof != ValueProof::Same {
         reasons.insert(Reason::UnkeyedValue);
     }
     Portability {
@@ -315,6 +370,7 @@ pub fn portable(facts: &Facts<'_>) -> Portability {
         reasons: reasons.into_iter().collect(),
         externs,
         variables,
+        proof,
         link_environment,
     }
 }
@@ -1174,6 +1230,7 @@ mod tests {
             variable_names_base: false,
             externs,
             unkeyed: &[],
+            proof: ValueProof::NotTried,
             native_cpu: false,
             toolchain_in_output: false,
             keyed_by_place: false,
@@ -1200,6 +1257,7 @@ mod tests {
                 variable_names_base: false,
                 externs: &[],
                 unkeyed: &[],
+                proof: ValueProof::NotTried,
                 native_cpu: false,
                 toolchain_in_output: false,
                 keyed_by_place: false,
@@ -1311,6 +1369,7 @@ mod tests {
             variable_names_base: true,
             externs: &[],
             unkeyed: &[],
+            proof: ValueProof::NotTried,
             native_cpu: false,
             toolchain_in_output: false,
             keyed_by_place: false,
@@ -1365,6 +1424,7 @@ mod tests {
                 variable_names_base: false,
                 externs: &[],
                 unkeyed: &[],
+                proof: ValueProof::NotTried,
                 native_cpu: false,
                 toolchain_in_output,
                 keyed_by_place: false,
@@ -1414,6 +1474,7 @@ mod tests {
                 variable_names_base: false,
                 externs: &[],
                 unkeyed: &[],
+                proof: ValueProof::NotTried,
                 native_cpu: false,
                 toolchain_in_output: false,
                 keyed_by_place: false,
@@ -1446,6 +1507,7 @@ mod tests {
             variable_names_base: false,
             externs: &[],
             unkeyed: &[],
+            proof: ValueProof::NotTried,
             native_cpu: false,
             toolchain_in_output: false,
             keyed_by_place: false,
@@ -1594,28 +1656,94 @@ mod tests {
     fn an_unkeyed_value_in_an_output_keeps_the_block_here_and_names_only_its_variable() {
         let unkeyed = ["FOO_TOKEN".to_string(), "FOO_TOKEN".to_string()];
         let machine = machine();
-        let p = portable(&Facts {
-            class: Class::Library,
-            asked: &asked(),
-            observed: &observed(),
-            records: &[],
-            in_outputs: &BTreeSet::new(),
-            machine: &machine,
-            stand_ins: &[],
-            variable_names_base: false,
-            externs: &[],
-            unkeyed: &unkeyed,
-            native_cpu: false,
-            toolchain_in_output: false,
-            keyed_by_place: false,
-            searchable: true,
-        });
+        let with = |unkeyed: &[String], proof: ValueProof| {
+            portable(&Facts {
+                class: Class::Library,
+                asked: &asked(),
+                observed: &observed(),
+                records: &[],
+                in_outputs: &BTreeSet::new(),
+                machine: &machine,
+                stand_ins: &[],
+                variable_names_base: false,
+                externs: &[],
+                unkeyed,
+                native_cpu: false,
+                toolchain_in_output: false,
+                keyed_by_place: false,
+                searchable: true,
+                proof,
+            })
+        };
+        let p = with(&unkeyed, ValueProof::NotTried);
         assert!(!p.portable);
         assert_eq!(p.reasons, vec![Reason::UnkeyedValue]);
         assert_eq!(p.variables, ["FOO_TOKEN"]);
         // A record from before the rule reads, and has no variables.
         let old: Portability = serde_json::from_str(r#"{"portable":true,"reasons":[]}"#).unwrap();
         assert!(old.variables.is_empty());
+        assert!(old.proof.not_tried());
+        // ADR 0203: a second compile that gave other bytes holds it back as before; one that
+        // gave the same lets it go, and the variables are still named, with the verdict.
+        let differed = with(&unkeyed, ValueProof::Differed);
+        assert_eq!(differed.reasons, vec![Reason::UnkeyedValue]);
+        assert_eq!(differed.proof, ValueProof::Differed);
+        let same = with(&unkeyed, ValueProof::Same);
+        assert!(same.portable, "{same:?}");
+        assert_eq!(same.variables, ["FOO_TOKEN"]);
+        assert_eq!(same.proof, ValueProof::Same);
+        let text = serde_json::to_string(&same).unwrap();
+        assert!(text.contains(r#""proof":"same""#), "{text}");
+        // No value found: no verdict either.
+        assert!(with(&[], ValueProof::Same).proof.not_tried());
+    }
+
+    // covers: B-24
+    #[test]
+    fn a_proof_of_values_is_worth_a_compile_only_where_it_could_let_the_block_leave() {
+        let shell = ["SHELL".to_string()];
+        let with = |reasons: &[Reason]| Portability {
+            portable: reasons.is_empty(),
+            reasons: reasons.to_vec(),
+            ..Portability::default()
+        };
+        assert!(worth_proving(&shell, true, &with(&[])));
+        // Bound only to folders: it may leave from CI.
+        assert!(worth_proving(&shell, true, &with(&[Reason::Tied])));
+        // Nothing found, a run that uploads nothing, a secret's value, a block that stays anyway.
+        assert!(!worth_proving(&[], true, &with(&[])));
+        assert!(!worth_proving(&shell, false, &with(&[])));
+        assert!(!worth_proving(
+            &["SHELL".to_string(), "FOO_TOKEN".to_string()],
+            true,
+            &with(&[])
+        ));
+        assert!(!worth_proving(&shell, true, &with(&[Reason::ReadOutside])));
+        // A verdict stored for exactly these variables holds; one for others doesn't.
+        let stored = |proof: ValueProof, variables: &[&str]| Portability {
+            variables: variables.iter().map(|v| (*v).to_string()).collect(),
+            proof,
+            ..Portability::default()
+        };
+        assert_eq!(
+            ValueProof::stored(&stored(ValueProof::Same, &["SHELL"]), &shell),
+            Some(ValueProof::Same)
+        );
+        assert_eq!(
+            ValueProof::stored(&stored(ValueProof::Differed, &["SHELL"]), &shell),
+            Some(ValueProof::Differed)
+        );
+        assert_eq!(
+            ValueProof::stored(&stored(ValueProof::NotTried, &["SHELL"]), &shell),
+            None
+        );
+        assert_eq!(
+            ValueProof::stored(
+                &stored(ValueProof::Same, &["SHELL", "TERM_PROGRAM"]),
+                &shell
+            ),
+            None
+        );
     }
     // covers: B-24
     #[test]
