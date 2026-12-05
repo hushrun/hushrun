@@ -6,6 +6,14 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **Clippy's checks of a workspace's crates are reused wherever the toolchain lies** ([ADR 0200](docs/adr/0200-clippys-driver-under-one-name.md),
+  B-161): in a run with build reuse, `cargo clippy` hands cargo its driver through a link at
+  `/tmp/hushrun-clippy-<the driver's digest>/clippy-driver`, the same path on every Unix machine
+  with the same toolchain, so a sandbox whose toolchain lies elsewhere than CI's reuses the
+  members' checks CI stored. Each member's clippy check compiles once more after the update.
+
 ## [0.25.1] - 2026-12-05
 
 ### Changed

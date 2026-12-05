@@ -52,6 +52,7 @@ pub mod audit;
 pub mod baked;
 pub mod cache;
 pub mod cc;
+pub mod clippy;
 pub mod compiler;
 pub mod decide;
 pub mod depinfo;

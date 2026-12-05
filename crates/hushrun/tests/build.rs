@@ -460,6 +460,78 @@ fn cargo_builds_through_the_wrapper() {
     assert_eq!(links, 1);
 }
 
+// covers: B-161
+#[cfg(unix)]
+#[test]
+fn cargo_clippy_hands_cargo_its_driver_under_one_name_wherever_the_toolchain_lies() {
+    let w = World::new("acme-api.yaml");
+    let tiny = w.root.join("tiny");
+    std::fs::create_dir_all(tiny.join("src")).unwrap();
+    std::fs::write(
+        tiny.join("Cargo.toml"),
+        "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tiny.join("src/lib.rs"),
+        "pub fn two() -> u32 {\n    1 + 1\n}\n",
+    )
+    .unwrap();
+    let clippy = std::process::Command::new("cargo")
+        .args(["clippy", "--version"])
+        .current_dir(&tiny)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !clippy {
+        assert!(
+            std::env::var("HUSHRUN_TEST_TOOLS").as_deref() != Ok("required"),
+            "cargo clippy is required"
+        );
+        eprintln!("skipped: no cargo clippy");
+        return;
+    }
+    assert_eq!(build(&w, &["on"]).code, 0);
+    let target = w.root.join("target");
+    let mut cmd = hushrun(&w);
+    cmd.current_dir(&tiny)
+        .env("CARGO_TARGET_DIR", &target)
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("CARGO_TERM_COLOR", "never")
+        .args(["run", "c", "--", "cargo", "clippy", "--offline", "-v"]);
+    let ran = Ran::of(&mut cmd);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    // Cargo's line for the member's compile: hushrun's wrapper, then clippy's driver, named by a
+    // link whose path holds the driver's digest and nothing of where the toolchain lies, which
+    // cargo hashes into the member's `-C metadata`.
+    let line = ran
+        .stderr
+        .lines()
+        .find(|l| l.contains("Running `") && l.contains("--crate-name tiny"))
+        .unwrap_or_else(|| panic!("{}", ran.stderr));
+    let driver = line
+        .split_whitespace()
+        .find(|word| word.ends_with("/clippy-driver"))
+        .unwrap_or_else(|| panic!("{line}"));
+    let folder = Path::new(driver).parent().unwrap();
+    assert_eq!(folder.parent(), Some(Path::new("/tmp")), "{line}");
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    let digest = name
+        .strip_prefix("hushrun-clippy-")
+        .unwrap_or_else(|| panic!("{line}"));
+    assert_eq!(digest.len(), 32, "{line}");
+    assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{line}");
+    // The link starts the driver `cargo-clippy` named, beside it in the toolchain.
+    let real = std::fs::canonicalize(driver).unwrap();
+    assert_eq!(real.file_name().unwrap(), "clippy-driver");
+    assert!(
+        real.parent().unwrap().join("cargo-clippy").is_file(),
+        "{}",
+        real.display()
+    );
+}
+
 /// A check that says the wrapper it gets, as `wrapper=[…]` on a line of its own, then exits
 /// with `code`.
 #[cfg(unix)]

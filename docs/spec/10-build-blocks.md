@@ -3886,3 +3886,27 @@ The diagnostics, clippy's lints among them, are stored and replayed as rustc's a
 nothing else that changes its output than its arguments, those variables and the files above
 (clippy 0.1.94: `clippy_config::lookup_conf_file`, `clippy_driver::track_files`). *Breaks if:* a
 clippy read another file or variable without listing it.
+
+[ADR 0200] The driver's path cargo hashes. Cargo hashes `RUSTC_WORKSPACE_WRAPPER`'s path, as text,
+into a workspace member's `-C metadata` and `-C extra-filename`, and `cargo-clippy` sets it to the
+`clippy-driver` beside its own executable, so a member's compile would name where the toolchain
+lies. In a run whose COMMAND gets the wrapper (B-2), on Unix, in a folder with a `Cargo.toml` at
+or above it, COMMAND's `PATH` starts with the session's folder of programs (ADR 0080), which holds
+`cargo-clippy`. Started by cargo, it starts the real one (the first `cargo-clippy` on `PATH` as
+COMMAND had it, past such folders) with `CARGO` naming itself and `HUSHRUN_CLIPPY_CARGO` the cargo
+that started it (`CARGO`, else `cargo`). Started by the real one as its cargo, it starts that cargo
+in its own place, with `CARGO` as before and `RUSTC_WORKSPACE_WRAPPER` replaced by
+`/tmp/hushrun-clippy-<the first 32 hexadecimal digits of the driver's SHA-256>/clippy-driver`, a
+link to the driver's resolved path (the digest read through the memo above), made under a
+temporary name and renamed over the old link, in a folder made with mode `0700` or used only when
+it is a folder, not a link, owned by this user, that neither group nor others can write to. A
+wrapper whose file name isn't `clippy-driver`, a driver that can't be read, or a folder that can't
+be made or isn't as said leaves the variable as `cargo-clippy` set it. So a member's `-C metadata`
+is the same on every machine with the same driver, wherever the toolchain lies, and another driver
+gives another; the first key is otherwise as above. *Rests on:* cargo hashing the variable's text
+without resolving it (cargo 0.95 and 0.101: `compute_metadata`, `maybe_get_tool`); `cargo-clippy`
+starting `$CARGO` and naming the driver from its own executable's folder (clippy 0.1.94 and
+0.1.100: `ClippyCmd`); the driver finding `rustc_driver` and its sysroot from its resolved path
+(`@loader_path/../lib`). *Breaks if:* cargo resolved the path before hashing it, or `cargo-clippy`
+stopped starting `$CARGO`: members are then keyed by the toolchain's place again, as before, and
+nothing is reused wrongly.

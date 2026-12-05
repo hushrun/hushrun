@@ -527,9 +527,42 @@ pub fn with_driver(identity: &Digest, driver: &Path, memo_dir: &Path) -> Result<
         .and_then(OsStr::to_str)
         .ok_or_else(|| Unknown::NotUtf8(resolved.to_string_lossy().into_owned()))?
         .to_string();
+    let content = content_with_memo(&resolved, &meta, Some(memo_dir))?;
+    Ok(jcs::digest(&json!({
+        "schema": DRIVER_SCHEMA,
+        "compiler": identity.to_string(),
+        "driver": { "name": name, "sha256": content.to_string() },
+    }))?)
+}
+
+/// \[ADR 0200\] B-161: the SHA-256 of the driver at `driver`'s bytes, read through the memo
+/// [`with_driver`] keeps in `memo_dir` (by the resolved path, size and dates), or read whole
+/// without one. What names the driver's link `cargo clippy` hands cargo ([`crate::clippy`]).
+pub fn driver_sha256(driver: &Path, memo_dir: Option<&Path>) -> Result<Digest, Unknown> {
+    let resolved = fs::canonicalize(driver).map_err(|source| Unknown::Unreadable {
+        path: driver.to_path_buf(),
+        source,
+    })?;
+    let meta = fs::metadata(&resolved).map_err(|source| Unknown::Unreadable {
+        path: resolved.clone(),
+        source,
+    })?;
+    content_with_memo(&resolved, &meta, memo_dir)
+}
+
+/// The SHA-256 of the bytes of the driver at its resolved path `resolved`, whose metadata is
+/// `meta`: from its memo in `memo_dir` when that is of these bytes, else read and kept there.
+fn content_with_memo(
+    resolved: &Path,
+    meta: &fs::Metadata,
+    memo_dir: Option<&Path>,
+) -> Result<Digest, Unknown> {
+    let Some(memo_dir) = memo_dir else {
+        return sha256(resolved);
+    };
     let memo_key = jcs::digest(&json!({
         "schema": DRIVER_SCHEMA,
-        "driver": stat_value(&resolved, &meta)?,
+        "driver": stat_value(resolved, meta)?,
     }))?;
     let memo = memo_dir.join(format!("driver-{}.json", memo_key.hex()));
     let kept = fs::read(&memo)
@@ -537,25 +570,18 @@ pub fn with_driver(identity: &Digest, driver: &Path, memo_dir: &Path) -> Result<
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(|value| value.get("key").and_then(Value::as_str) == Some(&memo_key.to_string()))
         .and_then(|value| value.get("sha256")?.as_str()?.parse::<Digest>().ok());
-    let content = match kept {
-        Some(content) => content,
-        None => {
-            let content = sha256(&resolved)?;
-            if let Ok(bytes) = serde_json::to_vec(&json!({
-                "key": memo_key.to_string(),
-                "sha256": content.to_string(),
-            })) {
-                // A memo not written only means the driver is read again next time.
-                let _ = write_whole_in(memo_dir, &memo, &bytes);
-            }
-            content
-        }
-    };
-    Ok(jcs::digest(&json!({
-        "schema": DRIVER_SCHEMA,
-        "compiler": identity.to_string(),
-        "driver": { "name": name, "sha256": content.to_string() },
-    }))?)
+    if let Some(content) = kept {
+        return Ok(content);
+    }
+    let content = sha256(resolved)?;
+    if let Ok(bytes) = serde_json::to_vec(&json!({
+        "key": memo_key.to_string(),
+        "sha256": content.to_string(),
+    })) {
+        // A memo not written only means the driver is read again next time.
+        let _ = write_whole_in(memo_dir, &memo, &bytes);
+    }
+    Ok(content)
 }
 
 /// What `native` is in `rustc --print target-cpus` (its line says `(currently <cpu>)`) and the
