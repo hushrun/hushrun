@@ -36,6 +36,10 @@ pub enum Standing {
         new: String,
         server: bool,
     },
+    /// The origin remote names `held` and the server holds it, while hushrun.yaml names `file`,
+    /// another repository than `held` can have moved from: the clone points at a fork or a copy of
+    /// the repository the file was written for, and the file's line is what changes.
+    Forked { file: String, held: String },
     /// The server holds `held`, which neither hushrun.yaml (`file`) nor the origin remote names.
     Elsewhere { held: String, file: String },
 }
@@ -126,6 +130,10 @@ pub fn standing(file: &str, remotes: &Remotes, server: Option<&str>) -> Standing
                 new: held.to_string(),
             }
         }
+        (Some(origin), Some(held)) if same(origin, held) => Standing::Forked {
+            file: file.to_string(),
+            held: held.to_string(),
+        },
         (_, Some(held)) => Standing::Elsewhere {
             held: held.to_string(),
             file: file.to_string(),
@@ -140,8 +148,9 @@ pub fn standing(file: &str, remotes: &Remotes, server: Option<&str>) -> Standing
 }
 
 impl Standing {
-    /// `hushrun doctor`'s `server protocol` line when the server holds another id than the file:
-    /// a failure, whose words say what to do. `None` when the server holds the file's id.
+    /// `hushrun doctor`'s `server protocol` line when the server holds another id than the file,
+    /// whose words say what to do; [`Self::server_fails`] says whether it is a failure. `None` when
+    /// the server holds the file's id.
     pub fn server_line(&self, url: &str) -> Option<String> {
         let hushrun = crate::cmd::ready::hushrun();
         Some(match self {
@@ -150,6 +159,9 @@ impl Standing {
             ),
             Standing::Followed { old, new } => format!(
                 "{url} holds {new}, as the origin remote names it, but hushrun.yaml says {old}: the server already followed the move, so there is nothing to move there; change `repository: {old}` to `repository: {new}` in hushrun.yaml"
+            ),
+            Standing::Forked { file, held } => format!(
+                "{url} holds {held}, as the origin remote names it, but hushrun.yaml's repository is {file}, another repository: change `repository: {file}` to `repository: {held}` in hushrun.yaml"
             ),
             Standing::Elsewhere { held, file } => format!(
                 "{url} holds {held}, but hushrun.yaml's repository is {file}: one URL holds one repository"
@@ -177,11 +189,21 @@ impl Standing {
         ))
     }
 
+    /// Whether [`Self::server_line`] is a failure. One for a clone that points at what the server
+    /// holds, and a hushrun.yaml that names another repository, is a warning: the server and the
+    /// clone agree, and the one line to change is in the file.
+    pub fn server_fails(&self) -> bool {
+        !matches!(self, Standing::Forked { .. })
+    }
+
     /// Whether the server's signers can't be read for hushrun.yaml's id because the server holds
     /// the repository under another: doctor's `signers` line is then a warning that points at the
     /// `server protocol` line, not a second failure.
     pub fn hides_signers(&self) -> bool {
-        matches!(self, Standing::Moved { .. } | Standing::Followed { .. })
+        matches!(
+            self,
+            Standing::Moved { .. } | Standing::Followed { .. } | Standing::Forked { .. }
+        )
     }
 
     /// The one note `hushrun ready` and `hushrun init` add, when there is something to do.
@@ -194,6 +216,9 @@ impl Standing {
             Standing::Followed { old, new } => Some(format!(
                 "hushrun.yaml says {old}, but the origin remote and the server name {new}: the server already followed the move, so change `repository: {old}` to `repository: {new}` in hushrun.yaml."
             )),
+            Standing::Forked { file, held } => Some(format!(
+                "hushrun.yaml says {file}, but the origin remote and the server name {held}, another repository: change `repository: {file}` to `repository: {held}` in hushrun.yaml."
+            )),
             Standing::Renamed { .. } => self.file_line().map(|line| format!("{line}.")),
             Standing::Agrees | Standing::Elsewhere { .. } => None,
         }
@@ -205,6 +230,7 @@ impl Standing {
             Standing::Followed { old, new } | Standing::Renamed { old, new, .. } => {
                 Some((old.as_str(), new.as_str()))
             }
+            Standing::Forked { file, held } => Some((file.as_str(), held.as_str())),
             _ => None,
         }
     }
@@ -435,7 +461,6 @@ mod tests {
             (NEW, None, OLD),
             (NEW, Some("github.com/jdoe/other"), OLD),
             (NEW, Some(NEW), "gitlab.com/acme/shop"),
-            ("github.com/jdoe/other", Some(NEW), NEW),
         ] {
             assert_eq!(
                 s(file, origin, Some(held)),
@@ -451,6 +476,23 @@ mod tests {
             Standing::Agrees
         );
         assert_eq!(s(NEW, Some("gitlab.com/acme/shop"), None), Standing::Agrees);
+        // The remote and the server name a repository the file's id can't have moved to, such as
+        // a fork set up on its own: the clone and the server agree, and the file's line changes.
+        let forked = Standing::Forked {
+            file: "github.com/jdoe/other".into(),
+            held: NEW.into(),
+        };
+        assert_eq!(s("github.com/jdoe/other", Some(NEW), Some(NEW)), forked);
+        assert_eq!(
+            standing(
+                "github.com/jdoe/other",
+                &at(Some(NEW), &["github.com/jdoe/other"]),
+                Some(NEW)
+            ),
+            forked
+        );
+        assert!(!forked.server_fails() && forked.hides_signers());
+        assert_eq!(forked.edit(), Some(("github.com/jdoe/other", NEW)));
     }
 
     // covers: C-179

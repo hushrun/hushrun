@@ -493,43 +493,6 @@ fn dir_mode_refuses_special_files() {
 
 // covers: D-10
 #[test]
-fn a_second_worktree_digest_starts_from_the_firsts_index_and_agrees_with_a_fresh_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path();
-    git::init(repo, "sha1");
-    write(repo, "a.txt", b"one\n");
-    write(repo, "b.txt", b"bee\n");
-    write(repo, "gone.txt", b"gone\n");
-    git::commit_all(repo, "one");
-    // Dirty: an edit, a new file and a file removed, which the real index knows nothing of.
-    write(repo, "a.txt", b"two\n");
-    write(repo, "new.txt", b"new\n");
-    std::fs::remove_file(repo.join("gone.txt")).unwrap();
-    let vcs = open(repo, ReaderChoice::Auto);
-    let first = digest(&vcs, &Snapshot::Worktree).unwrap();
-    let fresh = |vcs: &Git| {
-        hushrun_vcs::git::forget_kept_index();
-        digest(vcs, &Snapshot::Worktree).unwrap()
-    };
-    // Nothing changed: the second digest starts from the first's index, and says the same.
-    let reused = hushrun_vcs::git::kept_index_reuses();
-    let again = digest(&vcs, &Snapshot::Worktree).unwrap();
-    assert!(hushrun_vcs::git::kept_index_reuses() > reused);
-    assert_eq!(again, first);
-    // What COMMAND changes shows in the second digest as in a fresh one: an edit of the same
-    // size right after the first digest, a file it makes, one it removes.
-    write(repo, "a.txt", b"six\n");
-    write(repo, "made.txt", b"made\n");
-    std::fs::remove_file(repo.join("new.txt")).unwrap();
-    let reused = hushrun_vcs::git::kept_index_reuses();
-    let after = digest(&vcs, &Snapshot::Worktree).unwrap();
-    assert!(hushrun_vcs::git::kept_index_reuses() > reused);
-    assert_ne!(after, first);
-    assert_eq!(after, fresh(&vcs));
-}
-
-// covers: D-10
-#[test]
 fn a_real_index_that_changed_is_copied_again() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();

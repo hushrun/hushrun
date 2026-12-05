@@ -6,6 +6,30 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **A large layer comes down in ranges at once** ([ADR 0195](docs/adr/0195-a-large-layer-comes-down-in-ranges-at-once.md),
+  B-240, K-15): `hushrun build pull` and `hushrun packages pull` ask a layer of 32 MiB or more as
+  up to 8 byte ranges at once, each written at its place and asked again from where it stopped
+  when it breaks off, and check the whole layer's digest as before. A registry that answers no
+  ranges, or ranges that don't make the layer, get one download of the whole, as before. A 137 MB
+  layer that took 46 s from hushrun's registry on a Mac takes about 14 s, the Mac's link.
+- **A layer the sandbox can't fetch from storage comes through the registry** ([ADR 0196](docs/adr/0196-a-layer-the-sandbox-cant-fetch-from-storage-comes-through-the-registry.md),
+  B-240, K-15): `hushrun build pull` and `hushrun packages pull` follow a registry's redirect to
+  object storage themselves, with the same `Range` and without the registry's credential. Where
+  the storage host can't be reached, as in a sandbox that allows only some hosts, the layer is
+  asked of the registry again with `Hushrun-Layer-Stream: 1`, and so is every later one; one line
+  names the host to allow for a faster pull. JSON outputs are unchanged.
+
+### Fixed
+
+- **Build reuse works where the sandbox's network adds the credential** ([ADR 0193](docs/adr/0193-build-reuse-with-a-credential-the-network-adds.md),
+  B-25): with `HUSHRUN_AUTH=proxy`, as in Claude Code on the web, `hushrun run NAME -- COMMAND`
+  reuses compiled code as an agent's sandbox does, following the org's sharing with no `hushrun
+  build on`; its requests to the shared store carry no token, so the network adds it; and a pulled
+  baked store is used as the backend vouches for its blocks. Such a run reads only: it holds no
+  machine key, so it uploads nothing, and `hushrun build status` says so.
+
 ## [0.25.0] - 2026-12-04
 
 ### Changed

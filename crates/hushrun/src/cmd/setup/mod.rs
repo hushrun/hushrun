@@ -3282,6 +3282,56 @@ fn ci_run(
     }
 }
 
+/// \[C-22\] The `hushrun run` of a check that hushrun.yaml alone names, as this machine last ran it,
+/// from the check's `record` (C-175): its command, directory and scope are what keyed that run.
+/// `None` for a command a word of which the record keeps redacted, which no key could be made
+/// from. `program` is how to start hushrun here.
+pub(crate) fn remembered_run(
+    record: &crate::check_here::Record,
+    program: &str,
+) -> Option<WrappedRun> {
+    let check = CheckName::new(&record.check).ok()?;
+    if record.command.is_empty()
+        || record
+            .command
+            .iter()
+            .any(|word| word.contains(crate::cmd::wrap::REDACTED))
+    {
+        return None;
+    }
+    let cwd = match record.cwd.as_str() {
+        "." => String::new(),
+        cwd => cwd.to_string(),
+    };
+    let mut words = vec![program.to_string(), "run".to_string()];
+    if record.scope != hushrun_core::names::ScopeName::default_scope().as_str() {
+        words.extend(["--scope".to_string(), record.scope.clone()]);
+    }
+    words.extend([record.check.clone(), "--".to_string()]);
+    words.extend(record.command.iter().map(|word| scripts::quoted(word)));
+    let line = words.join(" ");
+    let with = match cwd.is_empty() {
+        true => line,
+        false => format!("cd {cwd} && {line}"),
+    };
+    Some(WrappedRun {
+        check: record.check.clone(),
+        key: Ok(RunKey {
+            check,
+            command: record.command.clone(),
+            cwd,
+            scope: Some(record.scope.clone()),
+        }),
+        with,
+        only_ci: None,
+        needs: None,
+        jobs: Vec::new(),
+        variants: None,
+        variants_warning: None,
+        reports: None,
+    })
+}
+
 /// \[ADR 0050\] Why `ready` leaves to CI a check whose command CI fills in, such as
 /// `${{ matrix.args }}`: only the run knows its key (C-22).
 pub(crate) const CI_VALUES: &str = "its command takes values only CI knows";

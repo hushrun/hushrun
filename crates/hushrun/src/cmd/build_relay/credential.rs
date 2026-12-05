@@ -1,8 +1,9 @@
 //! B-26, B-31: what the relay's requests carry. A person's or an agent's token, as it is; or in
 //! GitHub Actions the job's ID token, whose audience is the backend; or in GitLab CI (B-48, B-49)
 //! the job's ID token from `HUSHRUN_ID_TOKEN`, as it is, with the job's key and its signature
-//! over each request ([`Credential::job_headers`]). A token is held in memory only: nothing here
-//! writes one anywhere.
+//! over each request ([`Credential::job_headers`]); or, where the sandbox's network adds the
+//! agent token for the backend's host (`HUSHRUN_AUTH=proxy`, ADR 0193), nothing at all. A token
+//! is held in memory only: nothing here writes one anywhere.
 //!
 //! The job's ID token has one home, [`Tokens`], and one place that decides what a request
 //! carries, [`Credential::bearer`]:
@@ -33,6 +34,10 @@ pub(crate) enum Credential {
     /// B-36: a sandbox's run from what a fetch saved: nothing is sent anywhere.
     Nothing,
     Token(String),
+    /// \[ADR 0193\] `HUSHRUN_AUTH=proxy`: requests to the org at this URL carry no token, and
+    /// the sandbox's network adds the agent token for the backend's host. There is no token
+    /// here to give anything else.
+    Proxy(String),
     GithubOidc(Arc<Oidc>),
     /// B-48, B-49: a GitLab CI job.
     GitlabJob(Arc<GitlabJob>),
@@ -105,6 +110,7 @@ impl Credential {
     ) -> Result<Credential, String> {
         Ok(match access {
             crate::results::BuildCredential::Token(token) => Credential::Token(token.clone()),
+            crate::results::BuildCredential::Proxy => Credential::Proxy(audience.to_string()),
             crate::results::BuildCredential::Gitlab(crate::results::GitlabCi::Usable {
                 job,
                 ..
@@ -173,6 +179,10 @@ impl Credential {
         match self {
             Credential::Nothing => hushrun_build::origin::fingerprint("no credential"),
             Credential::Token(token) => hushrun_build::origin::fingerprint(token),
+            // No secret is here: what the network adds for the org at this URL.
+            Credential::Proxy(audience) => {
+                hushrun_build::origin::fingerprint(&format!("network-added credential\n{audience}"))
+            }
             Credential::GithubOidc(oidc) => hushrun_build::origin::fingerprint(&format!(
                 "github-actions-id-token\n{}",
                 oidc.job
@@ -199,9 +209,23 @@ impl Credential {
         }
     }
 
+    /// What a request's `Authorization` carries: [`Credential::bearer`]'s token, or nothing
+    /// where the network adds it (ADR 0193).
+    pub(crate) async fn authorization(
+        &self,
+        http: &reqwest::Client,
+        refused: Option<&str>,
+    ) -> Result<Option<String>, Failure> {
+        match self {
+            Credential::Proxy(_) => Ok(None),
+            _ => self.bearer(http, refused).await.map(Some),
+        }
+    }
+
     /// The bearer token for a request, once a mint in flight ends (ADR 0144: a mint ends on its
     /// answer or on its server's silence, never on how long it took); `refused` is the token a
-    /// 401 just refused, never sent again.
+    /// 401 just refused, never sent again. Where the network adds the credential there is none
+    /// to give (ADR 0193).
     pub(crate) async fn bearer(
         &self,
         http: &reqwest::Client,
@@ -219,6 +243,11 @@ impl Credential {
             Credential::Nothing => {
                 return Err(Failure::Unreachable(
                     "this run reads only what a fetch saved, and sends nothing".into(),
+                ));
+            }
+            Credential::Proxy(_) => {
+                return Err(Failure::Unreachable(
+                    "this network adds the backend's credential to requests for its host (HUSHRUN_AUTH=proxy): there is no token here to give".into(),
                 ));
             }
             Credential::GithubOidc(oidc) => oidc,

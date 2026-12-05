@@ -339,7 +339,7 @@ pub(crate) fn block(
         Some(summary) if summary.total() == 0 => {
             let _ = writeln!(
                 text,
-                "- hushrun knows no checks for {}: hushrun.yaml's `deploy`, package.json's `hushrun run` scripts and CI's files name them.",
+                "- hushrun knows no checks for {}: hushrun.yaml's `deploy` and `checks`, package.json's `hushrun run` scripts and CI's files name them.",
                 summary.code
             );
         }

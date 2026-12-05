@@ -2,8 +2,8 @@
  {
   "RuleID": "generic-api-key",
   "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
-  "StartLine": 385,
-  "EndLine": 385,
+  "StartLine": 429,
+  "EndLine": 429,
   "StartColumn": 10,
   "EndColumn": 71,
   "Match": "id_token = \"REDACTED\"",
@@ -17,13 +17,13 @@
   "Date": "",
   "Message": "",
   "Tags": [],
-  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:385"
+  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:429"
  },
  {
   "RuleID": "generic-api-key",
   "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
-  "StartLine": 425,
-  "EndLine": 425,
+  "StartLine": 469,
+  "EndLine": 469,
   "StartColumn": 10,
   "EndColumn": 71,
   "Match": "id_token = \"REDACTED\"",
@@ -37,7 +37,7 @@
   "Date": "",
   "Message": "",
   "Tags": [],
-  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:425"
+  "Fingerprint": "crates/hushrun/tests/hosted.rs:generic-api-key:469"
  },
  {
   "RuleID": "generic-api-key",
@@ -80,26 +80,6 @@
   "Fingerprint": "crates/hushrun-attest/src/keys.rs:private-key:240"
  },
  {
-  "RuleID": "generic-api-key",
-  "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
-  "StartLine": 893,
-  "EndLine": 893,
-  "StartColumn": 10,
-  "EndColumn": 81,
-  "Match": "key = \"REDACTED\"",
-  "Secret": "REDACTED",
-  "File": "crates/hushrun/tests/wrap.rs",
-  "SymlinkFile": "",
-  "Commit": "",
-  "Entropy": 3.9134095,
-  "Author": "",
-  "Email": "",
-  "Date": "",
-  "Message": "",
-  "Tags": [],
-  "Fingerprint": "crates/hushrun/tests/wrap.rs:generic-api-key:893"
- },
- {
   "RuleID": "jwt",
   "Description": "Uncovered a JSON Web Token, which may lead to unauthorized access to web applications and sensitive user data.",
   "StartLine": 409,
@@ -140,24 +120,24 @@
   "Fingerprint": "crates/hushrun-core/src/agent.rs:private-key:42"
  },
  {
-  "RuleID": "private-key",
-  "Description": "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption.",
-  "StartLine": 1,
-  "EndLine": 5,
-  "StartColumn": 1,
-  "EndColumn": 26,
-  "Match": "REDACTED",
+  "RuleID": "generic-api-key",
+  "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
+  "StartLine": 893,
+  "EndLine": 893,
+  "StartColumn": 10,
+  "EndColumn": 81,
+  "Match": "key = \"REDACTED\"",
   "Secret": "REDACTED",
-  "File": "testdata/keys/p256-2.pem",
+  "File": "crates/hushrun/tests/wrap.rs",
   "SymlinkFile": "",
   "Commit": "",
-  "Entropy": 5.594647,
+  "Entropy": 3.9134095,
   "Author": "",
   "Email": "",
   "Date": "",
   "Message": "",
   "Tags": [],
-  "Fingerprint": "testdata/keys/p256-2.pem:private-key:1"
+  "Fingerprint": "crates/hushrun/tests/wrap.rs:generic-api-key:893"
  },
  {
   "RuleID": "private-key",
@@ -198,6 +178,26 @@
   "Message": "",
   "Tags": [],
   "Fingerprint": "testdata/keys/p256-3.pem:private-key:1"
+ },
+ {
+  "RuleID": "private-key",
+  "Description": "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption.",
+  "StartLine": 1,
+  "EndLine": 5,
+  "StartColumn": 1,
+  "EndColumn": 26,
+  "Match": "REDACTED",
+  "Secret": "REDACTED",
+  "File": "testdata/keys/p256-2.pem",
+  "SymlinkFile": "",
+  "Commit": "",
+  "Entropy": 5.594647,
+  "Author": "",
+  "Email": "",
+  "Date": "",
+  "Message": "",
+  "Tags": [],
+  "Fingerprint": "testdata/keys/p256-2.pem:private-key:1"
  },
  {
   "RuleID": "generic-api-key",

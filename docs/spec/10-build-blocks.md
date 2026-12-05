@@ -23,7 +23,14 @@ output (`OUT_DIR`), the output folder (`--out-dir`), each dependency search fold
 its place among the `-L` flags) that is not under a shared folder, and the locations cargo or the
 person hand a compile: the target folder `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` names when
 it is absolute, `CARGO_TARGET_TMPDIR`, and each folder a `CARGO_BIN_EXE_<name>` value is in (named
-by its place in the order of the variables' names). None of them is derived from another root.
+by its place in the order of the variables' names). None of them is derived from another root but
+one: [ADR 0192] cargo's output folder for the profile (`profile-dir`, `target/debug`), the folder
+above the first `-L dependency=` folder when that one is named `deps`, as cargo lays out every
+profile (a layout without it has no such root). Cargo hands that folder to the loader when it runs
+a test (`LD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`), and a cargo the test starts passes it on
+to every compile, a registry crate's among them, whose working directory is its package's folder,
+so no checkout root holds it. A folder it shares with a `CARGO_BIN_EXE_<name>` value keeps that
+name.
 
 **B-1 Mode.** Reuse has one mode per user: `off`, `observe` or `on`. It is `off` until the person
 turns it on. In `observe` every compile runs as in `off`, blocks are stored, and a compile whose
@@ -347,9 +354,20 @@ toolchain:
   14 of 14 frames had a file and line before, none after).
 - **In a run that shares nothing** (sharing off for the org or on this machine, nobody signed
   in, a command that never shares) the map **stays**, with the folder it was linked in taken
-  off its names (`-oso_prefix <the first dependency folder>/`), as before linked outputs
-  travelled: local debugging keeps file and line, two checkouts on one machine still link the
-  same bytes, and the block stays on the machine because it names the toolchain.
+  off its names (`-oso_prefix <the first dependency folder>/`): local debugging keeps file and
+  line, and two checkouts on one machine still link the same bytes. [ADR 0192] The compile sees
+  the toolchain through a link in that folder, `<first dependency folder>/.hushrun/sysroot-<the
+  compiler's identity, 16 hex digits>`, made and kept as a movable program's link beside its
+  outputs is (below), so the map names the standard library's objects from there
+  (`.hushrun/sysroot-…/lib/rustlib/…`) and not by where this machine keeps the toolchain (under
+  the home folder, with rustup or hushrun's view without sources): the block names no folder of
+  the machine, and is portable on the same terms as a run that shares makes it (B-24). The first
+  key says so (`hushrun:standard-library-from-deps`), so a block whose map names the toolchain
+  is never taken for one. What it costs: a backtrace printed from such a build script or macro
+  shows no file and line for the frames in the standard library's own objects (which name
+  `/rustc/<commit>/…`, a source no compile here sees, B-9), unless it runs where that relative
+  name leads; the crate's own frames and what it inlined keep theirs. A link that can't be made
+  leaves the map naming the toolchain, as before, and the block bound to it.
 
 The two are different compiles: what the wrapper adds is in the first key (B-5), so a block of
 one kind is never reused for the other. **To keep the map while the org shares**: turn sharing
@@ -798,7 +816,8 @@ command's `--sysroot`, is neither `/` nor empty (an `ld` that can't say: the com
 found nowhere; a library search folder holds a `$` word other than `$ORIGIN`; the link's
 environment sets `LD_PRELOAD`, `LD_AUDIT`, any `DYLD_` variable but `DYLD_LIBRARY_PATH` and
 `DYLD_FALLBACK_LIBRARY_PATH`, or one of those or `LD_LIBRARY_PATH` with a folder that is neither
-a root nor a base (cargo's `deps` and rustup's toolchain `lib` are both) and, for the macOS
+a root nor a base (cargo's `deps` and rustup's toolchain `lib` are both, and so, [ADR 0192], is
+the profile's folder above `deps` that `cargo test` adds for a cargo its test starts) and, for the macOS
 fallback, not one of the defaults cargo adds (`$HOME/lib`, `/usr/local/lib`, `/usr/lib`); or the
 link itself does link-time optimization: `-C lto` or `-C linker-plugin-lto` on rustc's line, or
 a `-flto…` on the link line. The standard library's own bitcode (`.llvmbc` sections inside its
@@ -1150,6 +1169,20 @@ sandbox's image carries a person's saved sign-in for the backend: its agent runs
 person's settings, off by default, and reuse nothing until `HUSHRUN_BUILD=on`; or a person who
 never signed in to the backend runs an agent token on their own machine: it is taken for a
 sandbox, reuses in the store and shares as one.
+
+**A credential the network adds** (ADR 0193). With `HUSHRUN_AUTH=proxy` (C-141) a run's build
+requests carry no token, as its results requests don't, and the sandbox's network adds the agent
+token for the backend's host: for this table it is an agent token's run
+(`results::BuildCredential::Proxy`), in a sandbox where no person is signed in to that backend. No
+machine key is there, and the backend stores no block a machine didn't sign (`begin`'s
+`Hushrun-Signature`), so the run reads only (`share::Caller::Agent`'s `signs`): it looks blocks up,
+downloads them and has the backend vouch for a baked store's (B-63) as any agent token's run does,
+and sends no `begin`, hint or manifest of its own, as an agent token in CI doesn't. In CI outside
+GitHub Actions and GitLab CI it takes that agent token's row. `hushrun build status` says the same,
+from the same function: sharing as the org's mode decides, uploading nothing. *Rests on:* the
+backend reading a keyless (`bearer`) agent token's repository's trusted scope as it reads an agent
+token's without the write setting. *Breaks if:* the network adds a person's token: the run is taken
+for an agent's in a sandbox, and reads that person's blocks without writing any.
 
 When `open` answers that sharing is off although the org shares, it gives one reason
 (`hushrun_core::blocks::OffReason`): `plan`, the org's plan includes no shared store; or
@@ -3297,7 +3330,7 @@ that runs in, or writes into, a `meson-private` folder (Meson's), passes through
 `configure-probe` and counts in no manifest: their folders and names say nothing that a later
 compile could reuse, and storing them would only fill the store.
 
-**B-240 `hushrun build pull`.** [ADR 0143, ADR 0148] It puts the repository's newest baked store where runs read one. The image is `--image`, else `<registry host of the backend's origin>/<org>/<image name of the repository>` (B-70), and the tag `--tag` (a tag, or `sha256:<64 hex>` for the image itself), else `hushrun-<platform>-latest` for `--platform` or this machine's (B-66). The credential, as Basic `hushrun:<token>`: `HUSHRUN_REGISTRY_TOKEN`, else the backend's token here when the image is on that backend's registry, else none (a public repository's image); for an image on a host that isn't hushrun's registry with none of these, docker's own credentials for that host, as `bake --oci` reads them. When the registry refuses and the credential sent was a session, it says `build pull: <image>:<tag>: this sandbox holds a session, which reads results and not the registry: set HUSHRUN_REGISTRY_TOKEN to a pull token an owner or admin makes for this repository`. It reads the manifest and the config, whose label (B-65) names the store's manifest identity and platform. With `--resolve` it prints `<image>@sha256:<64 hex>` on stdout and reads no layer and writes nothing. When the label's manifest is the `manifest` of the destination's `baked.json`, and the destination passes B-63's check by names, it downloads nothing and says `hushrun: <folder> holds <image>:<tag> (<digest>) already: nothing was downloaded`; `--force` pulls anyway. Otherwise it writes each layer to a file beside the destination as it arrives, hashed on the way, checked against its digest and at most 8 GiB, never holding a layer in memory, [ADR 0191] but a layer the destination was unpacked from, by this machine's record of the last pull there (`<cache dir>/pulled/<the SHA-256 of the destination's absolute path>.json`, `hushrun.pulled/v1`: the destination and each layer's digest with the files and links it unpacked, written whole after a swap), which it links from the destination into the folder instead (a copy where a link can't be made, a symbolic link made again), and a file unpacked over a linked one is removed first, never written through; a store so made that fails the checks below is pulled again whole, downloading every layer; and unpacks from each file only entries under `hushrun/`, regular files and folders, into a folder beside the destination; an entry outside the folder, a link, a device or a layer that ends inside an entry stops it. That folder must be a baked store (B-63, `baked.json` read, names and bytes checked), and when `hushrun.yaml` names signers of baked stores, its signature must verify (B-67); with `--require-signed` a store is refused also when `hushrun.yaml` names no signer or there is no `hushrun.yaml`: `build pull: hushrun.yaml names no signer of baked stores, and --require-signed was given: <folder> is as it was. hushrun init --bake prints the lines to add`. Only then does it replace the destination, `--to`, else `HUSHRUN_BUILD_LOWER`, else `/hushrun`, by renames: what was there stays when the swap fails, and no layer file is left behind. It says `hushrun: pulled <image>:<tag> (<digest>) into <folder>: <signed by … | why a run won't trust it unasked>`, with the whole digest, `sha256:` and 64 hex. With `--format json` it also prints `hushrun.build-pull/v1` (`docs/schemas/build-pull.v1.schema.json`) on stdout: `image`, `tag`, `digest`, `manifest`, `platform` and `state` (`pulled`, `already_there`, `resolved`), and, but for `resolved`, `to`, `downloaded_bytes`, [ADR 0191] `layers_on_disk` (the layers linked, not downloaded), `signature` (`named` when a signer `hushrun.yaml` names signed it, `not_checked` when it names none) and `signed_by` (the signer, or null); a field is never removed from `v1`. On GitHub Actions, unless `--no-ci-output`, it writes the step outputs `hushrun-image-digest` and `hushrun-manifest`. A tag that names nothing exits 12 (nothing published yet), and a store that doesn't check or a registry that refuses exits 1; either replaces nothing. A run still decides what it trusts as it begins (B-63, B-64).
+**B-240 `hushrun build pull`.** [ADR 0143, ADR 0148] It puts the repository's newest baked store where runs read one. The image is `--image`, else `<registry host of the backend's origin>/<org>/<image name of the repository>` (B-70), and the tag `--tag` (a tag, or `sha256:<64 hex>` for the image itself), else `hushrun-<platform>-latest` for `--platform` or this machine's (B-66). The credential, as Basic `hushrun:<token>`: `HUSHRUN_REGISTRY_TOKEN`, else the backend's token here when the image is on that backend's registry, else none (a public repository's image); for an image on a host that isn't hushrun's registry with none of these, docker's own credentials for that host, as `bake --oci` reads them. When the registry refuses and the credential sent was a session, it says `build pull: <image>:<tag>: this sandbox holds a session, which reads results and not the registry: set HUSHRUN_REGISTRY_TOKEN to a pull token an owner or admin makes for this repository`. It reads the manifest and the config, whose label (B-65) names the store's manifest identity and platform. With `--resolve` it prints `<image>@sha256:<64 hex>` on stdout and reads no layer and writes nothing. When the label's manifest is the `manifest` of the destination's `baked.json`, and the destination passes B-63's check by names, it downloads nothing and says `hushrun: <folder> holds <image>:<tag> (<digest>) already: nothing was downloaded`; `--force` pulls anyway. Otherwise it writes each layer to a file beside the destination as it arrives, hashed on the way, checked against its digest and at most 8 GiB, never holding a layer in memory ([ADR 0195] a layer its manifest says is at least 32 MiB is asked as up to 8 byte ranges of at least 16 MiB at once, each written at its place in the file and asked again from the byte it reached when its answer breaks off, three times at most, and the whole file is checked against the digest; when the registry answers a range with the whole blob, or the ranges don't make the layer, it is downloaded again in one request, whose verdict stands; [ADR 0196] each blob's GET, the config's included, follows the registry's redirects itself, ten at most, with the same `Range`, sending the registry's credential to its own origin and to no other host; when connecting to a redirect's host fails (its name, its port, TLS), the request is asked of the registry again with `Hushrun-Layer-Stream: 1`, which it never redirects, and so is every later blob of that registry in the process, and it says once `hushrun: can't reach <host>, where <registry> sends downloads: pulling through <registry> instead (allow <host> for a faster pull)`; the registry's own failure, an error answer from the redirect's host and a digest mismatch never ask for the stream), [ADR 0191] but a layer the destination was unpacked from, by this machine's record of the last pull there (`<cache dir>/pulled/<the SHA-256 of the destination's absolute path>.json`, `hushrun.pulled/v1`: the destination and each layer's digest with the files and links it unpacked, written whole after a swap), which it links from the destination into the folder instead (a copy where a link can't be made, a symbolic link made again), and a file unpacked over a linked one is removed first, never written through; a store so made that fails the checks below is pulled again whole, downloading every layer; and unpacks from each file only entries under `hushrun/`, regular files and folders, into a folder beside the destination; an entry outside the folder, a link, a device or a layer that ends inside an entry stops it. That folder must be a baked store (B-63, `baked.json` read, names and bytes checked), and when `hushrun.yaml` names signers of baked stores, its signature must verify (B-67); with `--require-signed` a store is refused also when `hushrun.yaml` names no signer or there is no `hushrun.yaml`: `build pull: hushrun.yaml names no signer of baked stores, and --require-signed was given: <folder> is as it was. hushrun init --bake prints the lines to add`. Only then does it replace the destination, `--to`, else `HUSHRUN_BUILD_LOWER`, else `/hushrun`, by renames: what was there stays when the swap fails, and no layer file is left behind. It says `hushrun: pulled <image>:<tag> (<digest>) into <folder>: <signed by … | why a run won't trust it unasked>`, with the whole digest, `sha256:` and 64 hex. With `--format json` it also prints `hushrun.build-pull/v1` (`docs/schemas/build-pull.v1.schema.json`) on stdout: `image`, `tag`, `digest`, `manifest`, `platform` and `state` (`pulled`, `already_there`, `resolved`), and, but for `resolved`, `to`, `downloaded_bytes`, [ADR 0191] `layers_on_disk` (the layers linked, not downloaded), `signature` (`named` when a signer `hushrun.yaml` names signed it, `not_checked` when it names none) and `signed_by` (the signer, or null); a field is never removed from `v1`. On GitHub Actions, unless `--no-ci-output`, it writes the step outputs `hushrun-image-digest` and `hushrun-manifest`. A tag that names nothing exits 12 (nothing published yet), and a store that doesn't check or a registry that refuses exits 1; either replaces nothing. A run still decides what it trusts as it begins (B-63, B-64).
 
 ## Gradle (draft)
 

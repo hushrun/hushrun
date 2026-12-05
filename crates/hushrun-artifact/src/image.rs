@@ -1118,21 +1118,22 @@ impl crate::Artifacts {
         most: u64,
         dir: &Path,
     ) -> Result<Vec<PathBuf>, ArtifactError> {
-        let digests = Self::layer_digests(repository, manifest)?;
-        let io = |path: &Path, e: io::Error| {
-            ArtifactError::Invalid(format!("writing {}: {e}", path.display()))
-        };
-        fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+        let layers = Self::layers(repository, manifest)?;
+        fs::create_dir_all(dir)
+            .map_err(|e| ArtifactError::Invalid(format!("writing {}: {e}", dir.display())))?;
         self.runtime.block_on(async {
             let mut out = Vec::new();
-            for digest in digests {
+            for (digest, size) in layers {
                 let path = dir.join(digest.hex());
-                let mut file =
-                    io::BufWriter::new(fs::File::create(&path).map_err(|e| io(&path, e))?);
-                self.registry
-                    .pull_blob_to(repository, &digest, most, &mut file)
-                    .await?;
-                file.flush().map_err(|e| io(&path, e))?;
+                pull_layer_to(
+                    self.registry.as_ref(),
+                    repository,
+                    &digest,
+                    size,
+                    most,
+                    &path,
+                )
+                .await?;
                 out.push(path);
             }
             Ok(out)
@@ -1144,6 +1145,18 @@ impl crate::Artifacts {
         repository: &Repository,
         manifest: &Manifest,
     ) -> Result<Vec<Digest>, ArtifactError> {
+        Ok(Self::layers(repository, manifest)?
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect())
+    }
+
+    /// The digest of each of `manifest`'s layers, in order, with its size when the manifest says
+    /// one: a size is trusted for nothing but how to ask for the layer, whose digest is checked.
+    pub fn layers(
+        repository: &Repository,
+        manifest: &Manifest,
+    ) -> Result<Vec<(Digest, Option<u64>)>, ArtifactError> {
         let what = repository.at_digest(&manifest.digest());
         let json: Value = serde_json::from_slice(&manifest.bytes)
             .map_err(|e| ArtifactError::Invalid(format!("{what}'s manifest: {e}")))?;
@@ -1153,34 +1166,39 @@ impl crate::Artifacts {
         layers
             .iter()
             .map(|layer| {
-                layer["digest"]
+                let digest = layer["digest"]
                     .as_str()
                     .and_then(|d| Digest::parse(d).ok())
-                    .ok_or_else(|| ArtifactError::Invalid(format!("{what}: a layer's digest")))
+                    .ok_or_else(|| ArtifactError::Invalid(format!("{what}: a layer's digest")))?;
+                Ok((digest, layer["size"].as_u64()))
             })
             .collect()
     }
 
-    /// Downloads the layer `digest` of `repository`, at most `most` bytes, to the file `path`,
-    /// checked against its digest as [`Self::pull_layers`] checks each.
+    /// Downloads the layer `digest` of `repository`, `size` bytes as its manifest says when it
+    /// says, at most `most` bytes, to the file `path`, checked against its digest as
+    /// [`Self::pull_layers`] checks each.
     pub fn pull_layer(
         &self,
         repository: &Repository,
         digest: &Digest,
+        size: Option<u64>,
         most: u64,
         path: &Path,
     ) -> Result<(), ArtifactError> {
-        let io = |e: io::Error| ArtifactError::Invalid(format!("writing {}: {e}", path.display()));
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io)?;
+            fs::create_dir_all(parent).map_err(|e| {
+                ArtifactError::Invalid(format!("writing {}: {e}", parent.display()))
+            })?;
         }
-        self.runtime.block_on(async {
-            let mut file = io::BufWriter::new(fs::File::create(path).map_err(io)?);
-            self.registry
-                .pull_blob_to(repository, digest, most, &mut file)
-                .await?;
-            file.flush().map_err(io)
-        })
+        self.runtime.block_on(pull_layer_to(
+            self.registry.as_ref(),
+            repository,
+            digest,
+            size,
+            most,
+            path,
+        ))
     }
 
     /// The manifest `tag` names in `repository`, checked against the digest it is served under;
@@ -1380,6 +1398,48 @@ impl crate::Artifacts {
             Ok(pushed)
         })
     }
+}
+
+/// \[B-240\] Downloads the layer `digest` of `repository` to the file `path`, checked against its
+/// digest and refused past `most` bytes. \[ADR 0195\] A layer the manifest says is large comes as
+/// several ranges at once ([`crate::ranged`]); when that doesn't give the layer (the registry
+/// answers a range whole, a range keeps breaking off, or the bytes aren't the digest's), it is
+/// downloaded again in one request, which decides.
+async fn pull_layer_to(
+    registry: &dyn crate::Registry,
+    repository: &Repository,
+    digest: &Digest,
+    size: Option<u64>,
+    most: u64,
+    path: &Path,
+) -> Result<(), ArtifactError> {
+    let what = repository.at_digest(digest);
+    if let Some(size) = size {
+        if size > most {
+            return Err(ArtifactError::Invalid(format!(
+                "{what} is larger than {most} bytes"
+            )));
+        }
+        if crate::ranged::parts(size).len() > 1 {
+            match crate::ranged::download(registry, repository, digest, size, path).await {
+                Ok(crate::ranged::Downloaded::Checked) => return Ok(()),
+                Ok(crate::ranged::Downloaded::Whole) => {
+                    tracing::debug!("{what}: the registry answers no ranges: downloading it whole");
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "{what}: its ranges didn't make it ({e}): downloading it whole"
+                    );
+                }
+            }
+        }
+    }
+    let io = |e: io::Error| ArtifactError::Invalid(format!("writing {}: {e}", path.display()));
+    let mut file = io::BufWriter::new(fs::File::create(path).map_err(io)?);
+    registry
+        .pull_blob_to(repository, digest, most, &mut file)
+        .await?;
+    file.flush().map_err(io)
 }
 
 async fn put_manifest(

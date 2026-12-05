@@ -542,3 +542,159 @@ fn why_counts_the_documentation_init_leaves_out() {
         git::run(&r.repo, &["checkout", "--", file], None);
     }
 }
+
+/// A Rust repository's checks, which hushrun.yaml alone names: no package.json script and no CI
+/// file runs them through hushrun, so only hushrun.yaml and this machine's runs say what they are.
+const NAMED_ONLY: &str = "version: 1
+repository: github.com/acme/shop
+scopes:
+  code:
+    include: [\"**\"]
+    exclude: [\"*.md\", \"LICENSE*\"]
+checks:
+  fmt: {}
+  test:
+    tests: reuse
+";
+
+/// `hushrun run --scope code test -- sh checks/test.sh`, as a person or an agent runs the check.
+const NAMED_TEST: &[&str] = &[
+    "run",
+    "--scope",
+    "code",
+    "test",
+    "--",
+    "sh",
+    "checks/test.sh",
+];
+
+impl Repo {
+    /// The pre-push hook, for an agent's push of HEAD to the origin's main: its exit code and
+    /// what it said.
+    fn pre_push(&self) -> (Option<i32>, String) {
+        use std::io::Write as _;
+        let head =
+            String::from_utf8(git::run(&self.repo, &["rev-parse", "HEAD"], None)).expect("utf-8");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
+        for var in CLEARED {
+            cmd.env_remove(var);
+        }
+        cmd.hermetic();
+        cmd.current_dir(&self.repo)
+            .env("HUSHRUN_BACKEND", &self.backend)
+            .env("HUSHRUN_TOKEN", FakeResults::TOKEN)
+            .env("HUSHRUN_CACHE_DIR", self.cache())
+            .env(
+                "HUSHRUN_CREDENTIALS",
+                self.root.join("none/credentials.json"),
+            )
+            .env("HUSHRUN_NO_UPDATE_CHECK", "1")
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("CLAUDECODE", "1")
+            .args([
+                "hook",
+                "pre-push",
+                "origin",
+                "https://github.com/acme/shop.git",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("hushrun");
+        let line = format!(
+            "refs/heads/main {} refs/heads/main {}\n",
+            head.trim(),
+            "0".repeat(40)
+        );
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(line.as_bytes())
+            .expect("write");
+        let out = child.wait_with_output().expect("hushrun");
+        (out.status.code(), stderr(&out))
+    }
+}
+
+/// The line of `ready`'s text about `check`.
+fn ready_line<'a>(text: &'a str, check: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.split_whitespace().nth(1) == Some(check))
+        .unwrap_or_else(|| panic!("no line for {check}: {text}"))
+}
+
+// covers: C-22, C-23
+#[test]
+fn ready_and_the_guard_know_the_checks_hushrun_yaml_alone_names() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    std::fs::remove_file(r.repo.join("package.json")).expect("rm");
+    r.write("hushrun.yaml", NAMED_ONLY);
+    git::commit_all(&r.repo, "checks named in hushrun.yaml alone");
+    // Nothing here has run them yet: each is still to run, and its line says how.
+    let ready = r.hushrun(&["ready"], &[]);
+    let text = stdout(&ready);
+    assert!(!text.contains("knows no checks"), "{text}");
+    assert_eq!(ready.status.code(), Some(10), "{text}{}", stderr(&ready));
+    for check in ["fmt", "test"] {
+        let line = ready_line(&text, check);
+        assert!(
+            line.trim_start().starts_with("missing ")
+                && line.ends_with(&format!(
+                    "hushrun.yaml names it, and no script, CI file or run on this machine says its command: run it once with `hushrun run --scope code {check} -- COMMAND`"
+                )),
+            "{text}"
+        );
+    }
+    // The pre-push hook refuses an agent's push until they ran.
+    let (code, said) = r.pre_push();
+    assert_eq!(code, Some(10), "{said}");
+    assert!(
+        said.contains("push refused") && said.contains("fmt and test"),
+        "{said}"
+    );
+
+    // Once test ran here, its command is the one it ran with: ready looks it up, and it passed.
+    let out = r.hushrun(NAMED_TEST, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&r.hushrun(&["ready"], &[]));
+    assert!(
+        ready_line(&text, "test")
+            .trim_start()
+            .starts_with("passed "),
+        "{text}"
+    );
+    assert!(
+        ready_line(&text, "fmt")
+            .trim_start()
+            .starts_with("missing "),
+        "{text}"
+    );
+    // A change to the code: test is to run again, with the command that runs it.
+    r.write("lib.rs", "two\n");
+    git::commit_all(&r.repo, "two");
+    let text = stdout(&r.hushrun(&["ready"], &[]));
+    let line = ready_line(&text, "test");
+    assert!(
+        line.trim_start().starts_with("missing ") && line.contains("no pass yet"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  hushrun run --scope code test -- sh checks/test.sh\n"),
+        "{text}"
+    );
+    // A change to what the scope leaves out changes nothing: test passed on the code.
+    let out = r.hushrun(NAMED_TEST, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    r.write("README.md", "# shop, again\n");
+    git::commit_all(&r.repo, "readme");
+    let text = stdout(&r.hushrun(&["ready"], &[]));
+    assert!(
+        ready_line(&text, "test")
+            .trim_start()
+            .starts_with("passed "),
+        "{text}"
+    );
+}

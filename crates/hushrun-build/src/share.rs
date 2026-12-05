@@ -26,7 +26,10 @@ pub enum Caller {
     Ci { id_token: bool, agent_token: bool },
     /// An agent token. `sandbox`: a machine where no person is signed in to the run's backend (a
     /// cloud sandbox); else a person's machine where the agent runs, whose settings apply.
-    Agent { sandbox: bool },
+    /// `signs`: the agent's machine key is here (`HUSHRUN_AGENT` carries it). Where the sandbox's
+    /// network adds the token (ADR 0193) none is, and the backend stores no block a machine
+    /// didn't sign, so the run reads as any agent's and uploads nothing.
+    Agent { sandbox: bool, signs: bool },
 }
 
 /// What the org said about sharing.
@@ -98,7 +101,8 @@ pub struct Does {
     /// org's mode can only lower it.
     pub sharing: Sharing,
     /// Whether the run may upload what it builds: with sharing on or observing, but never a CI
-    /// job without an ID token (B-31). The policy `open` answers decides the rest.
+    /// job without an ID token (B-31), nor an agent whose machine key isn't here (ADR 0193). The
+    /// policy `open` answers decides the rest.
     pub uploads: bool,
 }
 
@@ -135,6 +139,9 @@ fn sharing_of(mode: Mode, why_off: Off) -> Sharing {
 /// | An agent token in a sandbox, the org shares, no `off` written or set there | on | the org's mode |
 /// | An agent token in a sandbox, otherwise | off | off |
 ///
+/// An agent token whose machine key isn't here (the sandbox's network adds the token, ADR 0193)
+/// takes its row as any agent token, reading only.
+///
 /// `own` is the person's share setting (B-33), `local` B-1's mode, both for this command. For a
 /// sandbox `local` is [`crate::settings::sandbox_mode`] with the command's `HUSHRUN_BUILD` over
 /// it: on by default there, and `off` only where the machine's settings file or the variable
@@ -146,7 +153,7 @@ pub fn what_a_run_does(caller: Caller, local: Mode, own: Mode, org: Org) -> Does
         Caller::Ci {
             id_token: false,
             ..
-        }
+        } | Caller::Agent { signs: false, .. }
     );
     Does {
         local,
@@ -182,7 +189,7 @@ fn modes(caller: Caller, local: Mode, own: Mode, org: Org) -> (Mode, Sharing) {
             (false, Some(_)) => (Mode::Off, Sharing::Off(Off::NoIdToken)),
             (_, None) => (Mode::Off, Sharing::Off(Off::OrgDoesntShare)),
         },
-        Caller::Agent { sandbox } => {
+        Caller::Agent { sandbox, .. } => {
             // In a sandbox `local` is `settings::sandbox_mode`'s answer for this command: on,
             // unless the machine's settings file or `HUSHRUN_BUILD` says `off`.
             let local = match (sandbox, org_mode) {
@@ -320,7 +327,10 @@ mod tests {
         // A sandbox with no `off` written or set: on, whatever a person's share setting would be.
         for local in [Mode::On, Mode::Observe] {
             let sandbox = what_a_run_does(
-                Caller::Agent { sandbox: true },
+                Caller::Agent {
+                    sandbox: true,
+                    signs: true,
+                },
                 local,
                 Mode::Off,
                 Org::Shares(Some(Mode::On)),
@@ -336,7 +346,10 @@ mod tests {
         }
         // A written or set `off` wins there too.
         let off = what_a_run_does(
-            Caller::Agent { sandbox: true },
+            Caller::Agent {
+                sandbox: true,
+                signs: true,
+            },
             Mode::Off,
             Mode::On,
             Org::Shares(Some(Mode::On)),
@@ -352,7 +365,10 @@ mod tests {
         // On a person's machine, the agent gets the machine's local mode, and the person's
         // setting lowers what it shares.
         let laptop = what_a_run_does(
-            Caller::Agent { sandbox: false },
+            Caller::Agent {
+                sandbox: false,
+                signs: true,
+            },
             Mode::Off,
             Mode::On,
             Org::Shares(Some(Mode::On)),
@@ -360,11 +376,61 @@ mod tests {
         assert_eq!(laptop.local, Mode::Off);
         assert!(matches!(laptop.sharing, Sharing::Off(_)));
         let lowered = what_a_run_does(
-            Caller::Agent { sandbox: false },
+            Caller::Agent {
+                sandbox: false,
+                signs: true,
+            },
             Mode::On,
             Mode::Observe,
             Org::Shares(Some(Mode::On)),
         );
         assert_eq!(lowered.sharing, Sharing::Observe);
+    }
+
+    // covers: B-25
+    #[test]
+    fn an_agent_with_no_key_here_reads_as_one_with_its_key_and_uploads_nothing() {
+        // ADR 0193: the network adds the agent token, and no machine key is in the sandbox.
+        for org in orgs() {
+            for local in MODES {
+                let keyless = what_a_run_does(
+                    Caller::Agent {
+                        sandbox: true,
+                        signs: false,
+                    },
+                    local,
+                    Mode::On,
+                    org,
+                );
+                let with_key = what_a_run_does(
+                    Caller::Agent {
+                        sandbox: true,
+                        signs: true,
+                    },
+                    local,
+                    Mode::On,
+                    org,
+                );
+                assert_eq!(keyless.local, with_key.local);
+                assert_eq!(keyless.sharing, with_key.sharing);
+                assert!(!keyless.uploads);
+            }
+        }
+        assert_eq!(
+            what_a_run_does(
+                Caller::Agent {
+                    sandbox: true,
+                    signs: false,
+                },
+                Mode::On,
+                Mode::Off,
+                Org::Shares(Some(Mode::On)),
+            ),
+            Does {
+                local: Mode::On,
+                sharing: Sharing::On,
+                uploads: false,
+            }
+        );
     }
 }

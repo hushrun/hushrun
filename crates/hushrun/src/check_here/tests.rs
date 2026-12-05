@@ -413,3 +413,38 @@ fn why_takes_inits_documentation_and_readers() {
         );
     }
 }
+
+// covers: C-194
+#[test]
+fn what_a_server_said_of_a_checks_time_is_read_for_thirty_days_and_for_that_server_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = dir.path();
+    let base = "https://hushrun.example/o/acme";
+    let repository = "github.com/acme/shop";
+    let told = |check: &str, now: i64| told_duration(dir, base, repository, check, now);
+    assert_eq!(told("test", NOW), None);
+    let figures = [("test".to_string(), 217_000), ("fmt".to_string(), 900)];
+    tell(dir, base, repository, &figures, NOW).expect("kept");
+    assert_eq!(told("test", NOW), Some(217_000));
+    assert_eq!(told("fmt", NOW + 29 * DAY), Some(900));
+    // Time is read when it is: a figure said 30 days ago says nothing.
+    assert_eq!(told("test", NOW + 30 * DAY), None);
+    // Another server's, or another repository's, says nothing of this one; ids keep no case.
+    let other = "https://other.example/o/acme";
+    assert_eq!(told_duration(dir, other, repository, "test", NOW), None);
+    assert_eq!(
+        told_duration(dir, base, "github.com/acme/api", "test", NOW),
+        None
+    );
+    assert_eq!(
+        told_duration(dir, base, "github.com/Acme/Shop", "test", NOW),
+        Some(217_000)
+    );
+    // A newer figure replaces the older; the others stay.
+    let newer = [("test".to_string(), 200_000)];
+    tell(dir, base, repository, &newer, NOW + DAY).expect("kept");
+    assert_eq!(told("test", NOW + DAY), Some(200_000));
+    assert_eq!(told("fmt", NOW + DAY), Some(900));
+    // It is no check's record: doctor and why read past it.
+    assert!(all(dir, Some(repository)).is_empty());
+}

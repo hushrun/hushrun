@@ -160,7 +160,7 @@ impl Run {
 }
 
 /// `word` as a shell reads it back.
-fn quoted(word: &str) -> String {
+pub(crate) fn quoted(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .chars()
