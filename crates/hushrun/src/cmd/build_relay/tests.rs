@@ -2247,7 +2247,12 @@ fn a_token_in_ci_says_so_on_every_build_request_reads_only_and_is_told_why_once(
     let relay = start_at(
         m.store.clone(),
         access(&fake, FakeBuild::AGENT_TOKEN),
-        |c| c.caller = hushrun_build::share::Caller::Agent { sandbox: true },
+        |c| {
+            c.caller = hushrun_build::share::Caller::Agent {
+                sandbox: true,
+                signs: true,
+            }
+        },
     );
     begin(&relay, &m);
     until("open", || answering(&relay));
@@ -2534,7 +2539,10 @@ fn a_caller_the_policy_lets_write_nothing_or_ci_without_an_id_token_uploads_noth
             ));
             c.access.agent = true;
             c.caller = if uploads {
-                hushrun_build::share::Caller::Agent { sandbox: false }
+                hushrun_build::share::Caller::Agent {
+                    sandbox: false,
+                    signs: true,
+                }
             } else {
                 hushrun_build::share::Caller::Ci {
                     id_token: false,

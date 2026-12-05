@@ -651,8 +651,10 @@ fn begin_here(
     // B-25: an agent token on a machine where no person is signed in (a sandbox), whose org
     // shares: reuse is on here, and sharing is the org's mode.
     let sandbox_shares = share.as_ref().is_some_and(|start| {
-        caller(Some(&start.access), false) == (Caller::Agent { sandbox: true })
-            && (start.access.shares || start.open_decides)
+        matches!(
+            caller(Some(&start.access), false),
+            Caller::Agent { sandbox: true, .. }
+        ) && (start.access.shares || start.open_decides)
     });
     let share = match share {
         Some(start) if sandbox_shares => return begin_sandbox_sharing(&here, start, repository),
@@ -735,7 +737,10 @@ fn begin_from_saved(
     let current = session.current().clone();
     let caller = match ci {
         Some((_, caller)) => caller,
-        None if sandbox => Caller::Agent { sandbox: true },
+        None if sandbox => Caller::Agent {
+            sandbox: true,
+            signs: true,
+        },
         None => Caller::Person { signed_in: true },
     };
     let does = what_a_run_does(caller, current.mode, current.share_setting, saved.org());
@@ -1233,10 +1238,15 @@ pub(crate) fn caller(access: Option<&crate::results::BuildAccess>, in_ci: bool) 
                         | BuildCredential::Gitlab(crate::results::GitlabCi::Usable { .. })
                 )
             ),
-            agent_token: matches!(credential, Some(BuildCredential::Token(_))) && agent,
+            agent_token: matches!(
+                credential,
+                Some(BuildCredential::Token(_) | BuildCredential::Proxy)
+            ) && agent,
         },
-        (Some(_), Some(access)) if agent => Caller::Agent {
+        // ADR 0193: an agent token the sandbox's network adds comes with no machine key here.
+        (Some(credential), Some(access)) if agent => Caller::Agent {
             sandbox: !signed_in_here(&access.host),
+            signs: !matches!(credential, BuildCredential::Proxy),
         },
         (Some(_), _) => Caller::Person { signed_in: true },
         (None, _) => Caller::Person { signed_in: false },

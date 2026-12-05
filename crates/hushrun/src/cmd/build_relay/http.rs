@@ -113,7 +113,11 @@ impl Client {
     /// is a token (`hushrun_core::blocks::CI_HEADER`), as its results lookup says too. A job's
     /// own ID token says who it is by itself.
     fn says_ci(&self) -> bool {
-        self.in_ci && matches!(self.credential, super::credential::Credential::Token(_))
+        self.in_ci
+            && matches!(
+                self.credential,
+                super::credential::Credential::Token(_) | super::credential::Credential::Proxy(_)
+            )
     }
 
     /// Whether the run's credential is a CI job's own ID token (B-31): what a server trusts
@@ -206,14 +210,17 @@ impl Client {
             // B-31: a token to mint is waited for until its mint ends.
             let token = self
                 .credential
-                .bearer(&self.http, refused.as_deref())
+                .authorization(&self.http, refused.as_deref())
                 .await?;
             let mut request = self
                 .http
                 .post(&url)
-                .bearer_auth(&token)
                 .header("content-type", "application/json")
                 .body(bytes.clone());
+            // ADR 0193: none where the sandbox's network adds it.
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
             if let Some(signature) = &signature {
                 request = request.header("hushrun-signature", signature);
             }
@@ -270,7 +277,7 @@ impl Client {
             match status {
                 // An ID token the backend no longer takes: mint a fresh one and try once more.
                 401 if refused.is_none() && self.credential.renews() => {
-                    refused = Some(token);
+                    refused = token;
                     tries -= 1;
                 }
                 // The server's own word for when to ask again, when it is within the silence:
