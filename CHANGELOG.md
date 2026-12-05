@@ -6,6 +6,16 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `go` command no longer hangs when `close` finds a request still open** (B-40): the Go cache
+  program answered the requests a silent handler left open while it held the lock that each answer
+  takes, so `close` waited on itself and the `go` command never ended. It happened only when a
+  handler showed no life for the whole budget and `close` came before the watchdog answered.
+- **Build reuse honours `HUSHRUN_AUTH=bearer` too** ([ADR 0197](docs/adr/0197-a-token-sent-with-no-key-is-a-build-credential-too.md),
+  B-25): a token sent with no key is an agent token's that reads only, as with `proxy`, and build
+  requests carry it as results lookups do. One function decides both modes for every client.
+
 ## [0.25.1] - 2026-12-05
 
 ### Changed
@@ -25,19 +35,12 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Fixed
 
-- **A `go` command no longer hangs when `close` finds a request still open** (B-40): the Go cache
-  program answered the requests a silent handler left open while it held the lock that each answer
-  takes, so `close` waited on itself and the `go` command never ended. It happened only when a
-  handler showed no life for the whole budget and `close` came before the watchdog answered.
 - **Build reuse works where the sandbox's network adds the credential** ([ADR 0193](docs/adr/0193-build-reuse-with-a-credential-the-network-adds.md),
   B-25): with `HUSHRUN_AUTH=proxy`, as in Claude Code on the web, `hushrun run NAME -- COMMAND`
   reuses compiled code as an agent's sandbox does, following the org's sharing with no `hushrun
   build on`; its requests to the shared store carry no token, so the network adds it; and a pulled
   baked store is used as the backend vouches for its blocks. Such a run reads only: it holds no
   machine key, so it uploads nothing, and `hushrun build status` says so.
-- **Build reuse honours `HUSHRUN_AUTH=bearer` too** ([ADR 0197](docs/adr/0197-a-token-sent-with-no-key-is-a-build-credential-too.md),
-  B-25): a token sent with no key is an agent token's that reads only, as with `proxy`, and build
-  requests carry it as results lookups do. One function decides both modes for every client.
 
 ## [0.25.0] - 2026-12-04
 
