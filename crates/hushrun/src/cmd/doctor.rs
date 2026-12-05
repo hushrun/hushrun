@@ -465,6 +465,11 @@ fn protocol(
         Some(repository) => {
             report.standing = crate::moved::standing(&policy.repository, remotes, Some(repository));
             match report.standing.server_line(&url.to_string()) {
+                // \[C-179\] A clone that points at what the server holds, and a hushrun.yaml that
+                // names another repository: a warning with the line to change.
+                Some(line) if !report.standing.server_fails() => {
+                    report.add("server protocol", Level::Warning, line)
+                }
                 Some(line) => report.add("server protocol", Level::Error, line),
                 None => report.add(
                     "server protocol",

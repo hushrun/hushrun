@@ -3,6 +3,7 @@
 - **Status:** proposed; the CLI built, the server's endpoint to come
 - **Date:** 2026-12-03
 - **Rules:** C-179 new; L-10 read
+- **Amended:** 2026-12-05, decision 5 (a clone that points at a fork the server holds)
 
 ## Context
 
@@ -50,6 +51,14 @@ Which two agree says what happened:
    isn't held; the same move asked again, as a retry after a lost answer sends it, answers 200
    again. The CLI exits 0 on 200, 6 on 401 or 403 (access denied, §10.3) and on 5xx, 2 on 400, 404
    and 409, and refuses ids that aren't `host/owner/name` or are the same before sending anything.
+5. **A fork the server holds** (amended, 2026-12-05). A repository set up under its upstream's
+   id, whose clone then pointed at a fork with a server of its own, had `origin` and the server
+   name the fork and `hushrun.yaml` the upstream: two ids no move joins, so doctor failed with
+   `one URL holds one repository`, which said neither what was wrong nor what to change. When
+   `origin` names what the server holds, the clone and the server agree, and the file's one line
+   is wrong: `Forked`, a `server protocol` warning that says the line to change, `signers` the
+   warning it is for Moved, the same note in `ready` and `init`, and init's offer to change the
+   line. A server that holds what `origin` doesn't name either is still the failure.
 
 ## Consequences
 
