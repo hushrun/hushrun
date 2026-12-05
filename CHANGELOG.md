@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-05
+
 ### Changed
 
 - **A large layer comes down in ranges at once** ([ADR 0195](docs/adr/0195-a-large-layer-comes-down-in-ranges-at-once.md),
