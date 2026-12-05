@@ -6,6 +6,15 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **A large layer comes down in ranges at once** ([ADR 0195](docs/adr/0195-a-large-layer-comes-down-in-ranges-at-once.md),
+  B-240, K-15): `hushrun build pull` and `hushrun packages pull` ask a layer of 32 MiB or more as
+  up to 8 byte ranges at once, each written at its place and asked again from where it stopped
+  when it breaks off, and check the whole layer's digest as before. A registry that answers no
+  ranges, or ranges that don't make the layer, get one download of the whole, as before. A 137 MB
+  layer that took 46 s from hushrun's registry on a Mac takes about 14 s, the Mac's link.
+
 ## [0.25.0] - 2026-12-04
 
 ### Changed
