@@ -2439,7 +2439,7 @@ pub(crate) fn scope_tree(
 }
 
 /// \[ADR 0050\] What a record shows in place of a word that holds a secret (C-10).
-const REDACTED: &str = "[redacted]";
+pub(crate) const REDACTED: &str = "[redacted]";
 
 /// \[ADR 0050\] What a variable's name holds, in any case, when its value is a secret.
 const SECRET_NAMES: [&str; 10] = [

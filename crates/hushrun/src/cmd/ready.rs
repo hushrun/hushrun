@@ -5,9 +5,9 @@
 //! here: running that command is what makes it `passed`, so an agent that does what this says
 //! ends. Everything else is `ci`: nothing here changes it, and CI or another machine has to run it.
 //!
-//! \[ADR 0037\] Checks come from hushrun.yaml's `deploy`, package.json's scripts and CI's own files,
-//! so a repository in any language has them, and each is looked up by the key `hushrun run` would
-//! use: its scope, its directory, what the scope declares outside the repository and \[ADR 0045\]
+//! \[ADR 0037\] Checks come from hushrun.yaml's `deploy` and \[C-22\] `checks`, package.json's
+//! scripts and CI's own files, so a repository in any language has them, and each is looked up by
+//! the key `hushrun run` would use: its scope, its directory, what the scope declares outside the repository and \[ADR 0045\]
 //! its rule. Of programs, this starts git and no tool, for any repository: of a rule it reads only
 //! what needs nothing started, and a run that didn't count leaves why, in a mark this reads.
 
@@ -166,7 +166,7 @@ impl Report {
         if self.checks.is_empty() {
             let _ = writeln!(
                 text,
-                "hushrun knows no checks for {code}: hushrun.yaml's `deploy`, package.json's `hushrun run` scripts and CI's files name them."
+                "hushrun knows no checks for {code}: hushrun.yaml's `deploy` and `checks`, package.json's `hushrun run` scripts and CI's files name them."
             );
             for note in &self.notes {
                 let _ = writeln!(text, "{note}");
@@ -646,6 +646,12 @@ fn runs(
             None => wrapped.push(run),
         }
     }
+    // \[C-22\] The checks hushrun.yaml names that no script or CI file runs through hushrun, as
+    // this machine last ran each; and where no script or CI file runs any check, those it never
+    // ran, which only a person or an agent can say the command of.
+    let scripted = !wrapped.is_empty();
+    let now = crate::cmd::wrap::now(global).millis();
+    let unknown = named_only(content, &mut wrapped, scripted, now);
     // \[ADR 0045\] A rule for a name nothing runs is a typo: the check it meant has no rule.
     if let Some(policy) = &content.policy {
         report.notes.extend(
@@ -654,10 +660,11 @@ fn runs(
                 .checks
                 .keys()
                 .filter(|name| !wrapped.iter().any(|run| starts(run, name)))
+                .filter(|name| !unknown.contains(name))
                 .map(|name| format!("hushrun.yaml has a rule for {name}, and nothing runs it")),
         );
     }
-    if wrapped.is_empty() {
+    if wrapped.is_empty() && unknown.is_empty() {
         return false;
     }
     // \[ADR 0040\] A pass here does nothing for a check CI runs outside hushrun.
@@ -677,12 +684,12 @@ fn runs(
             report.results = Some(Results::Off);
             report.runs_outside = !outside.is_empty();
             report.notes.extend(outside);
-            return leave_all(report, &wrapped, off.reason());
+            return leave_all(report, &wrapped, &unknown, off.reason());
         }
         Err(err) => {
             report.runs_outside = !outside.is_empty();
             report.notes.extend(outside);
-            return leave_all(report, &wrapped, &format!("{err:#}"));
+            return leave_all(report, &wrapped, &unknown, &format!("{err:#}"));
         }
     };
     // \[ADR 0067\] Results on this machine: what passed here is what `run` skips here, and CI,
@@ -973,10 +980,91 @@ fn runs(
             report.next.push(run.with.clone());
         }
     }
+    // \[C-22\] A check hushrun.yaml names, which nothing here says the command of: still to run,
+    // once, with the command a person or an agent knows. That run keeps it (C-175), and the next
+    // `ready` looks it up as it ran.
+    for name in &unknown {
+        if let Some(why) = backend.cannot_sign() {
+            report
+                .checks
+                .push(ci(name.as_str(), &format!("not recorded: {why}")));
+            continue;
+        }
+        any = true;
+        report.checks.push(Item {
+            check: name.to_string(),
+            state: State::Missing,
+            why: Some(format!(
+                "hushrun.yaml names it, and no script, CI file or run on this machine says its command: run it once with `{} run {}{name} -- COMMAND`",
+                hushrun(),
+                scope_flag(content),
+            )),
+            run: None,
+            recorded_by: None,
+            reports: None,
+        });
+    }
     if let Some(here) = &here {
         report.notes.push(local_note(here));
     }
     any
+}
+
+/// \[C-22\] Adds to `wrapped` a run for each check hushrun.yaml names that none of `wrapped`
+/// starts, as this machine last ran it (C-175), within 30 days of `now`; and returns the names it
+/// knows no command of, unless `scripted`: a package.json script or a CI file runs other checks,
+/// and a name nothing runs is then a rule's typo, which a note says (ADR 0045). Not with `deploy`,
+/// whose checks [`required`] looks at; and never in CI, where nothing is remembered.
+fn named_only(
+    content: &Content,
+    wrapped: &mut Vec<WrappedRun>,
+    scripted: bool,
+    now: i64,
+) -> Vec<CheckName> {
+    let Some(policy) = content.policy.as_ref().filter(|p| p.deploy.is_none()) else {
+        return Vec::new();
+    };
+    let records = match (
+        hushrun_ci::in_ci(&hushrun_ci::Env::from_process()),
+        crate::check_here::directory(),
+    ) {
+        (false, Some(dir)) => crate::check_here::all(&dir, repository_of(content).as_deref()),
+        _ => Vec::new(),
+    };
+    let mut unknown = Vec::new();
+    // A check with its own `run` is one of the evidence's, which only `deploy` brings in.
+    let settings = policy
+        .checks
+        .iter()
+        .filter(|(_, def)| def.run.is_none() && def.image.is_none());
+    for (name, _) in settings {
+        if wrapped.iter().any(|run| starts(run, name)) {
+            continue;
+        }
+        let newest = records
+            .iter()
+            .filter(|record| record.check == name.as_str())
+            .filter_map(|record| Some((record.newest(now)?.at, record)))
+            .max_by_key(|(at, _)| *at)
+            .and_then(|(_, record)| setup::remembered_run(record, hushrun()));
+        match newest {
+            Some(run) => wrapped.push(run),
+            None if !scripted => unknown.push(name.clone()),
+            None => {}
+        }
+    }
+    unknown
+}
+
+/// `--scope <name> ` for a check of hushrun.yaml's one named scope, `--scope SCOPE ` among several,
+/// and nothing for the default scope.
+fn scope_flag(content: &Content) -> String {
+    let scopes: Vec<&ScopeName> = content.scopes.iter().map(|scope| &scope.name).collect();
+    match scopes.as_slice() {
+        [one] if **one == ScopeName::default_scope() => String::new(),
+        [one] => format!("--scope {one} "),
+        _ => "--scope SCOPE ".to_string(),
+    }
 }
 
 /// \[ADR 0190\] `ready`'s notes of the outbox for `repository`: one per result still waiting to be
@@ -1233,9 +1321,17 @@ fn starts(run: &WrappedRun, name: &CheckName) -> bool {
     run.check == name.as_str() || matches!(&run.key, Ok(key) if key.check == *name)
 }
 
-fn leave_all(report: &mut Report, wrapped: &[WrappedRun], why: &str) -> bool {
+fn leave_all(
+    report: &mut Report,
+    wrapped: &[WrappedRun],
+    unknown: &[CheckName],
+    why: &str,
+) -> bool {
     for run in wrapped {
         report.checks.push(ci(&run.check, why));
+    }
+    for name in unknown {
+        report.checks.push(ci(name.as_str(), why));
     }
     false
 }
