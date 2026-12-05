@@ -58,6 +58,7 @@ pub fn stand_in(root: RootName, package_id: &str) -> String {
         RootName::Toolchain => "/hushrun/toolchain".to_string(),
         RootName::Home => "/hushrun/home".to_string(),
         RootName::RustupHome => "/hushrun/rustup".to_string(),
+        RootName::Profile => "/hushrun/profile-dir".to_string(),
     }
 }
 
@@ -132,6 +133,9 @@ pub struct RootPaths {
     pub target_tmpdir: Option<String>,
     /// The folders of the `CARGO_BIN_EXE_*` values, in the order of the variables' names.
     pub bin_exe_dirs: Vec<String>,
+    /// \[ADR 0192\] Cargo's output folder for the profile: the folder above the first
+    /// `-L dependency=` folder, when that one is named `deps` ([`profile_dir`]).
+    pub profile: Option<String>,
 }
 
 impl RootPaths {
@@ -161,8 +165,19 @@ impl RootPaths {
             build_target_dir: package.build_target_dir.clone(),
             target_tmpdir: package.target_tmpdir.clone(),
             bin_exe_dirs: package.bin_exe_dirs.clone(),
+            profile: invocation.dependency_dirs().next().and_then(profile_dir),
         }
     }
+}
+
+/// \[ADR 0192\] Cargo's output folder for the profile, from a compile's first `-L dependency=`
+/// folder: the folder above it when it is named `deps` (`target/debug/deps`, or
+/// `target/<triple>/debug/deps`), as cargo lays out every profile. `None` for any other layout,
+/// which then has no such root, as before.
+pub fn profile_dir(deps: &str) -> Option<String> {
+    let deps = deps.trim_end_matches('/');
+    let (parent, name) = deps.rsplit_once('/')?;
+    (name == "deps" && !parent.is_empty()).then(|| parent.to_string())
 }
 
 /// \[ADR 0095\] The folders of a checkout a test binary's key names by their roots (C-31), as
@@ -264,6 +279,9 @@ impl Roots {
         for (i, dir) in paths.bin_exe_dirs.iter().enumerate() {
             let i = u8::try_from(i).map_err(|_| RootsError::TooManyBinFolders)?;
             candidates.push((RootName::BinExe(i), dir));
+        }
+        if let Some(dir) = &paths.profile {
+            candidates.push((RootName::Profile, dir));
         }
 
         Roots::of_candidates(
@@ -761,6 +779,9 @@ fn precedence(name: RootName) -> (u8, u16) {
         // The person's target folder, then cargo's folders under it.
         RootName::BuildTargetDir => (3, 0),
         RootName::TargetDir => (4, 0),
+        // \[ADR 0192\] The profile's folder is also a `CARGO_BIN_EXE_*` value's folder in an
+        // integration test's compile, where that name keeps it, as before.
+        RootName::Profile => (4, 1),
         RootName::BinExe(i) => (5, 255 - u16::from(i)),
         RootName::TargetTmp => (6, 0),
         // The first folder of a kind wins over a later one with the same text.
@@ -850,6 +871,7 @@ mod tests {
             build_target_dir: None,
             target_tmpdir: None,
             bin_exe_dirs: vec![],
+            profile: None,
         }
     }
 
@@ -994,6 +1016,7 @@ mod tests {
             build_target_dir: None,
             target_tmpdir: None,
             bin_exe_dirs: vec![],
+            profile: None,
         };
         let roots = Roots::new(&paths, &shared(), &Machine::default(), |_| None).unwrap();
         assert!(!roots.has(RootName::Workspace));
@@ -1434,6 +1457,70 @@ mod tests {
             bin_exe_dirs: vec![format!("{target}/debug")],
             ..paths(ws)
         }
+    }
+
+    // covers: B-8
+    #[test]
+    fn cargos_output_folder_for_the_profile_is_the_folder_above_deps() {
+        assert_eq!(
+            profile_dir("/w/target/debug/deps"),
+            Some("/w/target/debug".into())
+        );
+        assert_eq!(
+            profile_dir("/w/target/debug/deps/"),
+            Some("/w/target/debug".into())
+        );
+        assert_eq!(
+            profile_dir("target/x86_64-unknown-linux-gnu/release/deps"),
+            Some("target/x86_64-unknown-linux-gnu/release".into())
+        );
+        // Any other layout (one folder per dependency) has none.
+        assert_eq!(profile_dir("/w/build/debug/build/serde-1/out"), None);
+        assert_eq!(profile_dir("/deps"), None);
+        assert_eq!(profile_dir("deps"), None);
+        // A registry crate's compile, whose working directory is its package's folder: the
+        // profile's folder is a root of its own, named alike wherever the checkout is, and no
+        // longer a folder outside every root.
+        let at = |ws: &str| RootPaths {
+            workspace: "/cargo/registry/src/i/serde-1.0.0".into(),
+            package: Some("/cargo/registry/src/i/serde-1.0.0".into()),
+            script_out: None,
+            out_dir: format!("{ws}/target/debug/deps"),
+            deps: vec![format!("{ws}/target/debug/deps")],
+            profile: profile_dir(&format!("{ws}/target/debug/deps")),
+            ..paths(ws)
+        };
+        let machine = Machine {
+            cargo_home: Some("/cargo".into()),
+            ..Machine::default()
+        };
+        let a = Roots::new(&at("/home/runner/_work/r/r"), &shared(), &machine, |_| None).unwrap();
+        let b = Roots::new(&at("/agent/repos/r"), &shared(), &machine, |_| None).unwrap();
+        assert!(!a.has(RootName::Workspace));
+        let value = |ws: &str| format!("{ws}/target/debug/deps:{ws}/target/debug");
+        assert_eq!(
+            a.to_placeholders(&value("/home/runner/_work/r/r")),
+            "{hushrun:out-dir}:{hushrun:profile-dir}"
+        );
+        assert_eq!(
+            a.to_placeholders(&value("/home/runner/_work/r/r")),
+            b.to_placeholders(&value("/agent/repos/r"))
+        );
+        assert_eq!(
+            a.locate("/home/runner/_work/r/r/target/debug"),
+            rooted(RootName::Profile, "")
+        );
+        // An integration test's `CARGO_BIN_EXE_*` folder is the same folder: it keeps that name.
+        let test = Roots::new(&test_paths("/w/ws", "/t/one"), &shared(), &machine, |_| {
+            None
+        });
+        let mut with_profile = test_paths("/w/ws", "/t/one");
+        with_profile.profile = Some("/t/one/debug".into());
+        let both = Roots::new(&with_profile, &shared(), &machine, |_| None).unwrap();
+        assert_eq!(
+            test.unwrap().to_placeholders("/t/one/debug/prog"),
+            both.to_placeholders("/t/one/debug/prog")
+        );
     }
 
     // covers: B-5, B-8, B-10
@@ -1905,6 +1992,7 @@ mod tests {
             build_target_dir: None,
             target_tmpdir: None,
             bin_exe_dirs: vec![],
+            profile: None,
         };
         let roots = Roots::new(&p, &[], &Machine::default(), resolve_on_disk).unwrap();
         assert_eq!(

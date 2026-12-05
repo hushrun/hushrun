@@ -23,7 +23,14 @@ output (`OUT_DIR`), the output folder (`--out-dir`), each dependency search fold
 its place among the `-L` flags) that is not under a shared folder, and the locations cargo or the
 person hand a compile: the target folder `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` names when
 it is absolute, `CARGO_TARGET_TMPDIR`, and each folder a `CARGO_BIN_EXE_<name>` value is in (named
-by its place in the order of the variables' names). None of them is derived from another root.
+by its place in the order of the variables' names). None of them is derived from another root but
+one: [ADR 0192] cargo's output folder for the profile (`profile-dir`, `target/debug`), the folder
+above the first `-L dependency=` folder when that one is named `deps`, as cargo lays out every
+profile (a layout without it has no such root). Cargo hands that folder to the loader when it runs
+a test (`LD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`), and a cargo the test starts passes it on
+to every compile, a registry crate's among them, whose working directory is its package's folder,
+so no checkout root holds it. A folder it shares with a `CARGO_BIN_EXE_<name>` value keeps that
+name.
 
 **B-1 Mode.** Reuse has one mode per user: `off`, `observe` or `on`. It is `off` until the person
 turns it on. In `observe` every compile runs as in `off`, blocks are stored, and a compile whose
@@ -347,9 +354,20 @@ toolchain:
   14 of 14 frames had a file and line before, none after).
 - **In a run that shares nothing** (sharing off for the org or on this machine, nobody signed
   in, a command that never shares) the map **stays**, with the folder it was linked in taken
-  off its names (`-oso_prefix <the first dependency folder>/`), as before linked outputs
-  travelled: local debugging keeps file and line, two checkouts on one machine still link the
-  same bytes, and the block stays on the machine because it names the toolchain.
+  off its names (`-oso_prefix <the first dependency folder>/`): local debugging keeps file and
+  line, and two checkouts on one machine still link the same bytes. [ADR 0192] The compile sees
+  the toolchain through a link in that folder, `<first dependency folder>/.hushrun/sysroot-<the
+  compiler's identity, 16 hex digits>`, made and kept as a movable program's link beside its
+  outputs is (below), so the map names the standard library's objects from there
+  (`.hushrun/sysroot-…/lib/rustlib/…`) and not by where this machine keeps the toolchain (under
+  the home folder, with rustup or hushrun's view without sources): the block names no folder of
+  the machine, and is portable on the same terms as a run that shares makes it (B-24). The first
+  key says so (`hushrun:standard-library-from-deps`), so a block whose map names the toolchain
+  is never taken for one. What it costs: a backtrace printed from such a build script or macro
+  shows no file and line for the frames in the standard library's own objects (which name
+  `/rustc/<commit>/…`, a source no compile here sees, B-9), unless it runs where that relative
+  name leads; the crate's own frames and what it inlined keep theirs. A link that can't be made
+  leaves the map naming the toolchain, as before, and the block bound to it.
 
 The two are different compiles: what the wrapper adds is in the first key (B-5), so a block of
 one kind is never reused for the other. **To keep the map while the org shares**: turn sharing
@@ -798,7 +816,8 @@ command's `--sysroot`, is neither `/` nor empty (an `ld` that can't say: the com
 found nowhere; a library search folder holds a `$` word other than `$ORIGIN`; the link's
 environment sets `LD_PRELOAD`, `LD_AUDIT`, any `DYLD_` variable but `DYLD_LIBRARY_PATH` and
 `DYLD_FALLBACK_LIBRARY_PATH`, or one of those or `LD_LIBRARY_PATH` with a folder that is neither
-a root nor a base (cargo's `deps` and rustup's toolchain `lib` are both) and, for the macOS
+a root nor a base (cargo's `deps` and rustup's toolchain `lib` are both, and so, [ADR 0192], is
+the profile's folder above `deps` that `cargo test` adds for a cargo its test starts) and, for the macOS
 fallback, not one of the defaults cargo adds (`$HOME/lib`, `/usr/local/lib`, `/usr/lib`); or the
 link itself does link-time optimization: `-C lto` or `-C linker-plugin-lto` on rustc's line, or
 a `-flto…` on the link line. The standard library's own bitcode (`.llvmbc` sections inside its

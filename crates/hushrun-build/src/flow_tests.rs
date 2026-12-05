@@ -53,6 +53,10 @@ struct Plan {
     link_salt: Option<String>,
     /// For a proc macro: something more in its metadata, as a crate hash that moved does.
     metadata_salt: Option<String>,
+    /// For a proc macro: the debug map Apple's `ld` writes, naming the standard library's object
+    /// by the path it was given under the sysroot (`--sysroot`, else the toolchain), less the
+    /// `-oso_prefix` the link was given; none with `-Wl,-S`.
+    debug_map: bool,
     /// For a library: its `.rlib` as an `ar` archive with these members (`lib.rmeta` holds
     /// what the compile read), as rustc writes one; a bundled static library's objects are
     /// members of their own.
@@ -175,6 +179,9 @@ impl Fake {
         let mut externs = Vec::new();
         let mut packed = false;
         let mut crate_type = String::new();
+        let mut sysroot = None;
+        let mut no_map = false;
+        let mut oso_prefix = None;
         let mut i = 0;
         while i < args.len() {
             let arg = args[i].as_str();
@@ -197,6 +204,13 @@ impl Fake {
                     if let Some(split) = v.strip_prefix("split-debuginfo=") {
                         packed = split == "packed";
                     }
+                    no_map |= v == "link-arg=-Wl,-S";
+                    if let Some(prefix) = v.strip_prefix("link-arg=-Wl,-oso_prefix,") {
+                        oso_prefix = Some(prefix.to_string());
+                    }
+                }
+                _ if arg.starts_with("--sysroot=") => {
+                    sysroot = Some(arg["--sysroot=".len()..].to_string());
                 }
                 "--extern" => {
                     let v = value();
@@ -305,6 +319,23 @@ impl Fake {
                     inner.extend_from_slice(content.as_bytes());
                     inner.extend_from_slice(plan.metadata_salt.as_deref().unwrap_or("").as_bytes());
                     let mut bytes = format!("linked by {:?}\n", plan.link_salt).into_bytes();
+                    if plan.debug_map && !no_map {
+                        let toolchain = || {
+                            Some(format!(
+                                "{}/toolchains/{}",
+                                self.vars.get("RUSTUP_HOME")?,
+                                self.vars.get("RUSTUP_TOOLCHAIN")?
+                            ))
+                        };
+                        let root = sysroot.clone().or_else(toolchain).unwrap_or_default();
+                        let object =
+                            format!("{root}/lib/rustlib/aarch64-apple-darwin/lib/libstd-1.rlib");
+                        let named = oso_prefix
+                            .as_deref()
+                            .and_then(|prefix| object.strip_prefix(prefix))
+                            .unwrap_or(&object);
+                        bytes.extend_from_slice(format!("N_OSO {named}(std.o)\n").as_bytes());
+                    }
                     bytes.extend_from_slice(b"rust\0\0\0\x0a");
                     bytes.extend_from_slice(&(inner.len() as u64).to_le_bytes());
                     bytes.extend_from_slice(&inner);
@@ -3872,8 +3903,26 @@ fn a_proc_macro_and_a_build_script_are_linked_without_a_debug_map_on_apple_where
             asked.iter().any(|a| a.contains("-install_name,@rpath/")),
             "{asked:?}"
         );
-        assert_eq!(sysroot_arg(asked), None);
     }
+    // ADR 0192: alone, the map names the standard library through a link in the folder its
+    // prefix takes off; shared, there is no map, and the toolchain is given as it is.
+    let link = sysroot_arg(&alone.0).expect("a sysroot through the dependency folder");
+    assert!(
+        link.ends_with(format!(
+            "target/debug/deps/.hushrun/{}",
+            link.file_name().unwrap().to_str().unwrap()
+        )),
+        "{}",
+        link.display()
+    );
+    assert!(
+        link.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("sysroot-")
+    );
+    assert_eq!(sysroot_arg(&shares.0), None);
 }
 
 /// What rustc is asked for a proc macro with debug info on an Apple target, and the first key,
@@ -4609,6 +4658,154 @@ fn a_crate_graph_built_on_two_machines_has_the_same_keys_and_bytes_and_moves_bet
     );
     assert!(!dep_info.contains(a.home.to_str().unwrap()), "{dep_info}");
     assert_eq!(c.keys()["reg"]["portable"]["portable"], true);
+}
+
+/// A proc macro from a registry, linked with a known environment (B-37) by a cargo that a test
+/// started: its compile runs in the package's folder in the cargo home, and it inherits the
+/// `LD_LIBRARY_PATH` `cargo test` gave the test, which holds the checkout's `target/debug/deps`,
+/// `target/debug` and the toolchain's library folder.
+#[cfg(unix)]
+fn nested_macro(m: &Box2, ws: &Path) -> Result {
+    let pkg = m.package();
+    let tools = pkg.join("tools");
+    let dry_run = gcc_setup(&pkg, &tools);
+    executable(&tools.join("ld"), "ld one");
+    let deps = ws.join("target/debug/deps");
+    let line = format!(
+        r#""{t}/cc" "{d}/x.o" "-lc" "-o" "{d}/libreg-xreg.so""#,
+        t = tools.display(),
+        d = deps.display()
+    );
+    m.w.plan(
+        "reg",
+        Plan {
+            stdout: Some(format!("{line}\n")),
+            ..Plan::default()
+        },
+    );
+    settle();
+    let source = pkg.join("src/lib.rs");
+    let args: Vec<OsString> =
+        m.w.args(ws, "reg", &["--target", "x86_64-unknown-linux-gnu"])
+            .into_iter()
+            .map(|arg| match arg.to_str() {
+                Some("reg/src/lib.rs") => source.clone().into_os_string(),
+                Some("lib") => "proc-macro".into(),
+                _ => arg,
+            })
+            .collect();
+    let sysroot = m.rustup_home.join("toolchains").join(&m.toolchain);
+    let library_path = format!(
+        "{d}:{w}/target/debug:{s}/lib/rustlib/x86_64-unknown-linux-gnu/lib",
+        d = deps.display(),
+        w = ws.display(),
+        s = sysroot.display()
+    );
+    let ld = tools.join("ld");
+    m.w.call_args(&pkg, "reg", args, |fake| {
+        m.toolchain_vars(fake);
+        fake.vars
+            .insert("CARGO_MANIFEST_DIR".into(), pkg.to_str().unwrap().into());
+        for (name, value) in [
+            ("PATH", tools.to_str().unwrap()),
+            ("FAKE_LD", ld.to_str().unwrap()),
+            ("FAKE_DRY_RUN", dry_run.as_str()),
+            ("LD_LIBRARY_PATH", library_path.as_str()),
+        ] {
+            fake.vars.insert(name.into(), value.into());
+        }
+    })
+}
+
+// covers: B-8, B-24, B-37
+#[cfg(unix)]
+#[test]
+fn a_cargo_started_by_a_test_names_cargos_output_folder_and_its_macro_moves() {
+    // `target/debug` is the folder above the compile's `-L dependency=` folder, `deps`: cargo's
+    // output folder for the profile. For a registry crate the working directory is the package's
+    // folder, so the checkout is no root, and that folder was neither a root nor a base: the
+    // link environment was unknown, the first key held the folder (the home folder with it), and
+    // the macro compiled again on every machine with another checkout or home.
+    let a = a_machine("runner", "1.94.0-x86_64-unknown-linux-gnu");
+    let b = a_machine("agent", "1.94.0-x86_64-unknown-linux-gnu");
+    let ws_a = a.w.checkout("home/runner/_work/repo/repo");
+    let ws_b = b.w.checkout("agent/repos/repo");
+    for (m, ws) in [(&a, &ws_a), (&b, &ws_b)] {
+        let built = nested_macro(m, ws);
+        assert_eq!(built.outcome(), STORED, "{}", built.stderr);
+        let portable = built.entry.unwrap().portable.unwrap();
+        assert!(portable.portable, "{portable:?}");
+    }
+    let (keys_a, keys_b) = (a.keys(), b.keys());
+    let first = |keys: &BTreeMap<String, serde_json::Value>| {
+        keys["reg"]["keys"]["first"]["env"]["LD_LIBRARY_PATH"].clone()
+    };
+    assert_eq!(
+        first(&keys_a),
+        "{hushrun:out-dir}:{hushrun:profile-dir}:{hushrun:toolchain}/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+    );
+    assert_eq!(keys_a["reg"]["keys"]["step"], keys_b["reg"]["keys"]["step"]);
+    assert_eq!(
+        keys_a["reg"]["keys"]["block"],
+        keys_b["reg"]["keys"]["block"]
+    );
+}
+
+// covers: B-9, B-10, B-24
+#[test]
+fn a_macros_debug_map_names_the_standard_library_from_its_folder_in_a_run_that_shares_nothing() {
+    // A run that shares nothing keeps a proc macro's and a build script's debug map, for the
+    // file and line of a panic's frames. The map named the standard library's objects by where
+    // this machine keeps the toolchain (under the home folder, with rustup), which bound every
+    // macro and build script to the toolchain and the home folder: another machine, a baked
+    // store or another person computed another key and compiled them all again. Through a link
+    // in the folder the map's prefix takes off, the map names them the same on every machine.
+    let line = r#""{ws}/tools/cc" "{ws}/target/debug/deps/x.o" "{sysroot}/lib/rustlib/aarch64-apple-darwin/lib/libstd-1.rlib" "-o" "{ws}/target/debug/deps/liba-xa.dylib""#;
+    let a = a_machine("runner", "1.94.0-aarch64-apple-darwin");
+    let b = a_machine_with(
+        "someone-else",
+        "1.94.0-aarch64-apple-darwin",
+        Some(("opt/cargo", "opt/rustup")),
+    );
+    let mut steps = Vec::new();
+    for (m, name) in [
+        (&a, "home/runner/work/repo"),
+        (&b, "agent/repos/repo-checkout"),
+    ] {
+        m.w.plan(
+            "a",
+            Plan {
+                stdout: Some(format!("{line}\n")),
+                debug_map: true,
+                ..Plan::default()
+            },
+        );
+        let ws = m.w.checkout(name);
+        with_tools(&ws);
+        settle();
+        let mut args = m.w.args(&ws, "a", &[]);
+        let at = args.iter().position(|a| a == "lib").unwrap();
+        args[at] = "proc-macro".into();
+        let built = m.w.call_args(&ws, "a", args, |fake| m.toolchain_vars(fake));
+        assert_eq!(built.outcome(), STORED, "{}", built.stderr);
+        let asked = &built.seen.compiles[0];
+        assert!(!asked.iter().any(|a| a == "link-arg=-Wl,-S"), "{asked:?}");
+        let portable = built.entry.as_ref().unwrap().portable.clone().unwrap();
+        for reason in [
+            crate::portable::Reason::ToolchainInOutput,
+            crate::portable::Reason::HomeInOutput,
+            crate::portable::Reason::RustupHomeInOutput,
+            crate::portable::Reason::Tied,
+        ] {
+            assert!(!portable.reasons.contains(&reason), "{portable:?}");
+        }
+        // The map stays, and names the standard library from the dependency folder.
+        let dylib = fs::read(ws.join("target/debug/deps/liba-xa.dylib")).unwrap();
+        let dylib = String::from_utf8_lossy(&dylib);
+        assert!(dylib.contains("N_OSO .hushrun/sysroot-"), "{dylib}");
+        steps.push(built.entry.unwrap().step);
+    }
+    assert_eq!(steps[0], steps[1]);
 }
 
 /// Gives machine `m`'s toolchain the standard library's sources, as rustup's `rust-src` does.

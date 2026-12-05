@@ -242,6 +242,7 @@ pub fn call(ports: &mut dyn Ports, err: &mut dyn Write, argv: &[OsString]) -> i3
         view: None,
         bundle: false,
         clear_bundle: false,
+        map_through_deps: false,
         keyed_by_place: false,
         for_host: true,
         keys: std::cell::RefCell::new(KeyLine::default()),
@@ -355,6 +356,11 @@ struct Call<'a> {
     /// A program whose flags allow a bundle (B-9): a bundle an earlier compile left beside it
     /// is removed first, whether this compile makes one (`movable`) or not (`tied`, B-21).
     clear_bundle: bool,
+    /// \[ADR 0192\] A proc macro or a build script on an Apple target that keeps its debug map
+    /// (a run that shares nothing, B-9): it sees the toolchain through a link in its first
+    /// dependency folder, the folder `-oso_prefix` takes off the map's names, so the map names
+    /// the standard library's objects the same on every machine.
+    map_through_deps: bool,
     /// A movable program whose output folder lies outside the workspace, or a linked output
     /// with rustc's own run paths (`-C rpath`) (B-9): its first key holds those folders as this
     /// machine has them, so the block is tied to its place (B-24).
@@ -961,6 +967,34 @@ impl Call<'_> {
             }
             place = Some(program_place(inv.cwd(), &self.out_dir()));
         }
+        // ADR 0192: a proc macro's or a build script's debug map, which a run that shares
+        // nothing keeps (B-9), names the objects of its link by the paths the linker was given,
+        // less the first dependency folder (`-oso_prefix`). The standard library's came from
+        // where this machine keeps the toolchain, which bound every such block to the toolchain
+        // and the home folder; through a link in that folder they are named from it, as a
+        // movable program's are from its output folder.
+        self.map_through_deps = apple
+            && matches!(class, Class::ProcMacro | Class::BuildScript)
+            && !self.current.shares()
+            && inv.emits().contains(&Emit::Link);
+        if self.map_through_deps {
+            let deps = inv
+                .dependency_dirs()
+                .next()
+                .map(|deps| Path::new(inv.cwd()).join(deps.trim_end_matches('/')));
+            let link = match (&identity.sysroot, deps) {
+                (Some(sysroot), Some(deps)) => {
+                    let leads_to = view.clone().unwrap_or_else(|| sysroot.clone());
+                    compiler::sysroot_link(&deps, &identity.digest, &leads_to).ok()
+                }
+                _ => None,
+            };
+            match link {
+                Some(link) => view = Some(link),
+                // As before: the map names the toolchain where this machine keeps it.
+                None => self.map_through_deps = false,
+            }
+        }
         self.hide_sources = view.as_ref().map(|view| {
             let mut arg = OsString::from("--sysroot=");
             arg.push(view);
@@ -1070,6 +1104,11 @@ impl Call<'_> {
                 self.keyed_by_place = true;
             }
             None => {}
+        }
+        // ADR 0192: the map named the toolchain where this machine keeps it before; another
+        // compile, another key, so no block of the old kind is taken for one of this kind.
+        if self.map_through_deps {
+            added.push("hushrun:standard-library-from-deps".to_string());
         }
         // B-9: `-C rpath` makes rustc write the way from the output folder to the toolchain's
         // and the dependencies' folders into a linked output, relative to the output
@@ -3483,6 +3522,7 @@ mod tests {
             build_target_dir: None,
             target_tmpdir: None,
             bin_exe_dirs: vec![],
+            profile: None,
         };
         let machine = Machine {
             cargo_home: Some("/opt/tools/cargo".into()),
@@ -3523,6 +3563,7 @@ mod tests {
             build_target_dir: None,
             target_tmpdir: None,
             bin_exe_dirs: vec![],
+            profile: None,
         };
         let machine = Machine {
             cargo_home: Some("/cargo".into()),
@@ -3572,6 +3613,7 @@ mod tests {
             build_target_dir: None,
             target_tmpdir: None,
             bin_exe_dirs: vec![],
+            profile: None,
         };
         let machine = Machine {
             cargo_home: Some("/home/someone-else/.cargo".into()),
