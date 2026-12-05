@@ -2,9 +2,8 @@
 
 - **Status:** proposed; built
 - **Date:** 2026-12-05
-- **Rules:** C-143 changed (an outbox entry keeps a run's test results); results-v0 §3 (cloud
-  `docs/contracts/results-v0.md`, `POST {base}/v0/runs/{key}`: answered before the unit results
-  are written)
+- **Rules:** C-143 changed (an outbox entry keeps a run's test results); results-v0 §3 (`POST {base}/v0/runs/{key}`: answered before the unit
+  results are written)
 - **Relies on:** [0069](0069-test-files-reused.md) (a run's test results go with
   it), [0142](0142-results-that-wait-and-what-a-sandbox-fetches.md) (the outbox)
 
@@ -41,7 +40,7 @@ the outbox, so the test results of all 3,930 units were never recorded, and the 
 reuse none of them. And a run's request that the server failed with a 5xx after L-4's retries
 wasn't kept at all (`couldn't be recorded`), where a result alone that got the same answer was.
 
-Compressing the body (cloud `docs/plans/faster-lookups-and-smaller-uploads.md`, part B) would save
+Compressing the body would save
 about 0.06 s here: the bytes aren't what takes the time.
 
 ## Decision
