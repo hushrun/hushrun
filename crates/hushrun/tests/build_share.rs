@@ -368,7 +368,7 @@ fn a_server_that_sleeps_ten_seconds_on_open_doesnt_delay_cargo() {
 
 // covers: B-25, C-201
 #[test]
-fn a_lookup_given_up_for_its_wait_still_shares_as_the_servers_last_answer_said() {
+fn a_lookup_given_up_for_its_wait_lets_open_say_whether_the_org_shares() {
     let fake = FakeBuild::start();
     let dir = tempfile::tempdir().unwrap();
     let a = Machine::new(dir.path(), "a", None);
@@ -390,7 +390,7 @@ fn a_lookup_given_up_for_its_wait_still_shares_as_the_servers_last_answer_said()
     let opened = fake.count(route::OPEN);
     assert!(opened > 0, "{said}");
     // An edit, then a server slower than the run waits for its lookup: COMMAND runs without the
-    // answer, which says nothing of whether the org shares. The server's last answer does.
+    // answer, which says nothing of whether the org shares. `open` says (ADR 0202, ADR 0201).
     std::fs::write(
         a.repo.join("dep/src/lib.rs"),
         "pub fn two() -> u32 {\n    2\n}\n",

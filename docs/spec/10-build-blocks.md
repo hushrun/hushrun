@@ -1167,9 +1167,10 @@ caller asks it again from the same facts and nobody stores the answer:
 | An agent token in a sandbox, otherwise | off | off |
 
 "The org shares" is read from the run's results lookup, whose answer carries `Hushrun-Build:
-on`; only then is `open` asked, so an org that doesn't share pays no request. [ADR 0201] A lookup
-given up for the run's wait (C-174) says neither: then what the server's last lookup answer here
-said, within 30 days (C-201), stands, and `open` decides the mode as always. Build blocks belong
+on`; only then is `open` asked, so an org that doesn't share pays no request. A lookup that gave
+no answer by the time the session begins, as one given up for the run's wait (C-174), says neither:
+`open` says, as **Silence is no answer** below holds (ADR 0202; ADR 0201 keeps no word of its own on
+sharing). Build blocks belong
 to the repository, not to a scope: a run that can't tell which code it is (several scopes in
 `hushrun.yaml` and no `--scope`) makes no results lookup, and still shares, reading the
 repository with no scope chosen; its `open` is the one request that asks whether the org shares,
@@ -1223,7 +1224,7 @@ never signed in to the backend runs an agent token on their own machine: it is t
 sandbox, reuses in the store and shares as one.
 
 **Silence is no answer** (ADR 0202). Outside CI the check waits for its results lookup only so long
-(ADR 0174, ADR 0194), and a sandbox's first request through its network's proxy can take longer: a
+(ADR 0174, ADR 0194, and C-201's least, ADR 0201), and a sandbox's first request through its network's proxy can take longer: a
 run that can send and whose lookup gave no answer by the time its session begins takes that for no
 word on the org, never for "the org doesn't share", and lets `open` say, as a run with no lookup
 does (`results::BuildAccess::unanswered`): its relay starts, a baked store is vouched for (B-63),

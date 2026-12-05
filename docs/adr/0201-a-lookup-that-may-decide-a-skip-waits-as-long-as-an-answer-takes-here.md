@@ -4,7 +4,8 @@
 - **Date:** 2026-12-05
 - **Rules:** C-201 new; C-174 changed (the least a lookup that may decide a skip waits); C-194
   changed (the longest figure of one lookup); C-12 changed (`checkTimes` says the longest pass);
-  B-25 changed (a lookup given up says nothing of sharing)
+  B-25 read (a lookup given up says nothing of sharing: `open` says, as
+  [0202](0202-reads-from-a-sandbox-whose-network-adds-the-credential.md) decides)
 - **Amends:** [0194](0194-a-check-never-run-here-waits-by-its-time-elsewhere.md) (decisions 1, 3
   and 4), [0174](0174-a-run-waits-for-its-lookup-only-within-its-budget.md) (decision 2)
 
@@ -17,10 +18,10 @@ by 0.25.1), with only the checks' CLI changing:
 
 | | 0.25.0 checks | 0.25.1 checks |
 |---|---|---|
-| Claude, S1 (already green) | fmt, clippy skip | fmt ran 8.8 s, clippy ran 50.9 s: `didn't answer within 945 ms` / `949 ms` |
-| Cursor, S2 clippy | waited ~1 s | `didn't answer within 114 ms`; no `build:` line at all (0.25.0: 253 of 328 crates reused) |
-| Cursor, S2 test build | 234 of 296 reused | 176 of 296, 120 built |
-| Antigravity, S2 test build | 244 of 296 reused, 130 s | 215 of 296, 193 s |
+| Claude, a task already green | fmt, clippy skip | fmt ran 8.8 s, clippy ran 50.9 s: `didn't answer within 945 ms` / `949 ms` |
+| Cursor, a task's clippy | waited ~1 s | `didn't answer within 114 ms`; no `build:` line at all (0.25.0: 253 of 328 crates reused) |
+| Cursor, a task's test build | 234 of 296 reused | 176 of 296, 120 built |
+| Antigravity, a task's test build | 244 of 296 reused, 130 s | 215 of 296, 193 s |
 
 Two causes.
 
@@ -35,7 +36,7 @@ that code. In a bench, and among agents, that isn't so: two sandboxes given the 
 same edit.
 
 **The floor was a guess at the network.** ADR 0174's second was "what a server across the
-internet usually answers within". S1's 945 ms was that second less what the run had spent: the
+internet usually answers within". Claude's 945 ms was that second less what the run had spent: the
 code was pushed, and the floor held, and the answer still came later. A new process pays the name,
 the TCP connection, TLS, and in Claude Code on the web an egress proxy, before the server reads a
 byte. Measured from a Mac with curl, five fresh requests to the backend: name 4 to 112 ms,
@@ -75,17 +76,19 @@ lookup is given up at 300 ms built both crates with no `open` request (the new t
 4. **A check never run here never waits under that least, wherever its code is.** ADR 0194's
    sub-second wait on code no remote has is undone: such a check waits as in 0.25.0, or longer.
    A check this machine ran keeps ADR 0174's budget on code only it has.
-5. **A lookup given up says nothing of sharing.** When the run's lookup was given up for its wait
-   and no lookup answer was read in the process, the server's last lookup answer here (within 30
-   days, C-201) says whether the org shares. `open` decides the org's mode, as it always does, and
-   turns sharing off where the org stopped. A lookup that failed otherwise (no connection, a
-   refusal) is as before (B-34). Never in CI, whose lookup waits as L-4 allows.
+5. **A lookup given up says nothing of sharing: `open` says.** That is
+   [ADR 0202](0202-reads-from-a-sandbox-whose-network-adds-the-credential.md)'s decision 1, made
+   the same day for the same coupling, and this ADR relies on it rather than deciding it twice:
+   outside CI, a run whose lookup gave no answer by the time its build session begins lets `open`
+   say whether the org shares, as a run with no lookup does (B-25). Decisions 3 and 4 make a lookup
+   given up rarer; they don't make it impossible (a server slower than 3 s, the first process of a
+   sandbox that heard nothing yet), and then `open` answers as the run begins. This ADR keeps no
+   word of the server's on sharing (see Alternatives).
 
 Where it lives: `<cache dir>/checks/heard-<id>.json` (`hushrun.server-heard/v1`), the id over the
 server's URL, written whole through a temporary file and a rename under `checks.lock`, only when
-an answer's time moved a quarter or more or is an hour old, or the sharing word changed or is a
-day old; an answer's time counts a day (a laptop moves, a sandbox lives hours), a sharing word 30
-days, decided when read. Never in CI.
+an answer's time moved a quarter or more or is an hour old; an answer's time counts a day (a laptop
+moves, a sandbox lives hours), decided when read. Never in CI.
 
 ## The numbers
 
@@ -101,7 +104,7 @@ days, decided when read. Never in CI.
 - **Twice**: five fresh requests from the Mac spread 270 to 420 ms, 1.55 times; twice covers that
   spread on a network that doesn't change between two processes a minute apart.
 - **At most 3 s**: twice a sandbox's 1.2 to 1.5 s first answer. A server slower than 3 s is a cold
-  start (seconds after a deploy, Antigravity's G38), where a long check waits by its own 5% up to
+  start (seconds after a deploy, as one Antigravity run met), where a long check waits by its own 5% up to
   L-4's 10 s and a short one runs: paying more than 3 s on every short check whenever the server is
   slow, to save a check of a few seconds, isn't the trade.
 - **What it costs**: an answer that comes costs what it takes, as before. Only a server that
@@ -150,6 +153,13 @@ away a skip worth the whole check, the cost the promise exists to keep down.
 - **Counting the wait only once the connection is up.** reqwest doesn't say when TLS completed,
   and a server that accepts and never answers would still cost the whole wait; the time of the last
   first answer here measures the same thing, before the request.
-- **Waiting for `open` when the lookup was given up, to learn whether the org shares.** `open` is
-  asked of the same slow server, before COMMAND: the cost this ADR removes. What the last answer
-  said is enough to ask `open` without waiting, which then decides.
+- **Keeping what the server's last lookup answer here said of sharing, and letting it stand when
+  a lookup is given up** (this ADR's first draft: a `sharing` word in `heard-<id>.json`, read for
+  30 days). It would let a sandbox that heard "shares" in an earlier run start its relay without
+  waiting for `open`. Dropped for ADR 0202's decision 1, which asks `open` whenever this run heard
+  nothing: `open` is the server's word now, where a kept word can be a month old and outlive the
+  org's turning sharing off; the first run in a new sandbox, the case measured above (Cursor's
+  clippy), has nothing kept yet; and a run that kept a word asks `open` all the same, which decides.
+  What it costs: a run in a sandbox whose lookup was given up waits for `open` before COMMAND, as a
+  run with no lookup does there (B-25), for as long as `open` takes to answer or fail; a person's
+  run never waits for it.

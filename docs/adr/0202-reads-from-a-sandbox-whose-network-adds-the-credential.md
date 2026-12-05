@@ -5,6 +5,9 @@
 - **Rules:** B-25, B-26, B-24 and B-240 changed; B-34, B-63 read
 - **Relies on:** [0193](0193-build-reuse-with-a-credential-the-network-adds.md),
   [0196](0196-a-layer-the-sandbox-cant-fetch-from-storage-comes-through-the-registry.md)
+- **Read with:** [0201](0201-a-lookup-that-may-decide-a-skip-waits-as-long-as-an-answer-takes-here.md),
+  which lengthens the wait for a lookup that may decide a skip and leaves sharing to decision 1
+  here
 
 ## Context
 
@@ -89,7 +92,8 @@ only uploads nothing anyway.
    `open` answers as the run begins; an org that doesn't share stops it silently. A lookup that
    answered without `Hushrun-Build: on` is still the org's "no", and no request follows it (B-25's
    "an org that doesn't share pays no request"). In CI nothing changes: the check waits for the
-   lookup there.
+   lookup there. This is the one answer to a lookup given up for its wait: ADR 0201 makes that
+   rarer (twice the last first answer here, up to 3 s) and keeps no word on sharing of its own.
 2. **The backend sends a pack** (`POST {base}/v0/build/blocks/get`, build-v0 §4, the private
    repository): body `{"kind", "address", "repository"?, "commit"?}`; the answer is the pack's bytes,
    `application/octet-stream`, of the row's size, read by the server from its store. It answers
@@ -155,6 +159,10 @@ only uploads nothing anyway.
   possible) is sound.
 
 ## Alternatives considered
+
+- **Let the server's last lookup answer here say whether the org shares** (ADR 0201's first draft,
+  kept 30 days). Dropped there for this decision: `open` is the server's word now, and the first
+  run in a new sandbox, the case above, has no earlier answer to read.
 
 - **Wait for the results lookup before the build session.** It would undo ADR 0174's budget, and a
   check could wait seconds on a slow first request; `open` answers as the run begins anyway.

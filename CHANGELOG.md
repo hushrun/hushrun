@@ -45,20 +45,17 @@ codes, environment variables, event formats, the ledger layout) are listed first
   now waits at least twice as long as the server's last first answer took here, up to 3 s (on a
   laptop, the second it always was); a check never run here never waits under that, wherever its
   code is; and of the times one answer says for a check, the longest is kept. The line says `as
-  long as a check waits by how long its last answer here took` when that decided the wait. What
-  was heard of the server is kept in `<cache dir>/checks/heard-<id>.json`.
-- **A lookup given up for its wait no longer turns build reuse off** (ADR 0201, B-25): the run
-  took the missing answer for an org that doesn't share, so it started no relay: no shared store,
-  no vouching for a baked store, and in an agent's sandbox no reuse at all (Cursor's clippy
-  printed no `build:` line; its test build reused 176 of 296 crates, against 234 with 0.25.0).
-  What the server's last lookup answer here said of sharing now stands, and `open` decides as
-  before.
-- **A slow first lookup no longer costs a sandbox its shared store** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
-  B-25, B-63): outside CI, when the check starts before the run's results lookup has answered (a
-  sandbox's first request through its network's proxy is slower than the wait for a check never run
-  there), `hushrun run NAME -- COMMAND` lets the build layer's `open` say whether the org shares
-  instead of taking the silence for "no". In Claude Code on the web a pulled baked store is vouched
-  for again, and the shared store is read.
+  long as a check waits by how long its last answer here took` when that decided the wait. How
+  long the server's first answer took here is kept in `<cache dir>/checks/heard-<id>.json`.
+- **A lookup given up for its wait no longer turns build reuse off** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  ADR 0201, B-25, B-63): outside CI, when the check starts before the run's results lookup has
+  answered (a sandbox's first request through its network's proxy is slower than the wait for a
+  check never run there), `hushrun run NAME -- COMMAND` lets the build layer's `open` say whether
+  the org shares instead of taking the silence for "no". Before, the run started no relay: no
+  shared store, no vouching for a baked store, and in an agent's sandbox no reuse at all (Cursor's
+  clippy printed no `build:` line; its test build reused 176 of 296 crates, against 234 with
+  0.25.0). In Claude Code on the web a pulled baked store is vouched for again, and the shared
+  store is read. A sandbox's run waits for `open` before COMMAND then, as a run with no lookup does.
 - **Packs come through the backend when the store's host is out of reach** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
   B-26): a download whose link can't connect, or that a proxy refuses with an answer of its own, is
   asked of the backend (`POST {base}/v0/build/blocks/get`, a backend route deployed with this), and

@@ -545,17 +545,16 @@ pub fn told_duration(
 pub const HEARD_SCHEMA: &str = "hushrun.server-heard/v1";
 
 /// \[ADR 0201\] What this machine last heard from a server: how long a new process's first
-/// request took to be answered here, and whether a lookup's answer said the org shares build
-/// blocks. `<cache dir>/checks/heard-<id>.json`, the id over the server's URL. No verdict: each
-/// figure is read only within its time ([`ANSWER_KEPT_MS`], [`KEPT_MS`]), decided when it is read.
+/// request took to be answered here. `<cache dir>/checks/heard-<id>.json`, the id over the
+/// server's URL. No verdict: the figure is read only within its time ([`ANSWER_KEPT_MS`]),
+/// decided when it is read. Nothing of sharing is kept: a lookup that gave no answer lets `open`
+/// say (ADR 0202).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heard {
     pub schema: String,
     pub base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<AnswerHeard>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sharing: Option<SharingHeard>,
 }
 
 /// \[ADR 0201\] How long a new process's first request to the server took to be answered here.
@@ -564,15 +563,6 @@ pub struct Heard {
 pub struct AnswerHeard {
     /// Milliseconds, from when the request was sent until its answer was read.
     pub ms: u64,
-    /// When, in milliseconds since the epoch, by this machine's clock.
-    pub at: i64,
-}
-
-/// \[ADR 0201\] Whether a lookup's answer carried `Hushrun-Build: on`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharingHeard {
-    pub on: bool,
     /// When, in milliseconds since the epoch, by this machine's clock.
     pub at: i64,
 }
@@ -595,20 +585,13 @@ fn read_heard(path: &Path, base: &str) -> Option<Heard> {
 }
 
 /// \[ADR 0201\] Keeps what `base` was heard to do at `now` (C-201): `answer_ms`, how long a new
-/// process's first request to it took to be answered, and `sharing`, whether a lookup's answer
-/// said the org shares. Read, changed and written whole while `checks.lock` is held, and only
-/// when something changed: an answer's time a quarter or more away from the one kept, or the kept
-/// one an hour old; a sharing word that differs, or the kept one a day old.
-pub fn hear(
-    dir: &Path,
-    base: &str,
-    answer_ms: Option<u64>,
-    sharing: Option<bool>,
-    now: i64,
-) -> io::Result<()> {
-    if answer_ms.is_none() && sharing.is_none() {
+/// process's first request to it took to be answered. Read, changed and written whole while
+/// `checks.lock` is held, and only when it changed: an answer's time a quarter or more away from
+/// the one kept, or the kept one an hour old.
+pub fn hear(dir: &Path, base: &str, answer_ms: Option<u64>, now: i64) -> io::Result<()> {
+    let Some(ms) = answer_ms else {
         return Ok(());
-    }
+    };
     let _lock = Lock::take(dir)?;
     let id = heard_id(base);
     let path = path_of(dir, &id);
@@ -616,34 +599,15 @@ pub fn hear(
         schema: HEARD_SCHEMA.to_string(),
         base: base.to_string(),
         answer: None,
-        sharing: None,
     });
-    let mut changed = false;
-    if let Some(ms) = answer_ms {
-        let again = heard.answer.as_ref().is_none_or(|kept| {
-            let (new, old) = (u128::from(ms), u128::from(kept.ms));
-            new * 4 >= old * 5
-                || new * 4 <= old * 3
-                || now.saturating_sub(kept.at) >= ANSWER_AGAIN_MS
-        });
-        if again {
-            heard.answer = Some(AnswerHeard { ms, at: now });
-            changed = true;
-        }
-    }
-    if let Some(on) = sharing {
-        let again = heard
-            .sharing
-            .as_ref()
-            .is_none_or(|kept| kept.on != on || now.saturating_sub(kept.at) >= TOLD_AGAIN_MS);
-        if again {
-            heard.sharing = Some(SharingHeard { on, at: now });
-            changed = true;
-        }
-    }
-    if !changed {
+    let again = heard.answer.as_ref().is_none_or(|kept| {
+        let (new, old) = (u128::from(ms), u128::from(kept.ms));
+        new * 4 >= old * 5 || new * 4 <= old * 3 || now.saturating_sub(kept.at) >= ANSWER_AGAIN_MS
+    });
+    if !again {
         return Ok(());
     }
+    heard.answer = Some(AnswerHeard { ms, at: now });
     write(dir, &id, &heard)
 }
 
@@ -652,13 +616,6 @@ pub fn hear(
 pub fn answer_here(dir: &Path, base: &str, now: i64) -> Option<u64> {
     let answer = read_heard(&path_of(dir, &heard_id(base)), base)?.answer?;
     (now.saturating_sub(answer.at) < ANSWER_KEPT_MS).then_some(answer.ms)
-}
-
-/// \[ADR 0201\] Whether `base`'s last lookup answer said the org shares build blocks, when it
-/// said so within 30 days of `now` (C-201).
-pub fn sharing_heard(dir: &Path, base: &str, now: i64) -> Option<bool> {
-    let sharing = read_heard(&path_of(dir, &heard_id(base)), base)?.sharing?;
-    (now.saturating_sub(sharing.at) < KEPT_MS).then_some(sharing.on)
 }
 
 /// \[ADR 0176\] The files that differ between the git trees `old` and `new` in the repository at

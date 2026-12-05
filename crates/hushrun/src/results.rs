@@ -223,7 +223,6 @@ fn read_newest(
     if status != 200 {
         return Err(server.refused(status, &body, "reading the newest result"));
     }
-    server.looked_up.set(true);
     if server.reads_as.is_some() {
         server.answered.set(true);
     }
@@ -882,9 +881,6 @@ struct Server {
     /// \[ADR 0194\] How long checks take, as the answers read since the last were kept said it,
     /// each `(repository, check, milliseconds)` (C-194): kept once a lookup is read.
     told: RefCell<Vec<(String, String, u64)>>,
-    /// \[ADR 0201\] A lookup's answer (200) was read in this process: what it said of sharing
-    /// (`Hushrun-Build`) is the org's word (C-201).
-    looked_up: Cell<bool>,
 }
 
 /// Who signs the results a server records (ADR 0028).
@@ -1472,7 +1468,6 @@ impl Backend {
                 wait: Cell::new(None),
                 gave_up: Cell::new(false),
                 told: RefCell::new(Vec::new()),
-                looked_up: Cell::new(false),
             })),
         })
     }
@@ -2989,8 +2984,9 @@ impl BuildAccess {
 
     /// \[ADR 0202\] The run can send, and no answer of this run's said whether the org shares:
     /// its results lookup got no answer, or none yet when the wait for a check ran out (a
-    /// sandbox's first request through its network's proxy is slower than that wait). Silence
-    /// is no "the org doesn't share": outside CI `open` says ([`crate::cmd::wrap`]).
+    /// sandbox's first request through its network's proxy is slower than that wait; C-174, ADR
+    /// 0201). Silence is no "the org doesn't share": outside CI `open` says
+    /// ([`crate::cmd::wrap`]), the one place that decides it; nothing remembered stands in.
     pub fn unanswered(&self) -> bool {
         self.sends() && !self.answered && !self.shares
     }
@@ -3180,7 +3176,7 @@ impl Backend {
             } else {
                 server.key().ok().flatten()
             },
-            shares: server.shares_blocks(),
+            shares: server.ledger.build_sharing_seen(),
             answered: server.ledger.answered_any(),
         })
     }
@@ -3450,31 +3446,12 @@ impl Backend {
 }
 
 impl Server {
-    /// Whether the org shares build blocks, for this run (B-25): what a lookup's answer of this
-    /// run said (`Hushrun-Build: on`). \[ADR 0201\] When the run's lookup was given up for its
-    /// wait and no lookup's answer was read, nothing this run heard says either way, and what the
-    /// server's last answer here said within 30 days stands (C-201): `open` still decides the
-    /// org's mode, and lowers it or turns it off. Never in CI, whose lookup waits as L-4 allows.
-    fn shares_blocks(&self) -> bool {
-        if self.ledger.build_sharing_seen() {
-            return true;
-        }
-        if self.in_ci || self.gitlab.is_some() || self.looked_up.get() || !self.gave_up.get() {
-            return false;
-        }
-        crate::check_here::directory()
-            .and_then(|dir| {
-                crate::check_here::sharing_heard(&dir, &self.base, crate::outbox::now_ms())
-            })
-            .unwrap_or(false)
-    }
-
     /// \[ADR 0194\] Keeps what the answers read since the last call said of how long checks take
     /// (C-194), one write a repository, \[ADR 0201\] the longest of a check's figures in one
     /// lookup, so that a server's `checkTimes` (a check's longest recent pass) outranks the time
     /// of the one pass it answers; and what was heard of the server (C-201): how long this
-    /// process's first request took to be answered, and, once a lookup's answer was read, whether
-    /// it said the org shares. Never in CI.
+    /// process's first request took to be answered. Nothing of sharing is kept: a run whose lookup
+    /// gave no answer lets `open` say (ADR 0202, [`BuildAccess::unanswered`]). Never in CI.
     fn keep_told(&self) {
         let told = std::mem::take(&mut *self.told.borrow_mut());
         if self.in_ci {
@@ -3488,11 +3465,7 @@ impl Server {
             .ledger
             .first_answer()
             .map(|took| u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
-        let sharing = self
-            .looked_up
-            .get()
-            .then(|| self.ledger.build_sharing_seen());
-        if let Err(err) = crate::check_here::hear(&dir, &self.base, answer_ms, sharing, now) {
+        if let Err(err) = crate::check_here::hear(&dir, &self.base, answer_ms, now) {
             tracing::debug!("what was heard of the server wasn't kept: {err}");
         }
         if told.is_empty() {
