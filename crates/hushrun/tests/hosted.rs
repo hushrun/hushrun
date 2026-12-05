@@ -273,6 +273,50 @@ fn a_repository_that_moved_is_one_failure_that_says_how_to_move_it() {
     assert_eq!(line(&lines, "signers").0, "error");
 }
 
+// covers: C-179, L-10
+#[test]
+fn a_hushrun_yaml_that_names_the_upstream_of_a_fork_the_server_holds_says_the_line_to_change() {
+    let w = world();
+    // The repository was set up under its upstream's id, then this clone pointed at a fork,
+    // which is what the server holds: two ids that share neither owner nor name.
+    git::run(
+        &w.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/bench/api-fork",
+        ],
+        None,
+    );
+    git::run(
+        &w.repo,
+        &["remote", "add", "upstream", "https://github.com/Acme/api"],
+        None,
+    );
+    fake(&w).set_repository("github.com/bench/api-fork");
+    let (code, lines) = doctor_lines(&w);
+    let (status, detail) = line(&lines, "server protocol");
+    assert_eq!(status, "warning", "{detail}");
+    assert!(
+        detail.ends_with(
+            "holds github.com/bench/api-fork, as the origin remote names it, but hushrun.yaml's repository is github.com/Acme/api, another repository: change `repository: github.com/Acme/api` to `repository: github.com/bench/api-fork` in hushrun.yaml"
+        ),
+        "{detail}"
+    );
+    // The signers it answers for the fork: a warning that points at that line, not a failure.
+    let (status, detail) = line(&lines, "signers");
+    assert_eq!(status, "warning", "{detail}");
+    assert!(detail.contains("see `server protocol`"), "{detail}");
+    let errors: Vec<&str> = lines
+        .iter()
+        .filter(|(_, status, _)| status == "error")
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    assert!(errors.is_empty(), "{lines:#?}");
+    assert_ne!(code, Some(2), "{lines:#?}");
+}
+
 // covers: L-10, T-4
 #[test]
 fn ledger_tokens_come_from_the_environment_and_are_never_logged() {
