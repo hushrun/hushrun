@@ -3032,7 +3032,13 @@ mod tests {
             let settings = dir.path().join("build.json");
             let exe = dir.path().join("hushrun");
             std::fs::write(&exe, b"binary").unwrap();
-            settings::update(&settings, |s| s.mode = mode).unwrap();
+            // No floor: below twice it the store gives space back (B-245), so how full this
+            // machine's disk is would decide what a test's sweep keeps.
+            settings::update(&settings, |s| {
+                s.mode = mode;
+                s.min_free_gb = 0;
+            })
+            .unwrap();
             Run { dir, settings, exe }
         }
 
