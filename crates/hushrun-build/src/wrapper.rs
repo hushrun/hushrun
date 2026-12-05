@@ -2184,8 +2184,8 @@ impl Call<'_> {
                 .and_then(|d| ValueProof::stored(&d.portability, &if_same.variables));
             match stored {
                 Some(verdict) => verdict,
-                None if self.through_an_extern(cx.seal.as_ref(), &unkeyed) => {
-                    ValueProof::ThroughExtern
+                None if self.through_a_dependency(store, cx.seal.as_ref(), &unkeyed, &outputs) => {
+                    ValueProof::ThroughDependency
                 }
                 None => {
                     let names = self.holding(&unkeyed, &tracked);
@@ -2353,12 +2353,26 @@ impl Call<'_> {
             .collect()
     }
 
-    /// Whether a library or proc macro this compile was handed (`--extern`) that isn't named
-    /// portably holds one of `found`'s values (B-24, ADR 0203): its own block stays on this
-    /// machine, or its record says nothing, and the value may have come in through it, which a
-    /// second compile of this block can't tell from a coincidence. A file that can't be read
-    /// counts as holding it. Only those externs are read, each once, in chunks.
-    fn through_an_extern(&self, seal: Option<&sidecar::Seal>, found: &[String]) -> bool {
+    /// Whether a crate this compile could load holds one of `found`'s values while it may not
+    /// leave its machine with them (B-24, ADR 0203): the value may have come in through it,
+    /// which a second compile of this block can't tell from a coincidence. The crates it could
+    /// load are its `--extern` files, and every library in a folder it searches for crates
+    /// (`-L dependency=`, `crate=` or none): rustc finds a dependency's dependencies there and can
+    /// inline their generics, constants and macros, whose bytes needn't pass through the direct
+    /// dependency's. The toolchain's folders and this compile's own outputs are left out.
+    ///
+    /// A crate is cleared, and not read, when its record still describes it and says it is
+    /// portable, or names a block whose description holds no `unkeyed-value` (none found, or
+    /// proved coincidental). Any other is searched, in chunks; one that can't be read holds the
+    /// value. Cost: a listing of each folder and a record read for each library, made only where
+    /// a proof would otherwise follow; the verdict is kept with the block.
+    fn through_a_dependency(
+        &self,
+        store: &Store,
+        seal: Option<&sidecar::Seal>,
+        found: &[String],
+        outputs: &[OutputFile],
+    ) -> bool {
         let mut values: Vec<Vec<u8>> = found
             .iter()
             .filter_map(|name| self.env.get(name))
@@ -2370,16 +2384,54 @@ impl Call<'_> {
         if values.is_empty() {
             return false;
         }
-        let needles = crate::scan::Needles::new(values);
         let inv = self.invocation;
-        inv.externs()
+        let cwd = Path::new(inv.cwd());
+        let mut files: BTreeSet<PathBuf> = inv
+            .externs()
             .iter()
             .filter_map(|ext| ext.path.as_deref())
-            .map(|path| Path::new(inv.cwd()).join(path))
-            .any(|path| {
-                let portable = sidecar::lookup(&path, seal).is_ok_and(|known| known.portable);
-                !portable && needles.in_file(&path).map_or(true, |hit| hit.is_some())
-            })
+            .map(|path| cwd.join(path))
+            .collect();
+        for search in inv.search_paths() {
+            use crate::invocation::SearchKind;
+            if !matches!(
+                search.kind,
+                SearchKind::Dependency | SearchKind::Crate | SearchKind::All
+            ) {
+                continue;
+            }
+            let dir = cwd.join(&search.path);
+            if self.in_sysroot(&dir) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            files.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+                path.extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|ext| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "dll"))
+            }));
+        }
+        for output in outputs {
+            files.remove(&output.path);
+        }
+        let cleared = |path: &Path| {
+            let Some(known) = sidecar::recorded(path, seal) else {
+                return false;
+            };
+            known.portable
+                || known
+                    .block
+                    .and_then(|key| store.block(&key).ok().flatten())
+                    .and_then(|block| Description::from_value(&block.description))
+                    .is_some_and(|d| !d.portability.reasons.contains(&Reason::UnkeyedValue))
+        };
+        let needles = crate::scan::Needles::new(values);
+        files
+            .iter()
+            .filter(|path| path.is_file())
+            .any(|path| !cleared(path) && needles.in_file(path).map_or(true, |hit| hit.is_some()))
     }
 
     /// B-10's proof, and B-24's of values no key holds (ADR 0203): the compile once more into a

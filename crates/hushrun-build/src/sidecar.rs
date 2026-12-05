@@ -382,6 +382,26 @@ pub fn lookup(file: &Path, seal: Option<&Seal>) -> io::Result<Known> {
     })
 }
 
+/// \[ADR 0203\] What the record of `file` says, only while it still describes the file as it
+/// is (sealed with `seal`, the same stat): never hashes, so it costs a read of the record. `None`
+/// for a file with no such record, which the caller can't tell anything of.
+pub fn recorded(file: &Path, seal: Option<&Seal>) -> Option<Known> {
+    let now = Stat::of(&fs::metadata(file).ok()?);
+    match load(file, seal) {
+        Some((old, true)) if same_file(&old.stat, &now) => Some(Known {
+            sha256: old.sha256,
+            size: now.size,
+            produced_by: old.produced_by,
+            step: old.step,
+            reused: old.reused,
+            portable: old.portable,
+            block: old.block,
+            read: false,
+        }),
+        _ => None,
+    }
+}
+
 /// What the run's own store says of a file's record (B-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vouched {

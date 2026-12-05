@@ -5855,7 +5855,74 @@ fn a_value_a_dependency_holds_and_may_not_take_away_is_never_proved_in_its_depen
         let proof = if b_leaves {
             crate::portable::ValueProof::Same
         } else {
-            crate::portable::ValueProof::ThroughExtern
+            crate::portable::ValueProof::ThroughDependency
+        };
+        assert_eq!(b.proof, proof, "{leak:?}");
+    }
+}
+
+// covers: B-24
+#[test]
+fn a_value_an_indirect_dependency_holds_and_may_not_take_away_is_never_proved_either() {
+    // ADR 0203: `c` writes `SHELL`'s value into its bytes and stays here. `m` is built against
+    // `c`, and its bytes don't hold the value; `b` is built against `m` alone, and holds it (a
+    // generic or a constant of `c`'s that rustc found through `-L dependency=` and inlined).
+    // Where `c` holds it by coincidence, and may leave, `b` is proved as any block is: the
+    // mdBook case, a doc comment in a dependency of a dependency.
+    for (leak, b_leaves) in [(Some("SHELL"), false), (None, true)] {
+        let mut w = world(Mode::On);
+        w.share_as("acme", false);
+        let ws = w.checkout("ws");
+        for (name, source) in [
+            ("c", "//! Completes for a shell such as `/bin/bash`.\n"),
+            ("m", "pub fn m() {}\n"),
+            ("b", "pub const SHELL: &str = \"/bin/bash\";\n"),
+        ] {
+            fs::create_dir_all(ws.join(name).join("src")).unwrap();
+            fs::write(ws.join(name).join("src/lib.rs"), source).unwrap();
+        }
+        w.plan(
+            "c",
+            Plan {
+                leak_var: leak.map(str::to_string),
+                ..Plan::default()
+            },
+        );
+        settle();
+        let relay = relay_answering(|_| Some(Answer::Ok));
+        let call = |name: &str, more: &[&str]| {
+            let stand_in = relay.clone();
+            let r = w.call_with(&ws, name, more, move |fake| {
+                from_a_registry(fake);
+                fake.vars.insert("SHELL".into(), "/bin/bash".into());
+                fake.relay = Some(stand_in);
+            });
+            assert_eq!(r.outcome(), STORED, "{name}: {}", r.stderr);
+            r
+        };
+        let c = call("c", &[]).entry.unwrap().portable.unwrap();
+        assert_eq!(c.portable, leak.is_none(), "{leak:?}: {c:?}");
+        let ext = format!("c={}", w.rlib(&ws, "c").display());
+        let m = call("m", &["--extern", &ext])
+            .entry
+            .unwrap()
+            .portable
+            .unwrap();
+        assert!(m.portable && m.variables.is_empty(), "{leak:?}: {m:?}");
+        let ext = format!("m={}", w.rlib(&ws, "m").display());
+        let r = call("b", &["--extern", &ext]);
+        let b = r.entry.unwrap().portable.unwrap();
+        assert_eq!(b.portable, b_leaves, "{leak:?}: {b:?}");
+        assert_eq!(b.variables, ["SHELL"], "{leak:?}");
+        assert_eq!(
+            r.seen.compiles.len(),
+            if b_leaves { 2 } else { 1 },
+            "{leak:?}"
+        );
+        let proof = if b_leaves {
+            crate::portable::ValueProof::Same
+        } else {
+            crate::portable::ValueProof::ThroughDependency
         };
         assert_eq!(b.proof, proof, "{leak:?}");
     }

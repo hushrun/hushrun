@@ -210,12 +210,13 @@ pub enum ValueProof {
     Same,
     /// Other bytes, or a second compile that couldn't be made: the block stays on its machine.
     Differed,
-    /// Not made: a library or proc macro the block was built against holds one of the values
-    /// and may not leave its machine itself (it isn't named portably). The value may have come
-    /// in through it (a constant inlined from a crate whose proc macro read the environment),
-    /// where a second compile of this block, which reads nothing of the variable, would give
-    /// the same bytes and the value would leave inside it. The block stays on its machine.
-    ThroughExtern,
+    /// Not made: a crate the compile could load (an extern, or a library in a folder it searches
+    /// for a dependency's dependencies) holds one of the values and may not leave its machine
+    /// with them (neither portable nor proved coincidental). The value may have come in through
+    /// it (a constant or a generic inlined from a crate whose proc macro read the environment),
+    /// where a second compile of this block, which reads nothing of the variable, would give the
+    /// same bytes and the value would leave inside it. The block stays on its machine.
+    ThroughDependency,
 }
 
 impl ValueProof {

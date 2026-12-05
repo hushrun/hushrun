@@ -16,9 +16,9 @@ codes, environment variables, event formats, the ledger layout) are listed first
   value set to another, writes the same bytes. Other bytes keep it there, as before. The proof
   costs one compile per such crate, once per block, and is made only in a run that uploads, for a
   block nothing else keeps here, never for a name that reads like a secret, and never where a
-  crate it was built against holds the value and may not leave itself (the value may have come
-  in through it). The block's
-  description records the verdict (`"proof": "same"`, `"differed"` or `"through-extern"`,
+  crate the compile could load (its dependencies and theirs) holds the value and may not leave
+  with it (the value may have come in through it). The block's
+  description records the verdict (`"proof": "same"`, `"differed"` or `"through-dependency"`,
   additive).
 
 - **Clippy's checks of a workspace's crates are reused wherever the toolchain lies** ([ADR 0200](docs/adr/0200-clippys-driver-under-one-name.md),
