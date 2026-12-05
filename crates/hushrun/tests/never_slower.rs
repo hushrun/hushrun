@@ -1185,6 +1185,115 @@ fn a_pass_this_machine_recorded_past_its_window_waits_for_the_servers_answer() {
     fake.answer_lookups();
 }
 
+/// A machine with a cache of its own: another sandbox, CI or a teammate.
+fn elsewhere(r: &Repo) -> String {
+    r.root
+        .join("elsewhere")
+        .to_str()
+        .expect("utf-8")
+        .to_string()
+}
+
+// covers: C-174, C-194
+#[test]
+fn a_check_that_only_skipped_here_waits_by_the_time_it_took_where_it_passed() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    let other_cache = elsewhere(&r);
+    let other = [
+        IN_THE_RUN,
+        THE_RULE,
+        ("HUSHRUN_CACHE_DIR", other_cache.as_str()),
+    ];
+    let here = [IN_THE_RUN, THE_RULE];
+    // Another machine passes pushed code, and the check took 60 s there.
+    push(&r);
+    assert!(r.unit(&other).contains("unit passed"));
+    fake.rewrite(|result| result["durationMs"] = json!(60_000));
+    // This machine skips on that pass: it never ran the check, and the answer said its time.
+    let said = r.unit(&here);
+    assert!(
+        said.contains("unit skipped: this exact code passed"),
+        "{said}"
+    );
+    // The next commit, passed elsewhere too; then the server slows, as cold instances after a
+    // deploy do: 1.5 s, more than the second a check this machine never ran waits, and less than
+    // 100 ms and a twentieth of 60 s.
+    std::fs::write(r.repo.join("lib.txt"), "two\n").expect("write");
+    git::commit_all(&r.repo, "two");
+    push(&r);
+    assert!(r.unit(&other).contains("unit passed"));
+    fake.rewrite(|result| result["durationMs"] = json!(60_000));
+    fake.delay(Duration::from_millis(1500));
+    let said = r.unit(&here);
+    assert!(
+        said.contains("unit skipped: this exact code passed") && !said.contains("didn't answer"),
+        "{said}"
+    );
+    // With the server out of time even for that, the line says what it waited by.
+    fake.hold_lookups();
+    std::fs::write(r.repo.join("lib.txt"), "three\n").expect("write");
+    git::commit_all(&r.repo, "three");
+    push(&r);
+    let said = r.unit(&here);
+    assert!(
+        said.contains("unit running: acme didn't answer within ")
+            && said.contains(
+                "s, as long as a check waits that this machine never ran, by the time it takes elsewhere"
+            )
+            && said.contains("unit passed"),
+        "{said}"
+    );
+    fake.answer_lookups();
+}
+
+// covers: C-12, C-174, C-194
+#[test]
+fn the_servers_check_times_let_a_long_check_this_machine_never_ran_wait_for_a_slow_answer() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    fake.tell_check_times();
+    let other_cache = elsewhere(&r);
+    let other = [
+        IN_THE_RUN,
+        THE_RULE,
+        ("HUSHRUN_CACHE_DIR", other_cache.as_str()),
+    ];
+    let here = [IN_THE_RUN, THE_RULE];
+    // mdBook's shape: the Mac passed fmt and the 3 m 37 s test on pushed code.
+    push(&r);
+    run_check(&r, "fmt", &other);
+    run_check(&r, "mdbook-test", &other);
+    fake.rewrite(|result| {
+        if result["check"] == "mdbook-test" {
+            result["durationMs"] = json!(217_000);
+        }
+    });
+    // A fresh sandbox: fmt's answer comes in time, and says how long the repository's checks take.
+    let said = run_check(&r, "fmt", &here);
+    assert!(
+        said.contains("fmt skipped: this exact code passed"),
+        "{said}"
+    );
+    // Then the server answers slower than a second, and the test, which this sandbox never ran,
+    // waits by its time elsewhere: 100 ms and a twentieth of 3 m 37 s.
+    fake.delay(Duration::from_millis(1500));
+    let said = run_check(&r, "mdbook-test", &here);
+    assert!(
+        said.contains("mdbook-test skipped: this exact code passed")
+            && !said.contains("didn't answer"),
+        "{said}"
+    );
+    // A check the server named no time for waits the second it always did.
+    fake.hold_lookups();
+    let said = run_check(&r, "clippy", &here);
+    assert!(
+        said.contains(" ms, as long as a check this machine never ran waits"),
+        "{said}"
+    );
+    fake.answer_lookups();
+}
+
 // covers: C-173
 #[test]
 fn a_refusal_after_one_checks_run_is_told_by_the_next_run_of_any_check_once() {

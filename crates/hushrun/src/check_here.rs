@@ -388,8 +388,8 @@ pub fn keep(dir: &Path, name: &Name, run: Run, now: i64) -> io::Result<(Option<R
     Ok((before, after))
 }
 
-/// Writes `record` whole. The caller holds the lock.
-fn write(dir: &Path, id: &str, record: &Record) -> io::Result<()> {
+/// Writes `record` whole, as `<id>.json`. The caller holds the lock.
+fn write(dir: &Path, id: &str, record: &impl Serialize) -> io::Result<()> {
     let temp = crate::outbox::temp_in(dir, id);
     let written = (|| -> io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
@@ -436,6 +436,108 @@ pub fn sweep(dir: &Path) {
 pub fn known_duration(like: &RunResult, now: i64) -> Option<u64> {
     let record = read(&directory()?, &Name::of(like))?;
     record.newest(now).map(|run| run.duration_ms)
+}
+
+/// \[ADR 0194\] The schema of what a server said of how long a repository's checks take (C-194).
+pub const TOLD_SCHEMA: &str = "hushrun.check-times/v1";
+
+/// \[ADR 0194\] What a server said of how long each of a repository's checks takes, by the
+/// check's name: `<cache dir>/checks/told-<id>.json`, the id over the server's URL and the
+/// repository. Nothing in it is a verdict: [`told_duration`] reads a figure only within 30 days of
+/// when it was said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Told {
+    pub schema: String,
+    pub base: String,
+    pub repository: String,
+    pub checks: std::collections::BTreeMap<String, Said>,
+}
+
+/// \[ADR 0194\] One check's time, as a server said it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Said {
+    /// Milliseconds.
+    pub duration_ms: u64,
+    /// When the server said it, in milliseconds since the epoch, by this machine's clock.
+    pub at: i64,
+}
+
+/// How often a figure the server says again is written again, to keep `at` fresh.
+const TOLD_AGAIN_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn told_id(base: &str, repository: &str) -> String {
+    let id = Digest::of(format!("{base}\n{}", repository.to_ascii_lowercase()).as_bytes()).hex();
+    format!("told-{}", &id[..32])
+}
+
+fn read_told(path: &Path, base: &str, repository: &str) -> Option<Told> {
+    let told: Told = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (told.schema == TOLD_SCHEMA
+        && told.base == base
+        && told.repository.eq_ignore_ascii_case(repository))
+    .then_some(told)
+}
+
+/// \[ADR 0194\] Keeps what `base` said at `now` of how long checks of `repository` take, each
+/// `(check, milliseconds)` (C-194): read, changed and written whole while `checks.lock` is held. A
+/// figure is written when it is new or differs, or when the one kept is a day old; the file isn't
+/// written when nothing changes.
+pub fn tell(
+    dir: &Path,
+    base: &str,
+    repository: &str,
+    figures: &[(String, u64)],
+    now: i64,
+) -> io::Result<()> {
+    if figures.is_empty() {
+        return Ok(());
+    }
+    let _lock = Lock::take(dir)?;
+    let id = told_id(base, repository);
+    let path = path_of(dir, &id);
+    let mut told = read_told(&path, base, repository).unwrap_or_else(|| Told {
+        schema: TOLD_SCHEMA.to_string(),
+        base: base.to_string(),
+        repository: repository.to_string(),
+        checks: Default::default(),
+    });
+    let mut changed = false;
+    for (check, duration_ms) in figures {
+        let stale = |said: &Said| {
+            said.duration_ms != *duration_ms || now.saturating_sub(said.at) >= TOLD_AGAIN_MS
+        };
+        if told.checks.get(check).is_none_or(stale) {
+            told.checks.insert(
+                check.clone(),
+                Said {
+                    duration_ms: *duration_ms,
+                    at: now,
+                },
+            );
+            changed = true;
+        }
+    }
+    told.checks
+        .retain(|_, said| now.saturating_sub(said.at) < KEPT_MS);
+    if !changed {
+        return Ok(());
+    }
+    write(dir, &id, &told)
+}
+
+/// \[ADR 0194\] How long `base` last said `check` of `repository` takes, when it said so within 30
+/// days of `now` (C-194).
+pub fn told_duration(
+    dir: &Path,
+    base: &str,
+    repository: &str,
+    check: &str,
+    now: i64,
+) -> Option<u64> {
+    let told = read_told(&path_of(dir, &told_id(base, repository)), base, repository)?;
+    let said = told.checks.get(check)?;
+    (now.saturating_sub(said.at) < KEPT_MS).then_some(said.duration_ms)
 }
 
 /// \[ADR 0176\] The files that differ between the git trees `old` and `new` in the repository at

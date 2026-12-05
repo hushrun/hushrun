@@ -395,12 +395,15 @@ fn skip_or_run(
                         }
                         _ => results::Elsewhere::Unlikely,
                     };
-                    backend.wait_for_lookup(
-                        &code.key,
-                        elsewhere,
-                        results::known_duration(&like, now(global).millis()),
-                        invoked.elapsed(),
-                    );
+                    // \[ADR 0194\] With no time of its own here, the time the server said the
+                    // check takes elsewhere (C-194).
+                    let at = now(global).millis();
+                    let known = results::known_duration(&like, at);
+                    let told = known
+                        .is_none()
+                        .then(|| backend.told_duration(&like, at))
+                        .flatten();
+                    backend.wait_for_lookup(&code.key, elsewhere, known, told, invoked.elapsed());
                     let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
                     gave_up = latest.is_err().then(|| backend.gave_up_after()).flatten();
                     backend.end_lookup_wait();

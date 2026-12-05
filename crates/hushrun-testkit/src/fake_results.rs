@@ -112,6 +112,9 @@ struct State {
     held: Option<Arc<Gate>>,
     /// \[ADR 0188\] The repositories it holds, by lowercase id.
     repositories: std::collections::BTreeSet<String>,
+    /// \[ADR 0194\] A lookup's answer says how long the repository's checks take
+    /// (`checkTimes`), as a server after ADR 0194 does.
+    check_times: bool,
     /// \[ADR 0188\] Each move it made, old id then new, lowercase, oldest first: the old id leads
     /// to the new one.
     moves: Vec<(String, String)>,
@@ -458,6 +461,13 @@ impl FakeResults {
             .unwrap_or_else(|| json!({"state": "on", "generation": 0}))
     }
 
+    /// \[ADR 0194\] From now on a lookup's answer that holds a result says how long each check of
+    /// that result's repository takes, `checkTimes`: the shortest of each check's passes it holds,
+    /// once for a lookup of several keys (C-12).
+    pub fn tell_check_times(&self) {
+        self.state().check_times = true;
+    }
+
     /// \[ADR 0183\] From now on it answers `POST {base}/v0/lookup` 404, as a server from before it
     /// does; until then it answers each key as `GET {base}/v0/results/{key}` would.
     pub fn forget_batch_lookup(&self) {
@@ -756,7 +766,7 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
             .map(|key| {
                 let mut answer = newest(&state, key, &request, anonymous);
                 if let Some(fields) = answer.as_object_mut() {
-                    for mark in ["ciOnly", "forJob"] {
+                    for mark in ["ciOnly", "forJob", "checkTimes"] {
                         if let Some(value) = fields.remove(mark) {
                             marks[mark] = value;
                         }
@@ -940,6 +950,30 @@ fn newest(state: &State, key: &str, request: &Request, anonymous: bool) -> Value
     }
     if job.is_some() {
         answer["forJob"] = json!(true);
+    }
+    // \[ADR 0194\] How long the result's repository's checks take: the shortest pass of each.
+    if let Some(repository) = newest
+        .as_ref()
+        .and_then(|r| r["repository"].as_str())
+        .filter(|_| state.check_times)
+    {
+        let mut shortest: BTreeMap<String, u64> = BTreeMap::new();
+        for result in state.results.values().flatten() {
+            if result["repository"].as_str() != Some(repository) || result["result"] != "pass" {
+                continue;
+            }
+            if let (Some(check), Some(ms)) =
+                (result["check"].as_str(), result["durationMs"].as_u64())
+            {
+                let kept = shortest.entry(check.to_string()).or_insert(ms);
+                *kept = (*kept).min(ms);
+            }
+        }
+        let checks: Vec<Value> = shortest
+            .into_iter()
+            .map(|(check, ms)| json!({"check": check, "durationMs": ms}))
+            .collect();
+        answer["checkTimes"] = json!({"repository": repository, "checks": checks});
     }
     answer
 }
