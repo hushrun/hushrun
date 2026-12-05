@@ -6,10 +6,13 @@
 //! - manifest pushes, to check the `Docker-Content-Digest` the registry reports;
 //! - \[K-14\] chunked blob uploads (POST, PATCH each chunk, PUT with the digest), for a registry
 //!   that takes at most so many bytes per request, as hushrun's own does
-//!   ([`OciRegistry::chunked`]). Every other registry gets one streamed PUT per blob, as before.
+//!   ([`OciRegistry::chunked`]). Every other registry gets one streamed PUT per blob, as before;
+//! - \[ADR 0196\] blob downloads, whole or a range, whose redirects it follows itself: a redirect
+//!   to another host (object storage) is asked without the registry's credential and with the
+//!   same `Range`, and when that host can't be connected to, the blob is asked of the registry
+//!   again with [`LAYER_STREAM`], as is every blob of that registry after it.
 //!
-//! HTTPS only, except for hosts given as insecure (tests). reqwest drops credentials when a
-//! redirect leaves the host, as blob downloads do when they redirect to storage.
+//! HTTPS only, except for hosts given as insecure (tests).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -19,7 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use hushrun_core::digest::Digest;
-use oci_client::client::{BlobResponse, ClientConfig, ClientProtocol};
+use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::OciDescriptor;
 use oci_client::secrets::RegistryAuth;
@@ -33,16 +36,39 @@ use crate::registry::{
     Repository,
 };
 
+/// \[ADR 0196\] The header that asks hushrun's registry to send a blob itself, never redirecting
+/// its GET to the object store.
+pub const LAYER_STREAM: &str = "Hushrun-Layer-Stream";
+/// The most redirects one blob's GET follows, as reqwest's own policy.
+const REDIRECTS_MOST: usize = 10;
+
+/// What a host's authentication challenge was answered with, kept so later requests send it at
+/// once.
+#[derive(Debug, Clone)]
+enum Granted {
+    Bearer(String),
+    /// The host's credential, as HTTP Basic.
+    Basic,
+}
+
 pub struct OciRegistry {
     client: Client,
     http: reqwest::Client,
     config: DockerConfig,
     insecure: Vec<String>,
     credentials: Mutex<BTreeMap<String, Credential>>,
-    /// Bearer tokens of hushrun's own requests, by host and scopes.
-    tokens: Mutex<BTreeMap<(String, String), String>>,
+    /// How hushrun's own requests authenticate, by host and scopes.
+    tokens: Mutex<BTreeMap<(String, String), Granted>>,
+    /// \[ADR 0196\] Blob downloads: no total timeout, and redirects followed by hand.
+    blobs: reqwest::Client,
+    /// \[ADR 0196\] The registries whose redirects lead where this machine can't connect, by
+    /// host, with the host that couldn't be reached: one home for the state, set once, read by
+    /// every blob download, which then asks the registry to send the blob itself.
+    detours: Mutex<BTreeMap<String, String>>,
     /// \[K-14\] Blobs go up in requests of at most this many bytes, else in one PUT.
     chunk_bytes: Option<usize>,
+    /// Where a line for a person goes.
+    tell: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl std::fmt::Debug for OciRegistry {
@@ -74,6 +100,13 @@ impl OciRegistry {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| ArtifactError::Network(format!("building the HTTP client: {e}")))?;
+        // A layer of gigabytes takes longer than any total timeout: only a stall fails it.
+        let blobs = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| ArtifactError::Network(format!("building the HTTP client: {e}")))?;
         Ok(OciRegistry {
             client,
             http,
@@ -81,8 +114,17 @@ impl OciRegistry {
             insecure,
             credentials: Mutex::new(BTreeMap::new()),
             tokens: Mutex::new(BTreeMap::new()),
+            blobs,
+            detours: Mutex::new(BTreeMap::new()),
             chunk_bytes: None,
+            tell: Arc::new(|line| eprintln!("hushrun: {line}")),
         })
+    }
+
+    /// Hands each line for a person to `tell` instead of printing it on stderr after `hushrun: `.
+    pub fn telling(mut self, tell: impl Fn(&str) + Send + Sync + 'static) -> OciRegistry {
+        self.tell = Arc::new(tell);
+        self
     }
 
     /// \[K-14\] Uploads every blob in requests of at most `bytes` bytes (at least one): a POST
@@ -169,11 +211,28 @@ impl OciRegistry {
         scopes: &[String],
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ArtifactError> {
+        self.send_on(&self.http, host, scopes, build).await
+    }
+
+    /// [`Self::send`] with `client`; what answered a challenge of `host` before is sent at once.
+    async fn send_on(
+        &self,
+        client: &reqwest::Client,
+        host: &str,
+        scopes: &[String],
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ArtifactError> {
         let key = (host.to_string(), scopes.join(" "));
         let cached = self.tokens.lock().expect("lock").get(&key).cloned();
-        let mut request = build(&self.http);
-        if let Some(token) = &cached {
-            request = request.bearer_auth(token);
+        let mut request = build(client);
+        match &cached {
+            Some(Granted::Bearer(token)) => request = request.bearer_auth(token),
+            Some(Granted::Basic) => {
+                if let Credential::Basic { username, password } = self.credential(host)? {
+                    request = request.basic_auth(username, Some(password));
+                }
+            }
+            None => {}
         }
         let response = request.send().await.map_err(|e| network(host, &e))?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
@@ -192,7 +251,11 @@ impl OciRegistry {
         let request = match challenge {
             Challenge::Basic => match &credential {
                 Credential::Basic { username, password } => {
-                    build(&self.http).basic_auth(username, Some(password))
+                    self.tokens
+                        .lock()
+                        .expect("lock")
+                        .insert(key, Granted::Basic);
+                    build(client).basic_auth(username, Some(password))
                 }
                 Credential::Anonymous => {
                     return Err(ArtifactError::Denied {
@@ -205,11 +268,165 @@ impl OciRegistry {
                 let token = self
                     .token(host, &realm, service.as_deref(), scopes, &credential)
                     .await?;
-                self.tokens.lock().expect("lock").insert(key, token.clone());
-                build(&self.http).bearer_auth(token)
+                self.tokens
+                    .lock()
+                    .expect("lock")
+                    .insert(key, Granted::Bearer(token.clone()));
+                build(client).bearer_auth(token)
             }
         };
         request.send().await.map_err(|e| network(host, &e))
+    }
+
+    /// \[ADR 0196\] The answer to a GET of the blob `digest`, bytes `from..to` of it when `range`
+    /// says, once it is a success (200 or 206), its body unread. A registry's redirect is followed
+    /// ([`Self::ask_blob`]); when it leads to a host this machine can't connect to, the blob is
+    /// asked of the registry again with [`LAYER_STREAM`], and so is every blob of that registry
+    /// after it ([`Self::detour`]).
+    async fn blob(
+        &self,
+        repository: &Repository,
+        digest: &Digest,
+        range: Option<(u64, u64)>,
+    ) -> Result<reqwest::Response, ArtifactError> {
+        let detoured = self
+            .detours
+            .lock()
+            .expect("lock")
+            .contains_key(&repository.host);
+        if !detoured {
+            match self.ask_blob(repository, digest, range, false).await? {
+                Asked::Answered(response) => return Ok(response),
+                Asked::Unreachable { host, error } => {
+                    tracing::debug!("{error}: asking {} to send it itself", repository.host);
+                    self.detour(&repository.host, &host);
+                }
+            }
+        }
+        match self.ask_blob(repository, digest, range, true).await? {
+            Asked::Answered(response) => Ok(response),
+            // A registry that redirects all the same: that failure is the download's.
+            Asked::Unreachable { error, .. } => Err(error),
+        }
+    }
+
+    /// \[ADR 0196\] Records that `registry`'s redirects lead to `unreachable`, which this machine
+    /// can't connect to, and says so once: only the request that records it tells.
+    fn detour(&self, registry: &str, unreachable: &str) {
+        let first = match self
+            .detours
+            .lock()
+            .expect("lock")
+            .entry(registry.to_string())
+        {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(unreachable.to_string());
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(_) => false,
+        };
+        if first {
+            (self.tell)(&format!(
+                "can't reach {unreachable}, where {registry} sends downloads: pulling through {registry} instead (allow {unreachable} for a faster pull)"
+            ));
+        }
+    }
+
+    /// \[ADR 0196\] One GET of the blob `digest` (bytes `from..to` when `range` says), with
+    /// [`LAYER_STREAM`] when `stream`, following each redirect: to the registry's own origin with
+    /// its credential, to any other without it, `Range` with each. A failure to connect to
+    /// another host (resolving its name, its port, TLS) is [`Asked::Unreachable`]; any other
+    /// failure, or an answer that isn't a success, is an error.
+    async fn ask_blob(
+        &self,
+        repository: &Repository,
+        digest: &Digest,
+        range: Option<(u64, u64)>,
+        stream: bool,
+    ) -> Result<Asked, ArtifactError> {
+        let host = repository.host.as_str();
+        let what = repository.at_digest(digest);
+        let url = format!(
+            "{}/v2/{}/blobs/{digest}",
+            self.base_url(host),
+            repository.path
+        );
+        let origin = reqwest::Url::parse(&url)
+            .map_err(|e| ArtifactError::Invalid(format!("{what}: {url}: {e}")))?;
+        let scopes = [format!("repository:{}:pull", repository.path)];
+        let get = |http: &reqwest::Client, url: &reqwest::Url, registry: bool| {
+            let mut request = http.get(url.clone());
+            if let Some((from, to)) = range {
+                request = request.header(
+                    reqwest::header::RANGE,
+                    format!("bytes={from}-{}", to.saturating_sub(1)),
+                );
+            }
+            if stream && registry {
+                request = request.header(LAYER_STREAM, "1");
+            }
+            request
+        };
+        let mut at = origin.clone();
+        let mut response = self
+            .send_on(&self.blobs, host, &scopes, |http| get(http, &at, true))
+            .await?;
+        let mut hops = 0;
+        while response.status().is_redirection() {
+            hops += 1;
+            if hops > REDIRECTS_MOST {
+                return Err(ArtifactError::Network(format!(
+                    "{host}: {what}: more than {REDIRECTS_MOST} redirects"
+                )));
+            }
+            let next = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| at.join(location).ok())
+                .filter(|next| matches!(next.scheme(), "http" | "https"))
+                .ok_or_else(|| {
+                    ArtifactError::Network(format!(
+                        "{}: {what}: HTTP {} without a location to follow",
+                        authority(&at),
+                        response.status()
+                    ))
+                })?;
+            at = next;
+            response = if same_origin(&at, &origin) {
+                self.send_on(&self.blobs, host, &scopes, |http| get(http, &at, true))
+                    .await?
+            } else {
+                // Another host: never the registry's credential.
+                match get(&self.blobs, &at, false).send().await {
+                    Ok(response) => response,
+                    Err(e) if e.is_connect() => {
+                        let unreachable = authority(&at);
+                        return Ok(Asked::Unreachable {
+                            error: network(&unreachable, &e),
+                            host: unreachable,
+                        });
+                    }
+                    Err(e) => return Err(network(&authority(&at), &e)),
+                }
+            };
+        }
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Asked::Answered(response));
+        }
+        let registry = same_origin(&at, &origin);
+        let from = authority(&at);
+        let text = response.text().await.unwrap_or_default();
+        let said: String = text.chars().take(300).collect();
+        Err(match status.as_u16() {
+            404 if registry => ArtifactError::NotFound(what),
+            401 | 403 if registry => ArtifactError::Denied {
+                host: host.to_string(),
+                detail: format!("{what}: HTTP {status}"),
+            },
+            _ => ArtifactError::Network(format!("{from}: {what}: HTTP {status}: {said}")),
+        })
     }
 
     /// \[K-14\] Uploads `stream` (the blob `digest`, `size` bytes) in requests of at most `chunk`
@@ -436,6 +653,30 @@ async fn upload_refused(
         },
         _ => ArtifactError::Network(format!("{host}: {what}: {doing}: HTTP {status}: {said}")),
     }
+}
+
+/// \[ADR 0196\] How a blob's GET ended, short of an error.
+enum Asked {
+    /// A success, from the registry or where it sent the request; the body unread.
+    Answered(reqwest::Response),
+    /// The registry sent the request to `host`, another host, which couldn't be connected to.
+    Unreachable { host: String, error: ArtifactError },
+}
+
+/// `host`, or `host:port` when the port isn't the scheme's own.
+fn authority(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+/// Whether `a` and `b` are one origin (scheme, host and port): a credential goes nowhere else.
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn network(host: &str, err: &reqwest::Error) -> ArtifactError {
@@ -682,22 +923,8 @@ impl Registry for OciRegistry {
         most: u64,
         out: &mut (dyn std::io::Write + Send),
     ) -> Result<u64, ArtifactError> {
-        let (source, _) = self.reference(repository, "latest").await?;
-        let descriptor = OciDescriptor {
-            media_type: "application/octet-stream".into(),
-            digest: digest.to_string(),
-            size: 0,
-            urls: None,
-            annotations: None,
-            ..OciDescriptor::default()
-        };
         let what = repository.at_digest(digest);
-        let pulled = self
-            .client
-            .pull_blob_stream(&source, &descriptor)
-            .await
-            .map_err(|e| map(&repository.host, &what, e))?;
-        let mut stream = pulled.stream;
+        let mut stream = self.blob(repository, digest, None).await?.bytes_stream();
         let mut hasher = Sha256::new();
         let mut written = 0u64;
         while let Some(chunk) = stream.next().await {
@@ -731,26 +958,13 @@ impl Registry for OciRegistry {
         to: u64,
         out: &mut (dyn for<'b> FnMut(&'b [u8]) -> Result<(), ArtifactError> + Send),
     ) -> Result<Ranged, ArtifactError> {
-        let (source, _) = self.reference(repository, "latest").await?;
-        let descriptor = OciDescriptor {
-            media_type: "application/octet-stream".into(),
-            digest: digest.to_string(),
-            size: 0,
-            urls: None,
-            annotations: None,
-            ..OciDescriptor::default()
-        };
         let what = repository.at_digest(digest);
-        let answer = self
-            .client
-            .pull_blob_stream_partial(&source, &descriptor, from, Some(to.saturating_sub(from)))
-            .await
-            .map_err(|e| map(&repository.host, &what, e))?;
+        let answer = self.blob(repository, digest, Some((from, to))).await?;
         // A 200 is the whole blob: dropped unread, so the connection closes.
-        let BlobResponse::Partial(pulled) = answer else {
+        if answer.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Ok(Ranged::Whole);
-        };
-        let mut stream = pulled.stream;
+        }
+        let mut stream = answer.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ArtifactError::Network(format!("{what}: {e}")))?;
             out(&chunk)?;
@@ -1177,6 +1391,306 @@ mod tests {
                 .unwrap()
                 .contains_key(&Digest::of(&small).to_string())
         );
+    }
+
+    /// One request a fake server of [`Redirecting`] got for a blob.
+    #[derive(Debug, Clone)]
+    struct Asked {
+        /// The blob's digest, from the path.
+        digest: String,
+        range: Option<String>,
+        authorization: Option<String>,
+        /// It carried `Hushrun-Layer-Stream: 1`.
+        streamed: bool,
+    }
+
+    impl Asked {
+        fn of(request: &hushrun_testkit::http::Request) -> Asked {
+            Asked {
+                digest: request
+                    .path
+                    .rsplit_once('/')
+                    .map(|(_, d)| d.to_string())
+                    .unwrap_or_default(),
+                range: request.header("range").map(str::to_string),
+                authorization: request.header("authorization").map(str::to_string),
+                streamed: request.header(LAYER_STREAM) == Some("1"),
+            }
+        }
+    }
+
+    /// What the registry of [`Redirecting`] does with a blob's GET without the stream header.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Blobs {
+        /// 307 to the store.
+        Redirect,
+        /// 500, the registry's own failure.
+        Fail,
+    }
+
+    /// The bytes `range` (`bytes=a-b`) names of `blob` as a 206, or the whole as a 200.
+    fn served(blob: &[u8], range: Option<&str>) -> hushrun_testkit::http::Response {
+        use hushrun_testkit::http::Response;
+        let Some((a, b)) = range
+            .and_then(|r| r.strip_prefix("bytes="))
+            .and_then(|r| r.split_once('-'))
+        else {
+            return Response::bytes(200, blob);
+        };
+        let from: usize = a.parse().unwrap();
+        let to: usize = if b.is_empty() {
+            blob.len()
+        } else {
+            b.parse::<usize>().unwrap() + 1
+        };
+        Response::bytes(206, &blob[from..to]).header(
+            "content-range",
+            format!("bytes {from}-{}/{}", to - 1, blob.len()),
+        )
+    }
+
+    /// \[ADR 0196\] A registry on the loopback that takes only `hushrun:secret` and answers a
+    /// blob's GET with a 307 to an object store on another port (as hushrun's sends a large layer
+    /// to storage), unless the GET carries `Hushrun-Layer-Stream: 1`, when it sends the bytes
+    /// itself. The store is a second server, or a port nothing listens on. Each server keeps the
+    /// blob GETs it got.
+    struct Redirecting {
+        registry: hushrun_testkit::http::Server,
+        /// `host:port` of the store.
+        store: String,
+        _store: Option<hushrun_testkit::http::Server>,
+        at_registry: Arc<Mutex<Vec<Asked>>>,
+        at_store: Arc<Mutex<Vec<Asked>>>,
+        told: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Redirecting {
+        /// `blobs` by digest; `store` false: the store's port has nothing listening.
+        fn start(blobs: &[&[u8]], store: bool, answer: Blobs) -> Redirecting {
+            use hushrun_testkit::http::{Reply, Response, Server};
+            let held: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
+                blobs
+                    .iter()
+                    .map(|b| (Digest::of(b).to_string(), b.to_vec()))
+                    .collect(),
+            );
+            let at_store: Arc<Mutex<Vec<Asked>>> = Arc::default();
+            let (stored, log) = (held.clone(), at_store.clone());
+            let (store_addr, store_server) = if store {
+                let server = Server::start(move |request| {
+                    let asked = Asked::of(&request);
+                    log.lock().unwrap().push(asked.clone());
+                    Reply::Send(match stored.get(&asked.digest) {
+                        Some(blob) => served(blob, asked.range.as_deref()),
+                        None => Response::new(404),
+                    })
+                });
+                (server.addr().to_string(), Some(server))
+            } else {
+                let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                (closed.local_addr().unwrap().to_string(), None)
+            };
+            let at_registry: Arc<Mutex<Vec<Asked>>> = Arc::default();
+            let (log, store) = (at_registry.clone(), store_addr.clone());
+            let expected = format!(
+                "Basic {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "hushrun:secret"
+                )
+            );
+            let registry = Server::start(move |request| {
+                if request.header("authorization") != Some(expected.as_str()) {
+                    return Reply::Send(
+                        Response::new(401).header("www-authenticate", "Basic realm=\"test\""),
+                    );
+                }
+                if request.path == "/v2/" {
+                    return Reply::Send(Response::new(200));
+                }
+                if !request.path.contains("/blobs/sha256:") {
+                    return Reply::Send(Response::new(404));
+                }
+                let asked = Asked::of(&request);
+                log.lock().unwrap().push(asked.clone());
+                if asked.streamed {
+                    return Reply::Send(match held.get(&asked.digest) {
+                        Some(blob) => served(blob, asked.range.as_deref()),
+                        None => Response::new(404),
+                    });
+                }
+                Reply::Send(match answer {
+                    Blobs::Redirect => Response::new(307).header(
+                        "location",
+                        format!("http://{store}/bucket/{}?X-Amz-Signature=abc", asked.digest),
+                    ),
+                    Blobs::Fail => Response::new(500),
+                })
+            });
+            Redirecting {
+                registry,
+                store: store_addr,
+                _store: store_server,
+                at_registry,
+                at_store,
+                told: Arc::default(),
+            }
+        }
+
+        fn repository(&self) -> Repository {
+            Repository {
+                host: self.registry.addr().to_string(),
+                path: "acme/shop".into(),
+            }
+        }
+
+        fn artifacts(&self) -> crate::Artifacts {
+            let host = self.registry.addr().to_string();
+            let told = self.told.clone();
+            let registry = OciRegistry::new(DockerConfig::default(), vec![host.clone()])
+                .unwrap()
+                .telling(move |line| told.lock().unwrap().push(line.to_string()));
+            registry.give(
+                &host,
+                Credential::Basic {
+                    username: "hushrun".into(),
+                    password: "secret".into(),
+                },
+            );
+            crate::Artifacts::with_registry(Arc::new(registry)).unwrap()
+        }
+
+        /// Pulls each of `blobs`, one after the other as a pull does, with one client.
+        fn pull(&self, blobs: &[&[u8]]) -> Vec<Result<Vec<u8>, ArtifactError>> {
+            let artifacts = self.artifacts();
+            let dir = tempfile::tempdir().unwrap();
+            blobs
+                .iter()
+                .enumerate()
+                .map(|(i, blob)| {
+                    let path = dir.path().join(i.to_string());
+                    artifacts
+                        .pull_layer(
+                            &self.repository(),
+                            &Digest::of(blob),
+                            Some(blob.len() as u64),
+                            1 << 30,
+                            &path,
+                        )
+                        .map(|()| std::fs::read(&path).unwrap())
+                })
+                .collect()
+        }
+
+        fn at_registry(&self) -> Vec<Asked> {
+            self.at_registry.lock().unwrap().clone()
+        }
+
+        fn at_store(&self) -> Vec<Asked> {
+            self.at_store.lock().unwrap().clone()
+        }
+
+        fn told(&self) -> Vec<String> {
+            self.told.lock().unwrap().clone()
+        }
+    }
+
+    /// 40 MiB and a bit, which comes down in ranges, and 4 KiB, which comes in one request.
+    fn large_and_small() -> (Vec<u8>, Vec<u8>) {
+        let large = (0..(40usize << 20) + 5).map(|i| (i % 251) as u8).collect();
+        (large, vec![7u8; 4096])
+    }
+
+    // covers: B-240
+    #[test]
+    fn a_layer_redirected_to_storage_comes_from_there_without_the_registrys_credential() {
+        let (large, small) = large_and_small();
+        let fake = Redirecting::start(&[&large, &small], true, Blobs::Redirect);
+        let pulled = fake.pull(&[&large, &small]);
+        assert_eq!(pulled[0].as_ref().unwrap(), &large);
+        assert_eq!(pulled[1].as_ref().unwrap(), &small);
+        let store = fake.at_store();
+        let large_digest = Digest::of(&large).to_string();
+        let ranges: Vec<&Asked> = store.iter().filter(|a| a.digest == large_digest).collect();
+        // The large layer's ranges, each asked of the store with its Range.
+        assert!(ranges.len() >= 2, "{store:?}");
+        assert!(ranges.iter().all(|a| a.range.is_some()), "{store:?}");
+        // The small one, whole, from the store too.
+        let small_digest = Digest::of(&small).to_string();
+        assert!(
+            store
+                .iter()
+                .any(|a| a.digest == small_digest && a.range.is_none()),
+            "{store:?}"
+        );
+        // The registry's credential never went to the store.
+        assert!(store.iter().all(|a| a.authorization.is_none()), "{store:?}");
+        // Redirects that work are followed: no stream asked of the registry, nothing told.
+        let registry = fake.at_registry();
+        assert!(registry.iter().all(|a| !a.streamed), "{registry:?}");
+        assert!(fake.told().is_empty(), "{:?}", fake.told());
+    }
+
+    // covers: B-240
+    #[test]
+    fn a_redirect_this_machine_cant_reach_comes_through_the_registry_and_is_remembered() {
+        let (large, small) = large_and_small();
+        let fake = Redirecting::start(&[&large, &small], false, Blobs::Redirect);
+        let pulled = fake.pull(&[&large, &small]);
+        assert_eq!(pulled[0].as_ref().unwrap(), &large);
+        assert_eq!(pulled[1].as_ref().unwrap(), &small);
+        // One line, naming the host that couldn't be reached and the registry the pull went
+        // through instead.
+        let told = fake.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let registry_host = fake.registry.addr().to_string();
+        assert!(told[0].contains(&fake.store), "{told:?}");
+        assert!(told[0].contains(&registry_host), "{told:?}");
+        let asked = fake.at_registry();
+        let large_digest = Digest::of(&large).to_string();
+        let large_asked: Vec<&Asked> = asked.iter().filter(|a| a.digest == large_digest).collect();
+        // The large layer: redirected first, then each of its ranges asked again of the registry
+        // with the header, Range kept.
+        assert!(!large_asked[0].streamed, "{asked:?}");
+        let streamed: Vec<&&Asked> = large_asked.iter().filter(|a| a.streamed).collect();
+        assert!(streamed.len() >= 2, "{asked:?}");
+        assert!(streamed.iter().all(|a| a.range.is_some()), "{asked:?}");
+        // The next layer asks with the header right away.
+        let small_digest = Digest::of(&small).to_string();
+        let small_asked: Vec<&Asked> = asked.iter().filter(|a| a.digest == small_digest).collect();
+        assert!(!small_asked.is_empty(), "{asked:?}");
+        assert!(small_asked.iter().all(|a| a.streamed), "{asked:?}");
+    }
+
+    // covers: B-240
+    #[test]
+    fn a_registry_that_fails_isnt_asked_to_stream_instead() {
+        let (_, small) = large_and_small();
+        let fake = Redirecting::start(&[&small], true, Blobs::Fail);
+        let pulled = fake.pull(&[&small]);
+        let error = pulled[0].as_ref().unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        let asked = fake.at_registry();
+        assert!(!asked.is_empty(), "{asked:?}");
+        assert!(asked.iter().all(|a| !a.streamed), "{asked:?}");
+        assert!(fake.told().is_empty(), "{:?}", fake.told());
+        // A store that answers, with an error of its own, is no unreachable host either.
+        let fake = Redirecting::start(&[&small], true, Blobs::Redirect);
+        fake.at_store.lock().unwrap().clear();
+        let artifacts = fake.artifacts();
+        let dir = tempfile::tempdir().unwrap();
+        let other = vec![1u8; 10];
+        // A digest the store doesn't hold: the registry redirects, and the store answers 404.
+        let missing = artifacts.pull_layer(
+            &fake.repository(),
+            &Digest::of(&other),
+            Some(10),
+            1 << 30,
+            &dir.path().join("x"),
+        );
+        assert!(missing.is_err());
+        assert!(fake.at_registry().iter().all(|a| !a.streamed));
+        assert!(fake.told().is_empty(), "{:?}", fake.told());
     }
 
     // covers: A-2

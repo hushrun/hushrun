@@ -14,6 +14,12 @@ codes, environment variables, event formats, the ledger layout) are listed first
   when it breaks off, and check the whole layer's digest as before. A registry that answers no
   ranges, or ranges that don't make the layer, get one download of the whole, as before. A 137 MB
   layer that took 46 s from hushrun's registry on a Mac takes about 14 s, the Mac's link.
+- **A layer the sandbox can't fetch from storage comes through the registry** ([ADR 0196](docs/adr/0196-a-layer-the-sandbox-cant-fetch-from-storage-comes-through-the-registry.md),
+  B-240, K-15): `hushrun build pull` and `hushrun packages pull` follow a registry's redirect to
+  object storage themselves, with the same `Range` and without the registry's credential. Where
+  the storage host can't be reached, as in a sandbox that allows only some hosts, the layer is
+  asked of the registry again with `Hushrun-Layer-Stream: 1`, and so is every later one; one line
+  names the host to allow for a faster pull. JSON outputs are unchanged.
 
 ### Fixed
 

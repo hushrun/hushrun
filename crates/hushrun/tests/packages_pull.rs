@@ -47,12 +47,20 @@ struct LayoutRegistry {
 
 impl LayoutRegistry {
     fn serve(layout: &Path) -> LayoutRegistry {
-        LayoutRegistry::serve_to(layout, None)
+        LayoutRegistry::serve_with(layout, None, None)
     }
 
     /// As [`LayoutRegistry::serve`], but answering only a request with HTTP Basic credentials
     /// whose password is `password`, and asking for them otherwise.
     fn serve_to(layout: &Path, password: Option<&str>) -> LayoutRegistry {
+        LayoutRegistry::serve_with(layout, password, None)
+    }
+
+    /// \[ADR 0196\] As [`LayoutRegistry::serve`], but a blob's GET is redirected to `store`
+    /// (`host:port`), as hushrun's registry sends a large layer to object storage, unless it
+    /// carries `Hushrun-Layer-Stream: 1`; only those are counted as sent.
+    fn serve_with(layout: &Path, password: Option<&str>, store: Option<&str>) -> LayoutRegistry {
+        let store = store.map(str::to_string);
         use base64::Engine as _;
         use hushrun_testkit::http::{Reply, Response, Server};
         let layout = layout.to_path_buf();
@@ -105,6 +113,15 @@ impl LayoutRegistry {
                 return Reply::Send(response.header("content-type", kind));
             }
             if let Some((_, digest)) = path.split_once("/blobs/") {
+                if let Some(store) = &store
+                    && !head
+                    && request.header("hushrun-layer-stream") != Some("1")
+                {
+                    return Reply::Send(Response::new(307).header(
+                        "location",
+                        format!("http://{store}/bucket/{digest}?X-Amz-Signature=abc"),
+                    ));
+                }
                 return Reply::Send(match blob(digest) {
                     Some(bytes) => {
                         if !head {
@@ -478,6 +495,71 @@ fn a_package_store_on_another_registry_is_pulled_with_its_own_token() {
         &[("HUSHRUN_REGISTRY_TOKEN", "packages-token")],
     );
     assert_eq!(code, 12, "{err}");
+}
+
+// covers: K-15, B-240
+#[test]
+fn a_store_whose_layers_redirect_where_this_sandbox_cant_reach_comes_through_the_registry() {
+    let r = fixture();
+    r.write("hushrun.yaml", &policy(None));
+    let cache = r.root.join("m2");
+    let jar = cache.join("g/n/1/n-1.jar");
+    std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    std::fs::write(&jar, b"jar").unwrap();
+    let layout = r.root.join("layout");
+    let baked = r
+        .hushrun()
+        .args([
+            "packages",
+            "bake",
+            "--no-build",
+            "--format",
+            "json",
+            "--oci-dir",
+        ])
+        .arg(&layout)
+        .arg("--harvest")
+        .arg(format!("maven={}", cache.display()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&baked.stderr).into_owned();
+    assert!(baked.status.success(), "{stderr}");
+    let said: Value = serde_json::from_slice(&baked.stdout).expect(&stderr);
+    let fixed = said["image"]["tags"][0].as_str().unwrap().to_string();
+
+    // The object store the registry redirects to: a port nothing listens on, as a host a
+    // sandbox's allowlist leaves out.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let store = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let registry = LayoutRegistry::serve_with(&layout, None, Some(&store));
+    let image = format!("{}/acme/shop", registry.server.addr());
+    let sandbox = r.root.join("sandbox").join("hushrun-packages");
+    let out = r
+        .hushrun()
+        .args(["packages", "pull", "--insecure", "--format", "json"])
+        .args(["--tag", &fixed, "--image", &image, "--to"])
+        .arg(&sandbox)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let pulled: Value = serde_json::from_slice(&out.stdout).expect(&err);
+    let schema = hushrun_testkit::schema::load("packages-pull.v1.schema.json");
+    hushrun_testkit::schema::assert_valid(&schema, &pulled);
+    assert_eq!(pulled["state"], "pulled", "{pulled}");
+    assert!(sandbox.join("packages.json").is_file());
+    // Every blob came through the registry, asked with the header.
+    let layer = first_layer(&layout, said["image"]["digest"].as_str().unwrap());
+    assert!(registry.sent().contains(&layer));
+    // One line, naming the host that couldn't be reached.
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains(&store)).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with("hushrun: "), "{err}");
+    assert!(
+        lines[0].contains(registry.server.addr().to_string().as_str()),
+        "{err}"
+    );
 }
 
 // covers: K-14

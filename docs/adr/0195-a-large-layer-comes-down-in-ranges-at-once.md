@@ -67,3 +67,6 @@ registry, and so do the object stores other registries redirect a blob's GET to.
   helps every client, 0.25.0 and docker included; that is the hosted service's change, not this
   one's. Layers of one image still come one after the other: a small layer costs one more round
   trip, not worth the reordering it would need.
+- A range redirected to object storage keeps its `Range` there; where a sandbox can't reach the
+  storage host, the ranges are asked of the registry again, streamed:
+  [ADR 0196](0196-a-layer-the-sandbox-cant-fetch-from-storage-comes-through-the-registry.md).
