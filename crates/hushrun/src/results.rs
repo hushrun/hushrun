@@ -2212,6 +2212,15 @@ impl Backend {
         crate::check_here::answer_here(&crate::check_here::directory()?, &server.base, now)
     }
 
+    /// \[ADR 0204\] COMMAND ended: the requests that follow, the run's record first, have a
+    /// budget of their own (L-4), whatever the requests before COMMAND took (the lookup, a
+    /// plan's lookups and hints, what waited in the outbox).
+    pub fn command_ended(&self) {
+        if let Store::Server(server) = &self.store {
+            server.ledger.renew_budget();
+        }
+    }
+
     /// \[ADR 0174\] The lookup is over: requests wait as long as the budget allows again.
     pub fn end_lookup_wait(&self) {
         if let Store::Server(server) = &self.store {

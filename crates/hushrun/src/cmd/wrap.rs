@@ -709,6 +709,10 @@ fn skip_or_run(
         }
         let status = build_session::run_command(&mut child, build.closes_on_stop());
         let duration_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // \[ADR 0204\] What follows COMMAND, its record first, has a budget of its own (L-4).
+        if let Some(backend) = backend {
+            backend.command_ended();
+        }
         let status = match status {
             Ok(status) => status,
             Err(err) => {

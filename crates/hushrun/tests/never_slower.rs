@@ -740,6 +740,27 @@ fn edit_outbox(r: &Repo, edit: impl FnOnce(&mut Value)) {
     std::fs::write(&path, serde_json::to_vec_pretty(&entry).expect("json")).expect("write");
 }
 
+// covers: L-4, C-14
+#[test]
+fn a_record_has_a_budget_of_its_own_whatever_the_requests_before_command_spent() {
+    // ADR 0204: the lookup is never answered, so it takes the whole of L-4's 10 s before
+    // COMMAND starts. A large test run's record came after minutes of COMMAND with what earlier
+    // requests had left of the same 10 s, and was delayed for it.
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    fake.hold_lookups();
+    let said = r.unit(&[IN_THE_RUN, ("HUSHRUN_LOOKUP_WAIT_MS", "0")]);
+    fake.answer_lookups();
+    assert!(
+        said.contains("10 s budget") && said.contains("unit running"),
+        "the lookup took the budget before COMMAND: {said}"
+    );
+    // What follows COMMAND has a budget of its own: the record is sent, and taken.
+    assert!(!said.contains("its record is delayed"), "{said}");
+    assert!(said.contains("unit passed in "), "{said}");
+    assert_eq!(passes_recorded(&fake, "unit"), 1, "{said}");
+}
+
 fn passes_recorded(fake: &FakeResults, check: &str) -> usize {
     fake.recorded()
         .iter()

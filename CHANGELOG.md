@@ -39,6 +39,14 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Fixed
 
+- **A large run's record is no longer delayed by the requests before COMMAND** ([ADR 0204](docs/adr/0204-a-runs-record-has-a-budget-of-its-own.md),
+  L-4): `hushrun run` had one 10 s budget for all of its requests, so a test run that planned its
+  reuse (the units lookup of about 3,950 keys, the hints) left its record, minutes later, about
+  1.2 s, and said `its record is delayed: … took longer than this command's 10 s budget`. The
+  budget now starts over when COMMAND ends: the record and what follows have 10 s of their own.
+  Measured on this repository's macOS tests: the lookup takes about 0.6 s, the record of 2,005
+  tests 6.3 s.
+
 - **A delayed run keeps its test results** ([ADR 0198](docs/adr/0198-a-large-runs-record-answers-before-its-test-results-are-written.md),
   C-143): a run with test files' or tests' results whose record didn't reach hushrun's server, or
   that the server failed after the retries, waits in the outbox with them, and `hushrun ready`,

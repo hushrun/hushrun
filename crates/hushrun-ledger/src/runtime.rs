@@ -57,6 +57,11 @@ impl Budget {
     fn spend(&self, elapsed: Duration) {
         *self.spent.lock().expect("budget lock") += elapsed;
     }
+
+    /// \[ADR 0204\] The whole limit again, for a wait of its own.
+    fn renew(&self) {
+        *self.spent.lock().expect("budget lock") = Duration::ZERO;
+    }
 }
 
 impl Io {
@@ -125,6 +130,15 @@ impl Io {
             self.name,
             wait.as_millis()
         ))
+    }
+
+    /// \[ADR 0204\] The budget starts over: what follows is another wait of whoever runs the
+    /// command (`hushrun run`'s record, after COMMAND), which what came before mustn't shorten.
+    /// A request on the way when it is called keeps the time it was given.
+    pub(crate) fn renew_budget(&self) {
+        if let Some(budget) = &self.budget {
+            budget.renew();
+        }
     }
 
     /// What is left of the budget, measured when the current [`run`](Io::run) started; `None`
@@ -250,5 +264,21 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("budget"), "{err}");
         assert!(Io::new("x", None).unwrap().remaining().is_none());
+    }
+
+    // covers: L-4
+    #[test]
+    fn a_renewed_budget_is_whole_again_whatever_was_spent() {
+        // ADR 0204: what came before COMMAND doesn't shorten what follows it.
+        let io = Io::new("mem://test", Some(Duration::from_secs(10))).unwrap();
+        io.spend(Duration::from_secs(11));
+        assert!(io.run(async { Ok(1) }).is_err());
+        io.renew_budget();
+        assert_eq!(io.remaining(), Some(Duration::from_secs(10)));
+        assert_eq!(io.run(async { Ok(2) }), Ok(2));
+        // Without a budget there is nothing to renew.
+        let unbudgeted = Io::new("x", None).unwrap();
+        unbudgeted.renew_budget();
+        assert!(unbudgeted.remaining().is_none());
     }
 }
