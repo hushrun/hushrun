@@ -403,7 +403,16 @@ fn skip_or_run(
                         .is_none()
                         .then(|| backend.told_duration(&like, at))
                         .flatten();
-                    backend.wait_for_lookup(&code.key, elsewhere, known, told, invoked.elapsed());
+                    // \[ADR 0201\] And never shorter, where it may decide a skip, than an answer
+                    // from here takes (C-201).
+                    backend.wait_for_lookup(
+                        &code.key,
+                        elsewhere,
+                        known,
+                        told,
+                        at,
+                        invoked.elapsed(),
+                    );
                     let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
                     gave_up = latest.is_err().then(|| backend.gave_up_after()).flatten();
                     backend.end_lookup_wait();

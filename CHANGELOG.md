@@ -38,6 +38,21 @@ codes, environment variables, event formats, the ledger layout) are listed first
   Mac) recorded none of its tests, and a run the server failed with a 5xx wasn't kept at all.
   hushrun's server now answers such a run before it writes its test results (7 to 13 s for 3,930
   results before, about what a result alone takes now). The outbox entry's `units` is additive.
+- **A check that passed elsewhere skips in a sandbox whose first request is slow** ([ADR 0201](docs/adr/0201-a-lookup-that-may-decide-a-skip-waits-as-long-as-an-answer-takes-here.md),
+  C-174, C-194, C-201): 0.25.1 sized the wait of a check never run here by the time it took on
+  the warmest machine (fmt 0.2 s, clippy 1 s on a Mac), so a sandbox gave its lookup up after
+  114 to 949 ms and ran checks that had passed (clippy 50.9 s). A lookup that may decide a skip
+  now waits at least twice as long as the server's last first answer took here, up to 3 s (on a
+  laptop, the second it always was); a check never run here never waits under that, wherever its
+  code is; and of the times one answer says for a check, the longest is kept. The line says `as
+  long as a check waits by how long its last answer here took` when that decided the wait. What
+  was heard of the server is kept in `<cache dir>/checks/heard-<id>.json`.
+- **A lookup given up for its wait no longer turns build reuse off** (ADR 0201, B-25): the run
+  took the missing answer for an org that doesn't share, so it started no relay: no shared store,
+  no vouching for a baked store, and in an agent's sandbox no reuse at all (Cursor's clippy
+  printed no `build:` line; its test build reused 176 of 296 crates, against 234 with 0.25.0).
+  What the server's last lookup answer here said of sharing now stands, and `open` decides as
+  before.
 
 ## [0.25.1] - 2026-12-05
 

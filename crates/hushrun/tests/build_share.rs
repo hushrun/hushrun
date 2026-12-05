@@ -366,6 +366,44 @@ fn a_server_that_sleeps_ten_seconds_on_open_doesnt_delay_cargo() {
     assert!(stderr.contains("build: 2 crates built"), "{stderr}");
 }
 
+// covers: B-25, C-201
+#[test]
+fn a_lookup_given_up_for_its_wait_still_shares_as_the_servers_last_answer_said() {
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let a = Machine::new(dir.path(), "a", None);
+    let run = |wait: &str| {
+        let output = a
+            .hushrun(&fake)
+            .env("HUSHRUN_LOOKUP_WAIT_MS", wait)
+            .args(["run", "build", "--", "cargo", "build", "--offline"])
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    // The run's lookup answers, and says the org shares: the run asks `open`.
+    let (code, said) = run("0");
+    assert_eq!(code, 0, "{said}");
+    let opened = fake.count(route::OPEN);
+    assert!(opened > 0, "{said}");
+    // An edit, then a server slower than the run waits for its lookup: COMMAND runs without the
+    // answer, which says nothing of whether the org shares. The server's last answer does.
+    std::fs::write(
+        a.repo.join("dep/src/lib.rs"),
+        "pub fn two() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    fake.delay(route::RESULTS, Duration::from_secs(3));
+    let (code, said) = run("300");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("didn't answer within 300 ms"), "{said}");
+    assert!(fake.count(route::OPEN) > opened, "{said}");
+    assert!(said.contains("build: "), "{said}");
+}
+
 /// How long cargo says its build took, from its `Finished … in 1.23s` (or `in 1m 02s`) line.
 fn cargo_took(stderr: &str) -> Duration {
     let line = stderr

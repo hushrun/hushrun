@@ -5,6 +5,9 @@
 - **Rules:** C-194 new; C-174 changed (the budget of a check this machine never ran); C-12 changed
   (`checkTimes`, optional, in a lookup's answer)
 - **Amends:** [0174](0174-a-run-waits-for-its-lookup-only-within-its-budget.md) (decision 1)
+- **Amended by:** [0201](0201-a-lookup-that-may-decide-a-skip-waits-as-long-as-an-answer-takes-here.md),
+  decisions 1 (the longest figure of one lookup), 3 (never under the least a deciding lookup waits,
+  wherever the code is) and 4 (the server says each check's longest recent pass)
 
 ## Context
 

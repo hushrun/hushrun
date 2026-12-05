@@ -448,3 +448,39 @@ fn what_a_server_said_of_a_checks_time_is_read_for_thirty_days_and_for_that_serv
     // It is no check's record: doctor and why read past it.
     assert!(all(dir, Some(repository)).is_empty());
 }
+
+// covers: C-201
+#[test]
+fn what_was_heard_of_a_server_is_read_in_its_time_and_written_only_when_it_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = dir.path();
+    let base = "https://hushrun.example/o/acme";
+    let hour = 60 * 60 * 1000;
+    assert_eq!(answer_here(dir, base, NOW), None);
+    assert_eq!(sharing_heard(dir, base, NOW), None);
+    // A sandbox's first request took 1.2 s, and its lookup said the org shares.
+    hear(dir, base, Some(1200), Some(true), NOW).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW), Some(1200));
+    assert_eq!(sharing_heard(dir, base, NOW), Some(true));
+    let path = path_of(dir, &heard_id(base));
+    let written = std::fs::read(&path).expect("written");
+    // An answer within a quarter of the one kept, and the same word, change nothing written.
+    hear(dir, base, Some(1000), Some(true), NOW + 1000).expect("kept");
+    assert_eq!(std::fs::read(&path).expect("read"), written);
+    // A quarter faster, or an hour later, it is written.
+    hear(dir, base, Some(800), None, NOW + 2000).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW + 2000), Some(800));
+    hear(dir, base, Some(790), None, NOW + 2000 + hour).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW + 2000 + hour), Some(790));
+    // Time is read when it is: an answer's time counts a day, a word on sharing 30 days.
+    let then = NOW + 2000 + hour;
+    assert_eq!(answer_here(dir, base, then + DAY), None);
+    assert_eq!(sharing_heard(dir, base, NOW + 29 * DAY), Some(true));
+    assert_eq!(sharing_heard(dir, base, NOW + 30 * DAY), None);
+    // An org that stopped sharing is heard at once.
+    hear(dir, base, None, Some(false), NOW + 3000).expect("kept");
+    assert_eq!(sharing_heard(dir, base, NOW + 3000), Some(false));
+    // Another server's says nothing of this one; it is no check's record.
+    assert_eq!(answer_here(dir, "https://other.example/o/acme", NOW), None);
+    assert!(all(dir, None).is_empty());
+}

@@ -1160,7 +1160,9 @@ caller asks it again from the same facts and nobody stores the answer:
 | An agent token in a sandbox, otherwise | off | off |
 
 "The org shares" is read from the run's results lookup, whose answer carries `Hushrun-Build:
-on`; only then is `open` asked, so an org that doesn't share pays no request. Build blocks belong
+on`; only then is `open` asked, so an org that doesn't share pays no request. [ADR 0201] A lookup
+given up for the run's wait (C-174) says neither: then what the server's last lookup answer here
+said, within 30 days (C-201), stands, and `open` decides the mode as always. Build blocks belong
 to the repository, not to a scope: a run that can't tell which code it is (several scopes in
 `hushrun.yaml` and no `--scope`) makes no results lookup, and still shares, reading the
 repository with no scope chosen; its `open` is the one request that asks whether the org shares,

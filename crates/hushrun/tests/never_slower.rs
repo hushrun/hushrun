@@ -1284,11 +1284,81 @@ fn the_servers_check_times_let_a_long_check_this_machine_never_ran_wait_for_a_sl
             && !said.contains("didn't answer"),
         "{said}"
     );
-    // A check the server named no time for waits the second it always did.
+    // A check the server named no time for waits a second, or, \[ADR 0201\] as here, twice as
+    // long as the last first answer here took (1.5 s), up to 3 s.
     fake.hold_lookups();
     let said = run_check(&r, "clippy", &here);
     assert!(
-        said.contains(" ms, as long as a check this machine never ran waits"),
+        said.contains("clippy running: acme didn't answer within ")
+            && said.contains(", as long as a check waits by how long its last answer here took"),
+        "{said}"
+    );
+    fake.answer_lookups();
+}
+
+// covers: C-174, C-194, C-201
+#[test]
+fn a_server_that_answers_in_a_second_still_skips_checks_that_took_200_ms_elsewhere() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    fake.tell_check_times();
+    let other_cache = elsewhere(&r);
+    let other = [
+        IN_THE_RUN,
+        THE_RULE,
+        ("HUSHRUN_CACHE_DIR", other_cache.as_str()),
+    ];
+    let here = [IN_THE_RUN, THE_RULE];
+    let warm = |result: &mut Value| match result["check"].as_str() {
+        Some("fmt") => result["durationMs"] = json!(200),
+        Some("clippy") => result["durationMs"] = json!(1_000),
+        _ => {}
+    };
+    // A warm Mac passed fmt in 200 ms, clippy in 1 s and the unit check on pushed code.
+    push(&r);
+    run_check(&r, "fmt", &other);
+    run_check(&r, "clippy", &other);
+    assert!(r.unit(&other).contains("unit passed"));
+    fake.rewrite(warm);
+    // A sandbox, where every answer takes a second: each process's first request pays the name,
+    // the connection, TLS and a proxy, and the server some more. Its session's first command
+    // waits for its answer, which says how long the repository's checks take.
+    fake.delay(Duration::from_secs(1));
+    let ready = r.hushrun(&["ready"], &here);
+    assert!(
+        stdout(&ready).contains("passed"),
+        "{}{}",
+        stdout(&ready),
+        stderr(&ready)
+    );
+    // fmt and clippy never ran here. Their time elsewhere is short, but an answer here takes a
+    // second, and the lookup is the only way such a check skips: each waits for it.
+    for check in ["fmt", "clippy"] {
+        let said = run_check(&r, check, &here);
+        assert!(
+            said.contains(&format!("{check} skipped: this exact code passed"))
+                && !said.contains("didn't answer"),
+            "{said}"
+        );
+    }
+    // An edit no commit holds, which another sandbox made and passed too: code no remote has,
+    // and still a check never run here, which waits for the answer all the same.
+    std::fs::write(r.repo.join("lib.txt"), "two\n").expect("write");
+    run_check(&r, "clippy", &other);
+    fake.rewrite(warm);
+    let said = run_check(&r, "clippy", &here);
+    assert!(
+        said.contains("clippy skipped: this exact code passed") && !said.contains("didn't answer"),
+        "{said}"
+    );
+    // A server that doesn't answer at all costs such a check twice the last answer here (up to
+    // 3 s), and the line says so.
+    fake.hold_lookups();
+    std::fs::write(r.repo.join("lib.txt"), "three\n").expect("write");
+    let said = run_check(&r, "lint", &here);
+    assert!(
+        said.contains("lint running: acme didn't answer within ")
+            && said.contains(", as long as a check waits by how long its last answer here took"),
         "{said}"
     );
     fake.answer_lookups();

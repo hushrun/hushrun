@@ -98,6 +98,10 @@ pub struct HttpLedger {
     /// response's status line arrives ([`read`]) and where the credential is asked for
     /// (`auth::Oidc`), nowhere else: the one definition of "a server answered" (B-34).
     answered: std::sync::atomic::AtomicBool,
+    /// \[ADR 0201\] How long the first request of this ledger that a server answered took, from
+    /// when it was sent until its answer was read, in milliseconds, 0 before one: what a request
+    /// costs a new process here, the name, the connection, TLS and a proxy included (C-201).
+    first_answer_ms: std::sync::atomic::AtomicU64,
 }
 
 impl fmt::Debug for HttpLedger {
@@ -255,6 +259,7 @@ impl HttpLedger {
             log: Mutex::new(log::State::default()),
             build_sharing: std::sync::atomic::AtomicBool::new(false),
             answered: std::sync::atomic::AtomicBool::new(false),
+            first_answer_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -449,6 +454,19 @@ impl HttpLedger {
         self.answered.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// \[ADR 0201\] How long the first request a server answered took, from when it was sent
+    /// until its answer was read: in a new process that is the name, the connection, TLS, any
+    /// proxy and the server. `None` before any answer (C-201).
+    pub fn first_answer(&self) -> Option<Duration> {
+        match self
+            .first_answer_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+
     /// Whether `path` is a path under the base, which a request to another endpoint may name.
     fn check_path(&self, path: &str) -> Result<(), LedgerError> {
         if path.contains(['?', '#', '\\'])
@@ -554,8 +572,19 @@ impl HttpLedger {
                 request = request.bearer_auth(token.expose());
             }
             tracing::debug!("{} {url}", call.method);
+            let sent = std::time::Instant::now();
             let wait = match read(request, call.limit, &self.answered).await {
                 Ok(mut answer) => {
+                    // ADR 0201: the first answer's time, kept once (at least 1 ms, so 0 is none).
+                    let took = u64::try_from(sent.elapsed().as_millis())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+                    let _ = self.first_answer_ms.compare_exchange(
+                        0,
+                        took,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     answer.authorized = token.is_some();
                     let retryable = answer.status == StatusCode::TOO_MANY_REQUESTS
                         || answer.status.is_server_error();
