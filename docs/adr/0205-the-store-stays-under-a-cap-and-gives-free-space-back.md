@@ -68,12 +68,17 @@ block frees nothing: the store's apparent size overstates what deleting it gives
    already records. A block used in the last 10 minutes stays: a build still running may read it
    again (cargo test after cargo build). A block waiting to go up (B-29) goes after every other,
    so an upload is lost to the cap only when nothing else is left. And a block someone is reading
-   is never moved: `Store::block` takes a shared lock on the block's `use.lock` before it reads the
-   record, and the `Block` it returns holds it until dropped (the C and C++ launcher's hit keeps
+   is never moved: `Store::block` takes a shared lock on the block's record, `block.json`, which it
+   opens anyway, before it checks the files, and the `Block` it returns holds it until dropped (the C and C++ launcher's hit keeps
    a clone of it while it serves the files); an eviction takes the lock alone, without waiting,
    and passes over a held block. A lookup that meets an eviction under way waits for it, finds no
    block and compiles (B-19). B-14's expiry goes through the same eviction, so it no longer takes
-   a block from under a reuse either. The lock costs a reader an `open`, a `flock` and two `stat`s.
+   a block from under a reuse either. The lock costs a reader a `flock` and a `stat`. A reader
+   makes no file for it: the first version locked a `use.lock` each lookup created in the
+   block's folder, and a lookup that found the folder by its path just before a discard moved it
+   into `trash/` could create that file there after the delete had listed the folder, so the
+   delete failed with "directory not empty" (a store test that discards and publishes a block
+   200 times under readers failed so, once, in a full test run).
 4. **When, and at what cost.** A trim runs after every run (beside B-14's sweep) and before any
    block of any kind is stored (`Current::low_space`, which every adapter's floor check now calls),
    when it is due: 10 minutes after the last began, or one minute after while free space is under
@@ -97,8 +102,8 @@ block frees nothing: the store's apparent size overstates what deleting it gives
 - `build.json` holds `max_gb` only once someone writes it: every hushrun up to 0.25.1 refuses a
   field it doesn't know, so a file with it stops those from reading the settings, as `cc_maps:
   false` does.
-- Each block's folder gains `use.lock` on its first lookup. The record lists the block's files,
-  so packs, bakes and status never see it.
+- A block's folder holds what it held before: the lock is its record's, so blocks stored by
+  earlier versions are held the same way, and a store this user can only read is held too.
 - A reader that holds a block for long (a relay packing a large block) keeps it from the trim for
   that long; the trim moves on to the next block.
 

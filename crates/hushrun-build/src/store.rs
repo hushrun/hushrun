@@ -12,8 +12,8 @@
 //!
 //! A stored block's folder holds `block.json` (its description and each file's name, size and
 //! SHA-256), `files/<name>` (read-only), `used`, whose modification time is the block's last
-//! use (B-14), and `use.lock`, which a reader holds shared while it reads the block and a sweep
-//! or a trim takes alone before moving it (B-245). A name is one file name, or a path of plain parts inside the block for a file of a
+//! use (B-14). A reader holds `block.json` locked shared while it reads the block, and a sweep or
+//! a trim takes that lock alone before moving it (B-245). A name is one file name, or a path of plain parts inside the block for a file of a
 //! folder the block carries (a program's debug bundle, `<program>.dSYM/Contents/...`). Per first key, `steps/<2 hex>/<key hex>/` holds `hints/<SHA-256 of the hint>`,
 //! one file per distinct hint dated by its last refresh (B-7), and `suspended`, whose presence
 //! is the suspension (B-15). Small files are written whole: a temporary file under `tmp/`, then
@@ -21,7 +21,8 @@
 //!
 //! Many processes use one store at once with no store-wide lock. Each move is one rename, and
 //! every step tolerates another process doing the same thing at the same time: a file already
-//! gone is fine. The one lock a reader takes is its block's `use.lock`, shared ([`Hold`]).
+//! gone is fine. The one lock a reader takes is its block's record, shared ([`Hold`]); a reader
+//! writes nothing into a block's folder.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
@@ -50,8 +51,6 @@ pub(crate) const TMP: &str = "tmp";
 pub(crate) const TRASH: &str = "trash";
 const BLOCK_JSON: &str = "block.json";
 const USED: &str = "used";
-/// The lock a reader of a block holds shared and an eviction takes alone (B-245).
-const USE_LOCK: &str = "use.lock";
 const FILES: &str = "files";
 const HINTS: &str = "hints";
 const SUSPENDED: &str = "suspended";
@@ -147,12 +146,14 @@ impl Block {
     }
 }
 
-/// A reader's hold on a stored block (B-245): a shared lock on the block's `use.lock`, taken
-/// before its record is read and let go when the last clone is dropped. An eviction (the
-/// sweep's expiry, the trim) takes that lock alone and without waiting, so it passes over a block
-/// someone holds: a block being read never vanishes under its reader. Where the lock can't be
-/// taken (a store this user can't write, a file system without locks) the hold is empty, and the
-/// block is as safe as its last use makes it.
+/// A reader's hold on a stored block (B-245): a shared lock on the block's record,
+/// `block.json`, the file the lookup opens anyway, taken before the block's files are checked
+/// and let go when the last clone is dropped. An eviction (the sweep's expiry, the trim) takes
+/// that lock alone and without waiting, so it passes over a block someone holds: a block being
+/// read never vanishes under its reader. A reader makes no file for it: one made in the folder
+/// could land in a folder a discard has just moved into `trash/` and fail its delete. Where the
+/// lock can't be taken (a file system without locks) the hold is empty, and the block is as safe
+/// as its last use makes it.
 #[derive(Clone, Default)]
 pub struct Hold(Option<Arc<File>>);
 
@@ -393,18 +394,8 @@ impl Store {
     fn lookup(&self, key: &Digest, mut between: impl FnMut()) -> Result<Option<Block>, StoreError> {
         let dir = self.block_dir(key);
         let json = dir.join(BLOCK_JSON);
-        // B-245: the hold first, so that nothing evicts the block between its record and its
-        // files, nor while the caller copies them. A folder that moved while the hold was taken
-        // is not this key's block any more.
-        let hold = match take_use(&dir, false) {
-            Ok(file) => Hold(file.map(Arc::new)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound && dir.is_dir() => {
-                return Ok(None);
-            }
-            Err(_) => Hold(None),
-        };
         // The record stays open until the check below, so its inode can't be reused meanwhile.
-        let (bytes, id, _held) = match read_with_id(&json) {
+        let (bytes, id, held) = match read_with_id(&json) {
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // No folder: no block. A folder with no record is damaged, unless a block was
@@ -422,6 +413,15 @@ impl Store {
             }
             Err(err) => return Err(at(&json)(err)),
         };
+        // B-245: the hold, on the record itself, so that nothing evicts the block between its
+        // record and its files, nor while the caller copies them. A lookup that met an eviction
+        // waits for it, and then the folder has moved: no block.
+        let locked = held.lock_shared().is_ok();
+        if locked && !fs::metadata(&json).is_ok_and(|meta| file_id(&meta) == id) {
+            return Ok(None);
+        }
+        let held = Arc::new(held);
+        let hold = Hold(locked.then(|| Arc::clone(&held)));
         let record = serde_json::from_slice::<Record>(&bytes)
             .ok()
             .filter(|record| record.schema == BLOCK_SCHEMA && record.key == *key);
@@ -1078,7 +1078,7 @@ impl Store {
     }
 
     /// Evicts the block in `dir` unless `keep` says to keep it by its last use (B-14, B-245):
-    /// under its `use.lock`, taken alone and without waiting, so a block someone holds
+    /// under the lock of its record, taken alone and without waiting, so a block someone holds
     /// ([`Hold`]) stays; then a rename into `trash/` and a delete there. A use dated meanwhile
     /// by someone who held nothing (a publish that found the block there) brings it back, unless
     /// another copy took its place.
@@ -1087,12 +1087,16 @@ impl Store {
         dir: &Path,
         keep: impl Fn(Option<SystemTime>) -> bool,
     ) -> io::Result<Evicted> {
-        let lock = match take_use(dir, true) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => return Ok(Evicted::Held),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Evicted::Missing),
-            // A lock that can't be taken here is one no reader holds either: as before, by the
-            // last use alone.
+        let lock = match lock_alone(dir) {
+            Ok(Alone::Taken(lock)) => Some(lock),
+            Ok(Alone::Held) => return Ok(Evicted::Held),
+            // Another block took the folder's place since it was listed: left to the next pass.
+            Ok(Alone::Moved) => return Ok(Evicted::Kept),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !dir.exists() => {
+                return Ok(Evicted::Missing);
+            }
+            // A folder with no record no reader can hold, and a lock that can't be taken here is
+            // one no reader holds either: as before, by the last use alone.
             Err(_) => None,
         };
         if keep(last_use_in(dir)?) {
@@ -1578,31 +1582,31 @@ fn lock_block(dir: &Path) -> io::Result<File> {
     Err(gave_up())
 }
 
-/// Takes the `use.lock` of the block folder `dir` (B-245): shared for a reader, which waits for
-/// an eviction under way; alone for an eviction, which doesn't wait and gets `None` while anyone
-/// holds it. The lock file lives in the folder, so a block moved meanwhile takes its lock along:
-/// after taking it, the lock must still be the folder's, else the answer is `NotFound`, as it is
-/// for a folder that isn't there.
-fn take_use(dir: &Path, alone: bool) -> io::Result<Option<File>> {
-    let path = dir.join(USE_LOCK);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)?;
-    if alone {
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(fs::TryLockError::Error(err)) => return Err(err),
-        }
-    } else {
-        file.lock_shared()?;
+/// What [`lock_alone`] found.
+enum Alone {
+    /// The lock, which nobody else holds.
+    Taken(File),
+    /// A reader holds the block ([`Hold`]).
+    Held,
+    /// Another block took the folder's place while the lock was taken.
+    Moved,
+}
+
+/// Takes the lock of the block folder `dir`'s record alone and without waiting, for an eviction
+/// (B-245). The record moves with its folder, so after taking it the record must still be the
+/// folder's. Opened to read: the record is read-only, and the lock asks for nothing more.
+fn lock_alone(dir: &Path) -> io::Result<Alone> {
+    let path = dir.join(BLOCK_JSON);
+    let file = File::open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(Alone::Held),
+        Err(fs::TryLockError::Error(err)) => return Err(err),
     }
-    let held = file.metadata()?;
+    let held = file_id(&file.metadata()?);
     match fs::metadata(&path) {
-        Ok(there) if file_id(&there) == file_id(&held) => Ok(Some(file)),
-        _ => Err(io::Error::new(io::ErrorKind::NotFound, "the block moved")),
+        Ok(there) if file_id(&there) == held => Ok(Alone::Taken(file)),
+        _ => Ok(Alone::Moved),
     }
 }
 
@@ -2499,6 +2503,43 @@ mod tests {
             }
         });
         assert!(w.store.block(&key(1)).unwrap().is_some());
+    }
+
+    // covers: B-245, B-14
+    #[test]
+    fn a_reader_holds_a_block_without_adding_a_file_to_its_folder() {
+        // A reader that created a file in the block's folder could create it in a folder a
+        // discard had just moved into `trash/` (the reader found the folder by its path before
+        // the rename), after the delete listed it and before it removed the folder itself: the
+        // delete fails, "directory not empty", and the block stays in `trash/` for a day. That
+        // is what `readers_racing_a_mover_see_a_complete_block_or_none` met once under load.
+        // A reader holds the record it opens, and writes nothing.
+        use std::os::unix::fs::PermissionsExt;
+        let w = world();
+        let files = [w.file("lib.rlib", b"abc")];
+        w.store
+            .publish(&key(1), &description("r"), &files, day(1))
+            .unwrap();
+        let dir = w.store.block_dir(&key(1));
+        let names = |dir: &Path| {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names(&dir);
+        // A folder nobody may write to: the hold can't come from a file made there.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let block = w.store.block(&key(1)).unwrap().unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(block.hold().is_held());
+        assert_eq!(names(&dir), before);
+        // And it holds: neither the sweep nor a trim moves it until it is let go.
+        assert_eq!(w.store.evict_if(&dir, |_| false).unwrap(), Evicted::Held);
+        drop(block);
+        assert_eq!(w.store.evict_if(&dir, |_| false).unwrap(), Evicted::Gone);
     }
 
     // covers: B-19

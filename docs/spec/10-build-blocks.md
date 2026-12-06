@@ -963,11 +963,13 @@ before the floor stops new blocks:
   shortfall in apparent size and measures the volume as it goes: a block whose files are clones of
   outputs a target folder still holds gives nothing back until those go.
 - *Holding.* A reader of a block (a reuse, an audit, a pack, a second opinion: whoever looks it
-  up) holds it, from before its record is read until it lets the block go: a shared lock on
-  `use.lock` in the block's folder. An eviction, B-14's or the trim's, takes that lock alone,
-  without waiting, before it moves the block, and passes over one that is held; so a block never
-  vanishes under its reader, and a lookup that waited for an eviction finds no block and
-  compiles. Where the lock can't be taken (a store this user can't write, a file system without
+  up) holds it, from before its files are checked until it lets the block go: a shared lock on
+  its record, `block.json`, which the lookup opens anyway. A reader writes nothing into a block's
+  folder: a file it made there could land in a folder a discard had just moved into `trash/`
+  (found by its path before the rename) and make the delete fail. An eviction, B-14's or the
+  trim's, takes that lock alone, without waiting, before it moves the block, and passes over one
+  that is held; so a block never vanishes under its reader, and a lookup that waited for an
+  eviction finds no block and compiles. Where the lock can't be taken (a file system without
   locks) the block is as safe as its last use makes it.
 - *When.* A trim is due 10 minutes after the last one began, or one minute after it while free
   space is under twice the floor; it runs after every run, beside B-14's sweep, and before a block
