@@ -1291,8 +1291,11 @@ fn read_env(
         let linker_only = class == Class::Library && LINKER_ONLY.contains(&name.as_str());
         // A linked output: every variable the linker reads from its own environment.
         let linker = class != Class::Library && linker_reads(name);
-        // B-161: under clippy's driver, every variable clippy reads by its own prefix.
-        let clippy = driver && (name.starts_with("CLIPPY_") || name.starts_with("__CLIPPY_"));
+        // B-161: under clippy's driver, every variable clippy reads by its own prefix, but the
+        // terminal's width, which only lays out an error's text (ADR 0207).
+        let clippy = driver
+            && (name.starts_with("CLIPPY_") || name.starts_with("__CLIPPY_"))
+            && name != crate::known::CLIPPY_TERMINAL_WIDTH;
         if (cargo_keyed(name) || OTHER_KEYED.contains(&name.as_str()) || linker || clippy)
             && !linker_only
         {
@@ -1951,6 +1954,7 @@ pub(crate) mod tests {
         let env = Env::from_vars([
             ("CLIPPY_DISABLE_DOCS_LINKS", "1"),
             ("__CLIPPY_INTERNAL_TESTS", "1"),
+            ("CLIPPY_TERMINAL_WIDTH", "120"),
         ]);
         let inv = handled(&check(), &env);
         assert_eq!(inv.driver(), None);
@@ -1965,6 +1969,19 @@ pub(crate) mod tests {
         assert_eq!(inv.rustc(), RUSTC);
         assert!(inv.key_env().contains_key("CLIPPY_DISABLE_DOCS_LINKS"));
         assert!(inv.key_env().contains_key("__CLIPPY_INTERNAL_TESTS"));
+        // ADR 0207: the width of a terminal on `cargo clippy`'s standard streams is no input; a
+        // shell with a terminal and one without key a member's check alike.
+        assert!(!inv.key_env().contains_key("CLIPPY_TERMINAL_WIDTH"));
+        let no_terminal = Env::from_vars([
+            ("CLIPPY_DISABLE_DOCS_LINKS", "1"),
+            ("__CLIPPY_INTERNAL_TESTS", "1"),
+            ("CLIPPY_TERMINAL_WIDTH", "0"),
+        ]);
+        assert_eq!(
+            handled(&clippy, &no_terminal).key_env(),
+            inv.key_env(),
+            "keyed alike with and without a terminal"
+        );
         // The driver starts the compile, rustc's path its first argument, as cargo started it.
         let (program, args) = inv.launch(vec![OsString::from("-x")]);
         assert_eq!(program, OsString::from("/t/bin/clippy-driver"));
