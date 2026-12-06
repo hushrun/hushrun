@@ -64,9 +64,10 @@ pub enum Request {
     /// decision (`open` said the org doesn't share, or refused the caller).
     Sharing,
     /// ADR 0206: the baked store the run reads, as its relay decides it off COMMAND's path on
-    /// the backend's answers: asked by a reader that needs the store, once per process, and
-    /// answered once decided, with heartbeats until then. Answered [`Answer::Lower`].
-    Lower,
+    /// the backend's answers, for the check `run` (`session::Underneath::AskRelay`): asked by a
+    /// reader that needs the store, once per process, and answered once decided, with heartbeats
+    /// until then; another check's question is answered no store. Answered [`Answer::Lower`].
+    Lower { run: hushrun_core::blocks::Hex32 },
     /// A compile of this run built and stored `key`: the relay decides whether it goes up, and
     /// in shared `observe` compares it with the shared store's copy.
     Built {

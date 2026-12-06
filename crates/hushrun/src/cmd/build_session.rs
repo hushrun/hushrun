@@ -349,7 +349,6 @@ pub(crate) fn lower_state(
     session: &Path,
 ) -> (hushrun_build::baked::State, Option<String>) {
     use hushrun_build::baked;
-    use hushrun_build::model::Kind;
     let named = baked::named(env);
     let Some(named_folder) = named.as_deref() else {
         return (baked::State::Absent, None);
@@ -358,6 +357,34 @@ pub(crate) fn lower_state(
         Ok(signed) => (signed, None),
         Err(why) => (None, Some(why)),
     };
+    let state = lower_state_signed(
+        env,
+        may_write_trusted,
+        upper,
+        folder,
+        repository,
+        go,
+        server,
+        signed.as_ref(),
+    );
+    (state, unsigned)
+}
+
+/// [`lower_state`], with the signature already checked: `signed` when it is evidence.
+#[allow(clippy::too_many_arguments)]
+fn lower_state_signed(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    may_write_trusted: bool,
+    upper: &Path,
+    folder: Option<&Path>,
+    repository: Option<&str>,
+    go: Option<&str>,
+    server: hushrun_build::baked::Asked<'_>,
+    signed: Option<&hushrun_build::baked::Signed>,
+) -> hushrun_build::baked::State {
+    use hushrun_build::baked;
+    use hushrun_build::model::Kind;
+    let named = baked::named(env);
     // B-63: the compiler's own target (a GNU and a musl hushrun read one store), else hushrun's.
     let target = folder
         .and_then(|folder| compiler_host(folder, env))
@@ -368,21 +395,20 @@ pub(crate) fn lower_state(
     }
     // B-76: the folders this run's compiles are keyed by, which a store's bound blocks need.
     let paths = folder.and_then(|folder| baked::BakedPaths::of(env, &checkout_of(folder, env)));
-    let state = baked::state(
+    baked::state(
         named.as_deref(),
         &baked::Here {
             repository,
             platforms: &platforms,
             untrusted_ok: baked::accepts_untrusted(env, may_write_trusted),
             server,
-            signed: signed.as_ref(),
+            signed,
             upper,
             paths: paths.as_ref(),
             // B-65: at `/hushrun` because no variable named a store.
             default: env(baked::LOWER).is_none(),
         },
-    );
-    (state, unsigned)
+    )
 }
 
 /// B-67: the signature beside the baked store in `folder`, verified against `signers`, as the
@@ -461,11 +487,35 @@ fn give_lower(
     signers: &hushrun_core::policy::BakedTrust,
     go: Option<&str>,
 ) {
-    let env = |name: &str| hushrun_ci::var_os(name);
-    let Some(named) = hushrun_build::baked::named(&env) else {
+    give_lower_with(
+        session,
+        repository,
+        folder,
+        signers,
+        go,
+        std::sync::Arc::new(|name: &str| hushrun_ci::var_os(name)),
+        crate::cmd::build_relay::Relay::running(),
+    );
+}
+
+/// The process's variables, as the baked store's decision reads them, on whatever thread.
+type Vars = std::sync::Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
+
+/// [`give_lower`], with the run's variables `env` and the process's relay `running`.
+fn give_lower_with(
+    session: &mut Session,
+    repository: Option<&str>,
+    folder: Option<&Path>,
+    signers: &hushrun_core::policy::BakedTrust,
+    go: Option<&str>,
+    env: Vars,
+    running: Option<std::sync::Arc<crate::cmd::build_relay::Relay>>,
+) {
+    let Some(named) = hushrun_build::baked::named(&*env) else {
         return;
     };
     let decision = LowerDecision {
+        env,
         named,
         in_ci: crate::gitlab_job::in_ci(&Env::from_process()),
         store: session.current().store.clone(),
@@ -475,16 +525,11 @@ fn give_lower(
         go: go.map(str::to_string),
         signers: signers.clone(),
     };
-    let relay = session
-        .current()
-        .share
-        .relay()
-        .cloned()
-        .zip(crate::cmd::build_relay::Relay::running());
+    let relay = session.current().share.relay().cloned().zip(running);
     let Some((share, relay)) = relay else {
-        let (state, lines) = decision.decide(None);
-        for line in lines {
-            session.add_line(line);
+        let (state, unsigned) = decision.decide_here();
+        if let Some(why) = unsigned {
+            session.add_line(unsigned_line(&why));
         }
         if let Err(err) = session.set_lower(&state) {
             session.add_line(format!(
@@ -493,31 +538,47 @@ fn give_lower(
         }
         return;
     };
-    if let Err(err) = session.lower_from_relay() {
+    // B-67: the signature is checked here, offline, before COMMAND: its hint files go in the
+    // session's folder while the run owns it, and why it isn't evidence is said in every run.
+    let signed = match signed_evidence(
+        &*decision.env,
+        &decision.named,
+        &decision.signers,
+        &decision.session_folder,
+    ) {
+        Ok(signed) => signed,
+        Err(why) => {
+            session.add_line(unsigned_line(&why));
+            None
+        }
+    };
+    let run = match relay.decide_lower(move |relay| decision.decide_with(&share, relay, signed)) {
+        Ok(run) => run,
+        Err(why) => {
+            session.add_line(format!(
+                "build: the baked store isn't read in this run: {why}"
+            ));
+            return;
+        }
+    };
+    if let Err(err) = session.lower_from_relay(run) {
+        relay.cancel_lower(run);
         session.add_line(format!(
             "build: the baked store isn't read in this run: {err}"
         ));
-        return;
     }
-    relay.decide_lower(move |relay| {
-        let (state, mut lines) = decision.decide(Some((&share, relay)));
-        lines.extend(state.lines());
-        let reading = match hushrun_build::session::settle_lower(&decision.session_folder, &state) {
-            Ok(reading) => reading,
-            Err(err) => {
-                lines.push(format!(
-                    "build: the baked store isn't read in this run: {err}"
-                ));
-                None
-            }
-        };
-        (reading, lines)
-    });
+}
+
+/// B-67: the line that says why the baked store's signature isn't evidence.
+fn unsigned_line(why: &str) -> String {
+    format!("build: the baked store's signature isn't evidence here: {why}")
 }
 
 /// B-63, B-64: what decides the baked store a run reads, gathered before COMMAND starts, so that
 /// the decision can be made off its path (ADR 0206).
 struct LowerDecision {
+    /// The run's variables.
+    env: Vars,
     /// The store `HUSHRUN_BUILD_LOWER` names.
     named: PathBuf,
     in_ci: bool,
@@ -532,34 +593,59 @@ struct LowerDecision {
 }
 
 impl LowerDecision {
-    /// The store's state, and the lines said before its own. With the run's relay (`relay`,
-    /// with the session's share), when it talks to the backend the store was baked from, for its
-    /// repository, the relay first checks it (until its requests are answered, ADR 0144): what
-    /// the backend vouches for in the trusted scope, for the very bytes of `baked.json` read
-    /// here, is the run's evidence, and a newer manifest of one of its checks marks it replaced
-    /// before anything is reused.
-    fn decide(
+    /// The store's state where the run has no relay: no backend to ask, so a signature is all it
+    /// can know; with why a signature there isn't evidence, when it isn't.
+    fn decide_here(&self) -> (hushrun_build::baked::State, Option<String>) {
+        let env = |name: &str| (self.env)(name);
+        let accepting = env(hushrun_build::baked::LOWER_UNTRUSTED).is_some_and(|v| v == "1");
+        let may_write_trusted = !accepting || hushrun_build::baked::authority(self.in_ci, None);
+        lower_state(
+            &env,
+            may_write_trusted,
+            &self.store,
+            self.folder.as_deref(),
+            self.repository.as_deref(),
+            self.go.as_deref(),
+            hushrun_build::baked::Asked::NoBackend,
+            &self.signers,
+            &self.session_folder,
+        )
+    }
+
+    /// ADR 0206: the store's state with the run's relay (`relay`, with the session's share
+    /// `share`), off COMMAND's path, given the signature checked before it (`signed`). When the
+    /// relay talks to the backend the store was baked from, for its repository, it checks it
+    /// (until its requests are answered, ADR 0144): what the backend vouches for in the trusted
+    /// scope, for the very bytes of `baked.json` read here, is the run's evidence, and a newer
+    /// manifest of one of its checks makes it replaced. It changes nothing of the run: its index
+    /// is settled in a folder of its own, and the replaced mark, the lookups' effects and the
+    /// lines wait for [`crate::cmd::build_relay::Relay::decide_lower`]'s publication.
+    fn decide_with(
         &self,
-        relay: Option<(
-            &hushrun_build::session::Share,
-            &std::sync::Arc<crate::cmd::build_relay::Relay>,
-        )>,
-    ) -> (hushrun_build::baked::State, Vec<String>) {
+        share: &hushrun_build::session::Share,
+        relay: &std::sync::Arc<crate::cmd::build_relay::Relay>,
+        signed: Option<hushrun_build::baked::Signed>,
+    ) -> crate::cmd::build_relay::LowerDecided {
         use hushrun_build::baked;
-        let env = |name: &str| hushrun_ci::var_os(name);
+        let env = |name: &str| (self.env)(name);
+        let mut decided = crate::cmd::build_relay::LowerDecided {
+            folder: self.session_folder.clone(),
+            ..Default::default()
+        };
         let mut vouched = None;
-        if let Some((share, relay)) = relay
-            && let Ok((baked, contents)) = baked::Baked::read_bytes(&self.named)
-        {
+        let mut newer = None;
+        if let Ok((stored, contents)) = baked::Baked::read_bytes(&self.named) {
             let server = baked::Server {
                 host: share.by.host.clone(),
                 org: share.by.org.clone(),
                 repository: share.repository.clone(),
                 scope: String::new(),
             };
-            if baked::server_verifies(&baked, &server)
-                && let Some(checked) = relay.check_baked(&baked)
+            if baked::server_verifies(&stored, &server)
+                && let Some(checked) = relay.check_baked(&stored)
             {
+                decided.lookups = checked.lookups;
+                newer = checked.newer.map(|newer| (stored.manifest, newer));
                 vouched = Some(baked::Vouched {
                     server: baked::Server {
                         scope: checked.scope,
@@ -573,29 +659,46 @@ impl LowerDecision {
         // B-63: whether this run may read a store nothing verifies is decided on its authority,
         // asked only of a run that would: what its server lets it write.
         let accepting = env(baked::LOWER_UNTRUSTED).is_some_and(|v| v == "1");
-        let may_write_trusted = !accepting
-            || baked::authority(self.in_ci, relay.map(|(_, relay)| relay.writes_trusted()));
-        let (state, unsigned) = lower_state(
+        let may_write_trusted =
+            !accepting || baked::authority(self.in_ci, Some(relay.writes_trusted()));
+        let state = lower_state_signed(
             &env,
             may_write_trusted,
             &self.store,
             self.folder.as_deref(),
             self.repository.as_deref(),
             self.go.as_deref(),
-            match (&vouched, relay) {
-                (Some(vouched), _) => baked::Asked::Answered(vouched),
-                (None, Some(_)) => baked::Asked::NoAnswer,
-                // B-63: no backend to ask: a signature is all the run can know.
-                (None, None) => baked::Asked::NoBackend,
+            match &vouched {
+                Some(vouched) => baked::Asked::Answered(vouched),
+                None => baked::Asked::NoAnswer,
             },
-            &self.signers,
-            &self.session_folder,
+            signed.as_ref(),
         );
-        let lines = unsigned
-            .map(|why| format!("build: the baked store's signature isn't evidence here: {why}"))
-            .into_iter()
-            .collect();
-        (state, lines)
+        // B-63: a newer manifest at its source: replaced, as the mark the publication writes
+        // will say to every later run.
+        let state = match state {
+            baked::State::Current(lower) if newer.is_some() => baked::State::Replaced(lower),
+            other => other,
+        };
+        decided.replaced = newer;
+        decided.lines = state.lines();
+        let settled = crate::cmd::build_relay::baked::Scratch::new(
+            &hushrun_build::store::Store::new(&self.store),
+        )
+        .and_then(|scratch| {
+            let reading = hushrun_build::session::settle_lower(scratch.path(), &state)?;
+            Ok((scratch, reading))
+        });
+        match settled {
+            Ok((scratch, reading)) => {
+                decided.scratch = Some(scratch);
+                decided.reading = reading;
+            }
+            Err(err) => decided.lines.push(format!(
+                "build: the baked store isn't read in this run: {err}"
+            )),
+        }
+        decided
     }
 }
 
@@ -1899,6 +2002,158 @@ mod tests {
         assert!(rustup_has_sources(&none));
         std::fs::create_dir_all(home.join("toolchains/nightly-x/lib/rustlib/src/rust")).unwrap();
         assert!(rustup_has_sources(&env));
+    }
+
+    /// A sandbox's run, sharing through a relay against `fake`, whose `open` takes `slow`, with
+    /// a baked store of no blocks from that backend at `root/baked`, for this machine's platform,
+    /// whose check the backend names a newer manifest of. Its session, relay and store.
+    fn late_decision_run(
+        fake: &hushrun_testkit::fake_build::FakeBuild,
+        root: &Path,
+        slow: Duration,
+    ) -> (
+        Session,
+        std::sync::Arc<crate::cmd::build_relay::Relay>,
+        PathBuf,
+    ) {
+        use hushrun_build::baked::{self, Baked, BakedCheck, Part, Source, Trust};
+        use hushrun_core::blocks::{Hex32, Pair};
+        fake.set_scopes(
+            Some("protected/github.com/acme/shop"),
+            &["protected/github.com/acme/shop"],
+        );
+        fake.set_check_manifest(Hex32([3; 32]), vec![Pair(Hex32([1; 32]), Hex32([2; 32]))]);
+        fake.delay(hushrun_testkit::fake_build::route::OPEN, slow);
+        let settings = root.join("build.json");
+        settings::update(&settings, |s| s.mode = Mode::On).unwrap();
+        let exe = root.join("hushrun");
+        std::fs::write(&exe, b"binary").unwrap();
+        let none = |_: &str| None;
+        let mut session = begin_with(&here(root, &settings, &none), Ok(exe), None).unwrap();
+        let access = crate::results::BuildAccess {
+            base: fake.url(),
+            host: fake.origin(),
+            org: "acme".into(),
+            credential: Some(crate::results::BuildCredential::Token(
+                hushrun_testkit::fake_build::FakeBuild::TOKEN.into(),
+            )),
+            agent: false,
+            machine: None,
+            shares: true,
+            answered: true,
+        };
+        let relay = std::sync::Arc::new(
+            crate::cmd::build_relay::Relay::start(crate::cmd::build_relay::Config {
+                store: hushrun_build::store::Store::new(&session.current().store),
+                access,
+                repository: Some("github.com/acme/shop".into()),
+                commit: None,
+                platform: platform(),
+                compiler: None,
+                caller: Caller::Person { signed_in: true },
+                local: Mode::On,
+                own: Mode::On,
+                min_free_gb: 0,
+                keep_days: 15,
+                tuning: crate::cmd::build_relay::Tuning::default(),
+                saved: None,
+                open_decides: false,
+            })
+            .unwrap(),
+        );
+        let folder = session.current().folder.clone();
+        let share = relay
+            .begin_check(&folder, Some(Hex32([3; 32])), None, &|_| None)
+            .unwrap();
+        session.set_share(share).unwrap();
+        let checks = vec![BakedCheck {
+            check: Some(Hex32([3; 32])),
+            parts: vec![Part {
+                kind: "rustc/1".into(),
+                platform: platform(),
+                manifest: Hex32([5; 32]),
+            }],
+        }];
+        let stored = Baked {
+            schema: baked::SCHEMA.into(),
+            trust: Trust::Trusted,
+            manifest: baked::store_manifest(&checks),
+            source: Source::Backend {
+                host: fake.origin(),
+                org: "acme".into(),
+            },
+            repository: Some("github.com/acme/shop".into()),
+            platform: baked::platform_of(&platform()),
+            checks,
+            toolchains: Vec::new(),
+            packs: Vec::new(),
+            baked_ms: 0,
+            paths: None,
+        };
+        let lower = root.join("baked");
+        crate::cmd::build_relay::baked::write_whole(&lower, |_| Ok(stored)).unwrap();
+        (session, relay, lower)
+    }
+
+    /// The run's variables: the baked store at `lower`, and nothing else.
+    fn lower_vars(lower: &Path) -> Vars {
+        let named = lower.as_os_str().to_os_string();
+        std::sync::Arc::new(move |name: &str| {
+            (name == hushrun_build::baked::LOWER).then(|| named.clone())
+        })
+    }
+
+    /// Waits until one of `relay`'s baked store decisions ended after `before` did, at most 30
+    /// seconds.
+    fn decision_ended(relay: &crate::cmd::build_relay::Relay, before: usize) {
+        use std::sync::atomic::Ordering;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while relay.decisions_ended.load(Ordering::SeqCst) <= before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the decision never ended"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // covers: B-63
+    #[test]
+    fn a_baked_stores_decision_that_ends_after_its_check_writes_nothing_and_says_nothing() {
+        // ADR 0206: COMMAND compiled nothing and the run ended while the relay was still asking
+        // the backend about the baked store. What the decision finds then is no one's: it puts
+        // no file in the session's folder (which the run's end removed), marks nothing replaced
+        // in the store, and says nothing.
+        use std::sync::atomic::Ordering;
+        let fake = hushrun_testkit::fake_build::FakeBuild::start();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (mut session, relay, lower) =
+            late_decision_run(&fake, &root, Duration::from_millis(500));
+        let before = relay.decisions_ended.load(Ordering::SeqCst);
+        give_lower_with(
+            &mut session,
+            Some("github.com/acme/shop"),
+            None,
+            &hushrun_core::policy::BakedTrust::default(),
+            None,
+            lower_vars(&lower),
+            Some(relay.clone()),
+        );
+        // COMMAND ended at once: the check ends, then the session, whose folder goes.
+        let store = session.current().store.clone();
+        let folder = session.current().folder.clone();
+        relay.end_check(&[]);
+        let _ = session.finish(SystemTime::now());
+        assert!(!folder.exists());
+        decision_ended(&relay, before);
+        let manifest = hushrun_build::baked::Baked::read(&lower).unwrap().manifest;
+        assert!(!folder.exists(), "the session's folder came back");
+        assert!(
+            !hushrun_build::baked::is_replaced(&store, &manifest),
+            "a decision nobody read marked the store replaced"
+        );
+        assert_eq!(relay.take_lines(), Vec::<String>::new());
     }
 
     fn lost() -> std::io::Result<PathBuf> {

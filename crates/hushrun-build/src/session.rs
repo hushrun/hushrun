@@ -279,10 +279,10 @@ pub enum Underneath {
     /// Decided as the run began, without the network (no relay to ask): read so.
     Reads(Box<Reading>),
     /// The run's relay decides it on the backend's answers (`open`, the lookups of the store's
-    /// rows), off COMMAND's path: a reader's first need of the store asks the relay
-    /// ([`crate::relay::Request::Lower`]) and waits for its answer there, so a command that
-    /// compiles nothing never waits for the network.
-    AskRelay,
+    /// rows), off COMMAND's path, for its check `run`: a reader's first need of the store asks
+    /// the relay ([`crate::relay::Request::Lower`]) through the reader's own client, and waits
+    /// for its answer there, so a command that compiles nothing never waits for the network.
+    AskRelay { run: hushrun_core::blocks::Hex32 },
 }
 
 impl Underneath {
@@ -378,24 +378,24 @@ impl Current {
 
     /// B-63, B-64: how this run reads its baked store, the one place its readers settle it: as
     /// decided when the run began, or, where the run's relay decides it (ADR 0206), the relay's
-    /// answer, asked once by this process when a reader first needs it, and waited for there for
-    /// as long as the relay works on it (its heartbeats, ADR 0144). A relay that can't be asked,
-    /// or answers anything else, is no reading: the store isn't read, and nothing is reused from
-    /// it unvouched.
-    fn reading(&self) -> Option<&Reading> {
+    /// answer, asked once by this process when a reader first needs it, through `ask`, the
+    /// reader's own client of the relay (with its wait and its mark of a relay that failed), and
+    /// waited for there for as long as the relay works on it (its heartbeats, ADR 0144). A relay
+    /// that can't be asked, or answers anything else, is no reading: the store isn't read, and
+    /// nothing is reused from it unvouched.
+    fn reading(
+        &self,
+        ask: &mut dyn FnMut(&Path, &crate::relay::Request) -> Option<crate::relay::Answer>,
+    ) -> Option<&Reading> {
         match &self.lower {
             Underneath::None => None,
             Underneath::Reads(reading) => Some(reading.as_ref()),
-            Underneath::AskRelay => self
+            Underneath::AskRelay { run } => self
                 .asked
                 .0
                 .get_or_init(|| {
                     let share = self.share.relay()?;
-                    match crate::relay::ask(
-                        &share.socket,
-                        &crate::relay::Request::Lower,
-                        crate::relay::WAIT,
-                    ) {
+                    match ask(&share.socket, &crate::relay::Request::Lower { run: *run }) {
                         Some(crate::relay::Answer::Lower { reading }) => reading.map(|r| *r),
                         _ => None,
                     }
@@ -408,8 +408,12 @@ impl Current {
     /// in for blocks of `kind`, after this machine's own store and before a relay: a current one
     /// always; a replaced one only where a block from it could be reused (the run shares or
     /// would, B-34), since elsewhere opening it would only be undone.
-    pub fn lower_for(&self, kind: crate::model::Kind) -> Option<&crate::baked::Lower> {
-        match self.reading() {
+    pub fn lower_for(
+        &self,
+        kind: crate::model::Kind,
+        ask: &mut dyn FnMut(&Path, &crate::relay::Request) -> Option<crate::relay::Answer>,
+    ) -> Option<&crate::baked::Lower> {
+        match self.reading(ask) {
             Some(Reading::Current(lower)) if lower.reads(kind) => Some(lower),
             Some(Reading::Replaced(lower)) if self.shares() && lower.reads(kind) => Some(lower),
             _ => None,
@@ -427,7 +431,11 @@ impl Current {
     /// ([`crate::audit::Reuse::FirstVerified`]). A block from a store the person accepted
     /// unverified, or signed where the backend didn't answer or isn't its source, keeps the one in
     /// ten; every other reuse is one in fifty.
-    pub fn reuse_pick(&self, origin: Option<&crate::origin::Origin>) -> crate::audit::Reuse {
+    pub fn reuse_pick(
+        &self,
+        origin: Option<&crate::origin::Origin>,
+        ask: &mut dyn FnMut(&Path, &crate::relay::Request) -> Option<crate::relay::Answer>,
+    ) -> crate::audit::Reuse {
         let Some(origin) = origin else {
             return crate::audit::Reuse::Any;
         };
@@ -438,7 +446,7 @@ impl Current {
         // this run's (`Evidence::current`). Only a block opened from a baked store asks how the
         // run reads it (ADR 0206).
         let verified = origin.baked.is_some()
-            && self.reading().is_some_and(|reading| {
+            && self.reading(ask).is_some_and(|reading| {
                 let lower = reading.lower();
                 matches!(reading, Reading::Current(_))
                     && lower.evidence.current()
@@ -458,9 +466,10 @@ impl Current {
     pub fn audits_reuse(
         &self,
         origin: Option<&crate::origin::Origin>,
+        ask: &mut dyn FnMut(&Path, &crate::relay::Request) -> Option<crate::relay::Answer>,
         sample: impl FnOnce(crate::audit::Reuse) -> bool,
     ) -> bool {
-        let reuse = self.reuse_pick(origin);
+        let reuse = self.reuse_pick(origin, ask);
         self.audit
             .picks(|| reuse != crate::audit::Reuse::FirstVerified && sample(reuse))
     }
@@ -481,7 +490,7 @@ impl Current {
     ) -> bool {
         // Only a block opened from a baked store asks how the run reads it (ADR 0206).
         if let Some(origin) = origin.filter(|origin| origin.baked.is_some())
-            && let Some(Reading::Current(lower)) = self.reading()
+            && let Some(Reading::Current(lower)) = self.reading(ask)
             && lower.evidence.reuses_unasked()
             && origin.baked_in(&lower.contents)
         {
@@ -1840,6 +1849,23 @@ pub fn settle_lower(
     Ok(reading)
 }
 
+/// ADR 0206: a reading settled elsewhere (its index written in a folder of its own), put in the
+/// session's folder `folder`: its index moved there by a rename, which creates nothing, so a
+/// session folder the run's end removed stays removed and the reading is an error. The one place
+/// a decision made off COMMAND's path touches the session's folder.
+pub fn publish_lower(reading: Option<Reading>, folder: &Path) -> std::io::Result<Option<Reading>> {
+    let Some(mut reading) = reading else {
+        return Ok(None);
+    };
+    let lower = reading.lower_mut();
+    if let Some(index) = lower.index.take() {
+        let there = folder.join(crate::baked::INDEX);
+        std::fs::rename(&index, &there)?;
+        lower.index = Some(there);
+    }
+    Ok(Some(reading))
+}
+
 /// Writes `session.json` whole: a temporary file in the session's folder, then a rename, so a
 /// wrapper never reads half of it.
 fn write_current(current: &Current) -> std::io::Result<()> {
@@ -1884,10 +1910,10 @@ impl Session {
     }
 
     /// ADR 0206: records in `session.json`, before COMMAND starts, that the run's relay decides
-    /// the baked store the run reads, off COMMAND's path, and that a reader asks it when it
-    /// first needs the store ([`Underneath::AskRelay`]).
-    pub fn lower_from_relay(&mut self) -> std::io::Result<()> {
-        self.current.lower = Underneath::AskRelay;
+    /// the baked store the run reads for its check `run`, off COMMAND's path, and that a reader
+    /// asks it when it first needs the store ([`Underneath::AskRelay`]).
+    pub fn lower_from_relay(&mut self, run: hushrun_core::blocks::Hex32) -> std::io::Result<()> {
+        self.current.lower = Underneath::AskRelay { run };
         write_current(&self.current)
     }
 
@@ -2471,6 +2497,22 @@ fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// A reader's client of a relay that never answers: what a session that decided its baked
+    /// store as it began never asks.
+    fn no_relay(_: &Path, _: &crate::relay::Request) -> Option<crate::relay::Answer> {
+        None
+    }
+
+    impl Current {
+        /// [`Current::reuse_pick`], with [`no_relay`].
+        fn reuse_pick_no_relay(
+            &self,
+            origin: Option<&crate::origin::Origin>,
+        ) -> crate::audit::Reuse {
+            self.reuse_pick(origin, &mut no_relay)
+        }
+    }
+
     use super::*;
 
     // covers: B-83, B-177, B-210
@@ -3229,6 +3271,55 @@ mod tests {
         assert!(!has(3));
     }
 
+    // covers: B-60, B-63
+    #[test]
+    fn a_relay_that_cant_be_asked_for_the_baked_store_reads_none_and_is_marked_down() {
+        // ADR 0206: the launcher asks the relay for the baked store through the run's one mark
+        // of a relay that failed, as it asks everything else: a frozen relay costs a build one
+        // wait, and no compile reads the store on its silence.
+        use crate::model::Kind;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("build.json");
+        let exe = dir.path().join("hushrun");
+        std::fs::write(&exe, b"binary").unwrap();
+        let none = |_: &str| None;
+        settings::update(&settings, |s| s.mode = Mode::On).unwrap();
+        let mut session = begin(&start(dir.path(), &settings, &exe, &none)).unwrap();
+        session
+            .set_share(Share {
+                socket: dir.path().join("no-relay.sock"),
+                run: "1-1".into(),
+                by: crate::origin::Identity {
+                    host: "https://api.example.com".into(),
+                    org: "acme".into(),
+                    credential: "c".into(),
+                },
+                repository: String::new(),
+                reads_only: true,
+            })
+            .unwrap();
+        session
+            .lower_from_relay(hushrun_core::blocks::Hex32([4; 32]))
+            .unwrap();
+        let folder = session.env()[1].1.clone();
+        let current = current(&|name| (name == SESSION).then(|| folder.clone())).unwrap();
+        let waits = crate::cc::share::Waits::of(&|_| None);
+        let mut launcher = |_: &Path, request: &crate::relay::Request| {
+            crate::cc::share::ask(
+                &current,
+                request,
+                waits.most,
+                &waits,
+                &mut crate::relay::ask,
+            )
+        };
+        assert!(current.lower_for(Kind::Cc, &mut launcher).is_none());
+        assert!(
+            crate::cc::share::is_down(&current),
+            "no mark of the relay's silence"
+        );
+    }
+
     // covers: B-9, B-21
     // covers: B-63, B-64
     #[test]
@@ -3289,7 +3380,11 @@ mod tests {
 
         // No baked store: a block from one stands as a download no server vouched for, in a run
         // that shares nothing by a decision.
-        assert!(read(&session).lower_for(Kind::Rustc).is_none());
+        assert!(
+            read(&session)
+                .lower_for(Kind::Rustc, &mut no_relay)
+                .is_none()
+        );
         assert!(!read(&session).may_reuse(Some(&from_store), 0, vouch(), &mut ask));
         assert!(read(&session).may_reuse(Some(&built), 0, vouch(), &mut ask));
 
@@ -3299,10 +3394,10 @@ mod tests {
             .set_lower(&State::Current(accepted.clone()))
             .unwrap();
         assert_eq!(
-            bare(read(&session).lower_for(Kind::Rustc)),
+            bare(read(&session).lower_for(Kind::Rustc, &mut no_relay)),
             Some(accepted.clone())
         );
-        assert!(read(&session).lower_for(Kind::Go).is_none());
+        assert!(read(&session).lower_for(Kind::Go, &mut no_relay).is_none());
         assert!(read(&session).may_reuse(Some(&from_store), 0, vouch(), &mut ask));
         assert!(!read(&session).may_reuse(Some(&from_older), 0, vouch(), &mut ask));
 
@@ -3324,11 +3419,15 @@ mod tests {
         session
             .set_lower(&State::Replaced(accepted.clone()))
             .unwrap();
-        assert!(read(&session).lower_for(Kind::Rustc).is_none());
+        assert!(
+            read(&session)
+                .lower_for(Kind::Rustc, &mut no_relay)
+                .is_none()
+        );
         assert!(!read(&session).may_reuse(Some(&from_store), 0, vouch(), &mut ask));
         session.set_unreached().unwrap();
         assert_eq!(
-            bare(read(&session).lower_for(Kind::Rustc)),
+            bare(read(&session).lower_for(Kind::Rustc, &mut no_relay)),
             Some(accepted.clone())
         );
         assert!(read(&session).may_reuse(Some(&from_store), 0, vouch(), &mut ask));
@@ -3392,7 +3491,7 @@ mod tests {
         let from_other = Origin::baked(Hex32([6; 32]), Hex32([1; 32]));
         // No baked store: a block from one is a download, audited one time in ten.
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_store)),
+            read(&session).reuse_pick_no_relay(Some(&from_store)),
             Reuse::FirstDownload
         );
         // Accepted unverified: still.
@@ -3400,7 +3499,7 @@ mod tests {
             .set_lower(&State::Current(lower(Evidence::Accepted)))
             .unwrap();
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_store)),
+            read(&session).reuse_pick_no_relay(Some(&from_store)),
             Reuse::FirstDownload
         );
         // Verified by the server or a signature: never at its first reuse, for that store's
@@ -3413,11 +3512,11 @@ mod tests {
         });
         session.set_lower(&State::Current(lower(server))).unwrap();
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_store)),
+            read(&session).reuse_pick_no_relay(Some(&from_store)),
             Reuse::FirstVerified
         );
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_other)),
+            read(&session).reuse_pick_no_relay(Some(&from_other)),
             Reuse::FirstDownload
         );
         let signed = |current: bool| {
@@ -3433,7 +3532,7 @@ mod tests {
             .set_lower(&State::Current(lower(signed(true))))
             .unwrap();
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_store)),
+            read(&session).reuse_pick_no_relay(Some(&from_store)),
             Reuse::FirstVerified
         );
         // Signed, where a backend didn't answer for it or isn't its source: a withdrawal can't
@@ -3442,14 +3541,14 @@ mod tests {
             .set_lower(&State::Current(lower(signed(false))))
             .unwrap();
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_store)),
+            read(&session).reuse_pick_no_relay(Some(&from_store)),
             Reuse::FirstDownload
         );
         session
             .set_lower(&State::Replaced(lower(signed(true))))
             .unwrap();
         assert_eq!(
-            read(&session).reuse_pick(Some(&from_store)),
+            read(&session).reuse_pick_no_relay(Some(&from_store)),
             Reuse::FirstDownload
         );
         session
@@ -3458,25 +3557,32 @@ mod tests {
         // What the callers decide by: never sampled, whatever the sample would say, unless the
         // run audits every compile.
         let mut current = read(&session);
-        assert!(!current.audits_reuse(Some(&from_store), |_| panic!("sampled")));
-        assert!(current.audits_reuse(Some(&from_other), |r| r == Reuse::FirstDownload));
+        assert!(!current.audits_reuse(Some(&from_store), &mut no_relay, |_| panic!("sampled")));
+        assert!(current.audits_reuse(Some(&from_other), &mut no_relay, |r| r
+            == Reuse::FirstDownload));
         current.audit = crate::audit::Audit::Every;
-        assert!(current.audits_reuse(Some(&from_store), |_| false));
+        assert!(current.audits_reuse(Some(&from_store), &mut no_relay, |_| false));
         current.audit = crate::audit::Audit::Never;
-        assert!(!current.audits_reuse(Some(&from_other), |_| true));
+        assert!(!current.audits_reuse(Some(&from_other), &mut no_relay, |_| true));
         // A block built here, reused here already (a verified one's second reuse among them),
         // or with no record, is audited as any reuse is.
         assert_eq!(
-            read(&session).reuse_pick(Some(&Origin::built_here("1-1", None))),
+            read(&session).reuse_pick_no_relay(Some(&Origin::built_here("1-1", None))),
             Reuse::Any
         );
         let mut reused = from_store.clone();
         reused.reused = true;
-        assert_eq!(read(&session).reuse_pick(Some(&reused)), Reuse::Any);
+        assert_eq!(
+            read(&session).reuse_pick_no_relay(Some(&reused)),
+            Reuse::Any
+        );
         let mut reused = from_other.clone();
         reused.reused = true;
-        assert_eq!(read(&session).reuse_pick(Some(&reused)), Reuse::Any);
-        assert_eq!(read(&session).reuse_pick(None), Reuse::Any);
+        assert_eq!(
+            read(&session).reuse_pick_no_relay(Some(&reused)),
+            Reuse::Any
+        );
+        assert_eq!(read(&session).reuse_pick_no_relay(None), Reuse::Any);
     }
 
     #[test]

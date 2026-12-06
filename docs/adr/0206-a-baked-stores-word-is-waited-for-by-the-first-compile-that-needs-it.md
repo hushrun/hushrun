@@ -46,31 +46,53 @@ as the backend does (heartbeats, ADR 0144).
 ## Decision
 
 1. **With a relay, the relay decides the baked store off COMMAND's path.** `give_lower` gathers
-   what decides it (`LowerDecision`: the store named, the run's store and session folder,
-   repository, folder, Go's platform, the signers, CI or not) and hands the decision to the relay
-   (`Relay::decide_lower`), which makes it on a thread of its own: the same check (`check_baked`),
-   the person's say-so asked of its authority (`writes_trusted`), the signature, the state
-   (`lower_state`), and the rows written into the session's index (`session::settle_lower`, the
-   one definition `Session::set_lower` settles a state by too). COMMAND starts at once. A run with
-   no relay asks no backend, and decides before COMMAND as before.
-2. **One home each side.** In `session.json` the store is an `Underneath`: `none`, `reads` (decided
-   as the run began) or `ask_relay`. In the relay it is the check's `Lowering`: `NotAsked`,
-   `Deciding`, `Decided(reading)`, moved out of `Deciding` in one place (`Relay::lower_decided`),
-   for its own check only (the check's random run id), so a decision that ends after its check is
-   dropped.
-3. **The first reader that needs the store waits for it there.** `Current::reading`, which the
-   three methods call, settles `ask_relay` by asking the relay `lower` once per process and keeping
-   the answer (a `OnceLock`, so the Go cache program's threads ask once). The relay answers once
-   the decision is made, with heartbeats until then: a compile waits as long as the backend takes,
-   as it waited before COMMAND (ADR 0144, no time limit). A relay that can't be asked or answers
-   anything else is no store read: nothing is reused from it, and the compile runs.
-4. **Every path leaves `Deciding`.** The decision's thread settles the check through a guard
-   dropped on every end, a panic or a thread that can't start included (then with no store): no
-   reader waits on a decision nobody makes.
-5. **Its lines are said when it was made in time.** The decision's lines (its notes, a signature
-   that isn't evidence, a store that isn't read) go to the relay's lines when it settles, which
-   the check's end says. A decision still under way when the check ends says nothing: no reader
-   needed it. So a `cargo fmt` no longer says the baked store's note; a build still does.
+   what decides it (`LowerDecision`: the run's variables, the store named, the run's store and
+   session folder, repository, folder, Go's platform, the signers, CI or not) and hands the
+   decision to the relay (`Relay::decide_lower`), which makes it on a thread of its own: the same
+   check (`check_baked`), the person's say-so asked of its authority (`writes_trusted`), the state
+   (`lower_state_signed`), and the rows the run may open (`session::settle_lower`, the one
+   definition `Session::set_lower` settles a state by too). COMMAND starts at once. A run with no
+   relay asks no backend, and decides before COMMAND as before.
+2. **The signature is checked before COMMAND.** It is offline (B-67): its hint files go in the
+   session's folder while the run owns it, and why a signature isn't evidence is said in every
+   run, whether or not anything reads the store. The decision takes the checked signature.
+3. **One home each side.** In `session.json` the store is an `Underneath`: `none`, `reads` (decided
+   as the run began) or `ask_relay` with the check's run id. In the relay it is the check's
+   `Lowering`: `NotAsked`, `Deciding`, `Decided(reading)`, moved out of `Deciding` in one place
+   (`Relay::lower_decided`), for its own check only. `give_lower` starts the decision first and
+   writes `ask_relay` with the run id it gets; a relay that serves no check is a line, and a
+   session that can't be written gives the decision up (`Relay::cancel_lower`).
+4. **Nothing of the decision reaches the run before its check is known to be on.** The decision
+   changes nothing as it goes: `check_baked` records no lookup (`Relay::lookup_asked` asks,
+   `Relay::record_lookup` records), writes no replaced mark and says no line, and the rows go into
+   an index in a folder of its own in the store's `tmp/` (`baked::Scratch`, removed when the
+   decision goes, swept a day after a crash). What it found (`LowerDecided`: the reading, the
+   lines, the replaced mark to write, the lookups' answers) is published under the relay's lock,
+   only if its check is still the relay's and still deciding: the lookups recorded (what was found,
+   failures counted toward a rest), the mark written, the index moved into the session's folder by
+   a rename, which creates nothing, and the lines said. The check's end takes the check under the
+   same lock before the session's folder goes, so a publication comes wholly before it or not at
+   all: a decision that ends after its check leaves no file, no mark, no count and no line.
+5. **The first reader that needs the store waits for it there, through its own client.**
+   `Current::reading`, which `lower_for`, `reuse_pick` and `may_reuse` call, settles `ask_relay` by
+   asking the relay `lower` for its check's run, once per process, keeping the answer (a
+   `OnceLock`, so the Go cache program's threads ask once). Each reader asks through the client it
+   asks everything else with, its wait and its mark of a relay that failed included: the launcher
+   and the TypeScript helper through `cc::share::ask` (`cc-relay-down`, and a test's
+   `HUSHRUN_CC_RELAY_WAIT_MS`), the Go cache program and the Xcode service through theirs, the
+   wrapper through its port. The relay answers once the decision is made, with heartbeats until
+   then: a compile waits as long as the backend takes, as it waited before COMMAND (ADR 0144, no
+   time limit). Another check's question gets no store. A relay that can't be asked or answers
+   anything else is no store read: nothing is reused from it, the compile runs, and the reader's
+   mark is set, so a frozen relay costs a build one wait.
+6. **Every path leaves `Deciding`.** The decision's thread publishes through a guard dropped on
+   every end; a panic or a thread that can't start publishes no store, with the line `build: the
+   baked store isn't read in this run: its check with the backend stopped before it decided`.
+7. **Its lines are said when it was made in time.** The decision's lines (its notes, a newer
+   manifest at its source, an index that couldn't be written, a panic) are said when its check is
+   on as it ends. One still under way when the check ends says nothing: no reader needed it, and
+   what it would have said is about a store nothing read. So a `cargo fmt` no longer says the
+   baked store's note; a build still does.
 
 ## Why this is safe
 
@@ -79,7 +101,11 @@ as the backend does (heartbeats, ADR 0144).
   per block, still for the very bytes of `baked.json` read, still waited for without a time limit.
 - **Nothing is reused before the word.** Every reader of the store goes through
   `Current::reading`, which blocks on the decision; there is no path to the store's rows but the
-  index the decision writes.
+  index the decision publishes.
+- **A decision nobody waits for leaves nothing.** Until its publication it has written only its
+  own folder in the store's `tmp/`; a publication refused for a check that ended removes that
+  folder, so the session's folder the run's end removed stays removed, and no mark, count or line
+  of it reaches the run.
 - **A failed or slow `open` behaves as it did for a compile.** `check_baked` fails or waits as
   before; the compile that needs the store waits on the relay meanwhile, and a failure is the same
   "no answer" state, read the same way.

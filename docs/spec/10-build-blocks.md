@@ -2067,16 +2067,23 @@ only for those bytes:
   fewer rows than a signature covers (a signed store older than the backend's kept days reuses
   only what the backend still keeps): the backend is what knows a block was withdrawn. Each opened block's record carries the server's word (B-32). A
   newer manifest marks the store replaced (below) before the run reads it. Where the run has a
-  relay, the relay makes the whole decision (this check, the person's say-so asked of its
-  authority, the signature, the state, the rows written to the session's folder) on a thread of
-  its own while COMMAND runs, and `session.json` says to ask it (`Underneath::AskRelay`): the
-  first time a reader of the run (the wrapper, the Go cache program, the launcher, the Xcode
-  service) needs the store, it asks the relay (`lower`), which answers once the decision is made,
-  with heartbeats until then (ADR 0144), and that process keeps the answer. A command that
-  compiles nothing never waits for the backend; a compile waits for the same decision a run made
-  before COMMAND did, and a relay that can't be asked is no store read. The decision's lines are
-  said when it was made before the check ended; one still under way then is dropped, its lines
-  with it. A run with no relay asks nothing, and decides as it begins.
+  relay, the signature is checked before COMMAND (offline, below), and the relay makes the rest of
+  the decision (this check, the person's say-so asked of its authority, the state, the rows) on a
+  thread of its own while COMMAND runs; `session.json` says to ask it for the check's run
+  (`Underneath::AskRelay`). The decision changes nothing as it goes: its rows go into an index in a
+  folder of its own in the store's `tmp/`, and what it found (its lookups' effects on the run, the
+  replaced mark, the index, its lines) is published under the relay's lock only while its check is
+  on, the index moved into the session's folder by a rename; one whose check ended is dropped
+  whole, its folder with it. The first time a reader of the run (the wrapper, the Go cache
+  program, the launcher, the TypeScript helper, the Xcode service) needs the store, it asks the
+  relay (`lower`) through the client it asks everything else with, its wait and its mark of a
+  relay that failed included; the relay answers once the decision is published, with heartbeats
+  until then (ADR 0144), another check's question with no store, and that process keeps the
+  answer. A command that compiles nothing never waits for the backend; a compile waits for the
+  same decision a run made before COMMAND did, and a relay that can't be asked is no store read
+  (and marks the relay down for that reader's kind). A decision that ends without deciding (a
+  panic, no thread) is no store, said in one line. A run with no relay asks nothing, and decides
+  as it begins.
 - **The person's say-so.** `HUSHRUN_BUILD_LOWER_UNTRUSTED=1` accepts every block of the store as
   it is, in a run that writes nothing others trust (`baked::authority`): not in CI, whose results a
   repository counts as CI's, and not with a relay whose server lets it write the repository's
@@ -2381,7 +2388,7 @@ DSSE envelope of an in-toto statement (`application/vnd.in-toto+json`):
   certificate` after that. A key's signature holds no timestamp unless `HUSHRUN_TSA` names an
   authority, so its command takes no `--use-signed-timestamps`.
 
-**A run's evidence.** As a run begins (off COMMAND's path where it has a relay, above), with a store named and hushrun.yaml
+**A run's evidence.** As a run begins, before COMMAND starts, with a store named and hushrun.yaml
 naming signers under `build: baked: signers:` (each either `issuer` and `subject`, a keyless
 certificate's OIDC issuer and subject alternative name compared exactly, or `key`,
 `ecdsa-p256:<base64 SPKI>`, `ed25519:<base64>` or a PEM `PUBLIC KEY`), one function

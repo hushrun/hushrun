@@ -474,9 +474,20 @@ fn decide(
                     // B-63: one in ten only where nothing verified where the block came from;
                     // never at a verified baked block's first reuse here.
                     let origin = hit.origin.as_ref().filter(|_| first_download);
-                    let audited = current.audits_reuse(origin, |reuse| {
-                        ports.audited(&hit.key, current.started_ms, reuse)
-                    });
+                    let waits = Waits::of(&|name| ports.var(name));
+                    let audited = current.audits_reuse(
+                        origin,
+                        &mut |_, request| {
+                            relay_side::ask(
+                                current,
+                                request,
+                                waits.most,
+                                &waits,
+                                &mut |socket, request, wait| ports.relay(socket, request, wait),
+                            )
+                        },
+                        |reuse| ports.audited(&hit.key, current.started_ms, reuse),
+                    );
                     if current.mode == Mode::On && !audited {
                         // A restore that fails before any message compiles as asked (B-57).
                         let at = Restore {
@@ -662,8 +673,17 @@ fn find(
     }
     // B-64: the run's baked store, for a target whose objects can be checked (B-59).
     let unseal = ports.unseal();
+    let waits = Waits::of(&|name| ports.var(name));
     let lower = current
-        .lower_for(crate::model::Kind::Cc)
+        .lower_for(crate::model::Kind::Cc, &mut |_, request| {
+            relay_side::ask(
+                current,
+                request,
+                waits.most,
+                &waits,
+                &mut |socket, request, wait| ports.relay(socket, request, wait),
+            )
+        })
         .filter(|lower| lower.reads_for(crate::model::Kind::Cc, target) && checks::knows(target))
         .zip(unseal)
         .map(|(lower, unseal)| crate::baked::Reader::new(lower, unseal));
