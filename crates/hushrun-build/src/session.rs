@@ -193,10 +193,15 @@ pub struct Current {
     /// What the TypeScript helper reads (B-100): absent, it passes every call through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tsc: Option<crate::tsc::TscRun>,
-    /// The baked store the run reads underneath its store (B-63, B-64), as its state said when
-    /// the run began. Absent: none, or one the run ignores.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lower: Option<Reading>,
+    /// The baked store the run reads underneath its store (B-63, B-64): as its state said when
+    /// the run began, or, where the run's relay decides it, to be asked of the relay (ADR 0206).
+    /// Read through [`Current::lower_for`], [`Current::reuse_pick`] and [`Current::may_reuse`]
+    /// alone, which settle it.
+    #[serde(default, skip_serializing_if = "Underneath::is_none")]
+    pub lower: Underneath,
+    /// ADR 0206: the relay's answer for [`Underneath::AskRelay`], once this process asked it.
+    #[serde(skip)]
+    asked: Asked,
     /// B-72: the repository's own crates, compiled as empty stubs in this run (`hushrun build
     /// bake --deps-only`): never stored, never reused, never recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +266,45 @@ impl Stub {
         Some(out)
     }
 }
+
+/// How a run holds its baked store (B-63, B-64), the one home of it in `session.json`: none, a
+/// reading decided as the run began, or a decision its relay makes off COMMAND's path (ADR 0206),
+/// which a reader asks for when it first needs the store.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Underneath {
+    /// None is named, or the run ignores it.
+    #[default]
+    None,
+    /// Decided as the run began, without the network (no relay to ask): read so.
+    Reads(Box<Reading>),
+    /// The run's relay decides it on the backend's answers (`open`, the lookups of the store's
+    /// rows), off COMMAND's path: a reader's first need of the store asks the relay
+    /// ([`crate::relay::Request::Lower`]) and waits for its answer there, so a command that
+    /// compiles nothing never waits for the network.
+    AskRelay,
+}
+
+impl Underneath {
+    /// Whether the run reads no baked store, by a decision made as it began.
+    pub fn is_none(&self) -> bool {
+        *self == Underneath::None
+    }
+}
+
+/// ADR 0206: what this process learnt of the run's relay for [`Underneath::AskRelay`], asked
+/// once: a cache of the relay's answer, never part of what the session says, so it compares
+/// equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct Asked(std::sync::OnceLock<Option<Reading>>);
+
+impl PartialEq for Asked {
+    fn eq(&self, _: &Asked) -> bool {
+        true
+    }
+}
+
+impl Eq for Asked {}
 
 /// How a run reads its baked store (B-63): the two states of [`crate::baked::State`] a run reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,12 +376,40 @@ impl Current {
         self.programs_setting.in_a_run(self.shares())
     }
 
+    /// B-63, B-64: how this run reads its baked store, the one place its readers settle it: as
+    /// decided when the run began, or, where the run's relay decides it (ADR 0206), the relay's
+    /// answer, asked once by this process when a reader first needs it, and waited for there for
+    /// as long as the relay works on it (its heartbeats, ADR 0144). A relay that can't be asked,
+    /// or answers anything else, is no reading: the store isn't read, and nothing is reused from
+    /// it unvouched.
+    fn reading(&self) -> Option<&Reading> {
+        match &self.lower {
+            Underneath::None => None,
+            Underneath::Reads(reading) => Some(reading.as_ref()),
+            Underneath::AskRelay => self
+                .asked
+                .0
+                .get_or_init(|| {
+                    let share = self.share.relay()?;
+                    match crate::relay::ask(
+                        &share.socket,
+                        &crate::relay::Request::Lower,
+                        crate::relay::WAIT,
+                    ) {
+                        Some(crate::relay::Answer::Lower { reading }) => reading.map(|r| *r),
+                        _ => None,
+                    }
+                })
+                .as_ref(),
+        }
+    }
+
     /// B-64: the baked store a wrapper, the Go cache program or the launcher of this run looks
     /// in for blocks of `kind`, after this machine's own store and before a relay: a current one
     /// always; a replaced one only where a block from it could be reused (the run shares or
     /// would, B-34), since elsewhere opening it would only be undone.
     pub fn lower_for(&self, kind: crate::model::Kind) -> Option<&crate::baked::Lower> {
-        match &self.lower {
+        match self.reading() {
             Some(Reading::Current(lower)) if lower.reads(kind) => Some(lower),
             Some(Reading::Replaced(lower)) if self.shares() && lower.reads(kind) => Some(lower),
             _ => None,
@@ -363,13 +435,15 @@ impl Current {
             return crate::audit::Reuse::Any;
         }
         // Verified now: the store is current (not replaced), and its evidence for this block is
-        // this run's (`Evidence::current`).
-        let verified = self.lower.as_ref().is_some_and(|reading| {
-            let lower = reading.lower();
-            matches!(reading, Reading::Current(_))
-                && lower.evidence.current()
-                && origin.baked_in(&lower.contents)
-        });
+        // this run's (`Evidence::current`). Only a block opened from a baked store asks how the
+        // run reads it (ADR 0206).
+        let verified = origin.baked.is_some()
+            && self.reading().is_some_and(|reading| {
+                let lower = reading.lower();
+                matches!(reading, Reading::Current(_))
+                    && lower.evidence.current()
+                    && origin.baked_in(&lower.contents)
+            });
         if verified {
             crate::audit::Reuse::FirstVerified
         } else {
@@ -405,7 +479,9 @@ impl Current {
         vouch: crate::relay::Request,
         ask: &mut dyn FnMut(&Path, &crate::relay::Request) -> Option<crate::relay::Answer>,
     ) -> bool {
-        if let (Some(Reading::Current(lower)), Some(origin)) = (&self.lower, origin)
+        // Only a block opened from a baked store asks how the run reads it (ADR 0206).
+        if let Some(origin) = origin.filter(|origin| origin.baked.is_some())
+            && let Some(Reading::Current(lower)) = self.reading()
             && lower.evidence.reuses_unasked()
             && origin.baked_in(&lower.contents)
         {
@@ -1701,7 +1777,8 @@ fn begin_at(start: &Start<'_>, settings: Settings, store: PathBuf) -> Result<Ses
         gradle: None,
         maven: None,
         tsc: None,
-        lower: None,
+        lower: Underneath::None,
+        asked: Asked::default(),
         stub: None,
     };
     write_current(&current)
@@ -1745,6 +1822,24 @@ fn own_folder(sessions: &Path, millis: u64, pid: u32) -> std::io::Result<PathBuf
     Err(std::io::Error::other("no free session folder"))
 }
 
+/// B-63, B-64: what a run reads of its baked store in `state`: none for a state the run ignores,
+/// else its reading, the rows it may open written into the session's index in `folder`, which
+/// every reader opens rows from instead of `baked.json`. The one definition [`Session::set_lower`]
+/// and the relay's decision off COMMAND's path (ADR 0206) settle a state by.
+pub fn settle_lower(
+    folder: &Path,
+    state: &crate::baked::State,
+) -> std::io::Result<Option<Reading>> {
+    let mut reading = Reading::of(state);
+    if let Some(reading) = &mut reading {
+        let lower = reading.lower_mut();
+        let index = folder.join(crate::baked::INDEX);
+        crate::baked::write_index(&index, &lower.openable)?;
+        lower.index = Some(index);
+    }
+    Ok(reading)
+}
+
 /// Writes `session.json` whole: a temporary file in the session's folder, then a rename, so a
 /// wrapper never reads half of it.
 fn write_current(current: &Current) -> std::io::Result<()> {
@@ -1783,16 +1878,16 @@ impl Session {
         for line in state.lines() {
             self.add_line(line);
         }
-        // B-64: the rows the run may open, as the state read them, go into the session's index,
-        // which every wrapper reads instead of `baked.json`.
-        let mut reading = Reading::of(state);
-        if let Some(reading) = &mut reading {
-            let lower = reading.lower_mut();
-            let index = self.current.folder.join(crate::baked::INDEX);
-            crate::baked::write_index(&index, &lower.openable)?;
-            lower.index = Some(index);
-        }
-        self.current.lower = reading;
+        let reading = settle_lower(&self.current.folder, state)?;
+        self.current.lower = reading.map_or(Underneath::None, |r| Underneath::Reads(Box::new(r)));
+        write_current(&self.current)
+    }
+
+    /// ADR 0206: records in `session.json`, before COMMAND starts, that the run's relay decides
+    /// the baked store the run reads, off COMMAND's path, and that a reader asks it when it
+    /// first needs the store ([`Underneath::AskRelay`]).
+    pub fn lower_from_relay(&mut self) -> std::io::Result<()> {
+        self.current.lower = Underneath::AskRelay;
         write_current(&self.current)
     }
 

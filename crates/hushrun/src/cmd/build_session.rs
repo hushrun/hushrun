@@ -81,7 +81,7 @@ pub(crate) fn begin(
     // here, in one that doesn't, only where the run reads a baked store (never one its state
     // ignores, such as `/hushrun` in CI with no signer named). A Go module's run that does
     // neither leaves Go as plain go runs it.
-    if !session.go_asked() && session.current().lower.is_some() {
+    if !session.go_asked() && !session.current().lower.is_none() {
         let go = go_program(&mut session, &env);
         session.set_go(go);
     }
@@ -448,12 +448,12 @@ pub(crate) fn compiler_host(
         .filter(|host| hushrun_core::blocks::is_platform(host))
 }
 
-/// B-63, B-64: records the baked store the run reads, before COMMAND starts. When the run's
-/// relay talks to the backend the store was baked from, for its repository, the relay first
-/// checks it (until its requests are answered, ADR 0144): what the backend vouches for in the trusted scope,
-/// for the very bytes of `baked.json` read here, is the run's evidence, and a newer manifest of
-/// one of its checks marks it replaced before anything is reused. A store the run ignores costs a
-/// line, never the run. `go` is Go's platform (`GOOS_GOARCH`) in a Go module's run.
+/// B-63, B-64: records the baked store the run reads, before COMMAND starts. When the run has a
+/// relay, the store's evidence is the backend's answers, which take the network's time: the relay
+/// decides it off COMMAND's path, and the session says to ask the relay, which a reader does when
+/// it first needs the store (ADR 0206). With none, nothing is asked, and it is decided here. A
+/// store the run ignores costs a line, never the run. `go` is Go's platform (`GOOS_GOARCH`) in a
+/// Go module's run.
 fn give_lower(
     session: &mut Session,
     repository: Option<&str>,
@@ -461,76 +461,141 @@ fn give_lower(
     signers: &hushrun_core::policy::BakedTrust,
     go: Option<&str>,
 ) {
-    use hushrun_build::baked;
     let env = |name: &str| hushrun_ci::var_os(name);
-    let Some(named) = baked::named(&env) else {
+    let Some(named) = hushrun_build::baked::named(&env) else {
         return;
     };
-    let in_ci = crate::gitlab_job::in_ci(&Env::from_process());
-    let store = session.current().store.clone();
+    let decision = LowerDecision {
+        named,
+        in_ci: crate::gitlab_job::in_ci(&Env::from_process()),
+        store: session.current().store.clone(),
+        session_folder: session.current().folder.clone(),
+        repository: repository.map(str::to_string),
+        folder: folder.map(Path::to_path_buf),
+        go: go.map(str::to_string),
+        signers: signers.clone(),
+    };
     let relay = session
         .current()
         .share
         .relay()
         .cloned()
         .zip(crate::cmd::build_relay::Relay::running());
-    let mut vouched = None;
-    if let Some((share, relay)) = &relay
-        && let Ok((baked, contents)) = baked::Baked::read_bytes(&named)
-    {
-        let server = baked::Server {
-            host: share.by.host.clone(),
-            org: share.by.org.clone(),
-            repository: share.repository.clone(),
-            scope: String::new(),
-        };
-        if baked::server_verifies(&baked, &server)
-            && let Some(checked) = relay.check_baked(&baked)
-        {
-            vouched = Some(baked::Vouched {
-                server: baked::Server {
-                    scope: checked.scope,
-                    ..server
-                },
-                baked_json: contents,
-                rows: checked.verified,
-            });
+    let Some((share, relay)) = relay else {
+        let (state, lines) = decision.decide(None);
+        for line in lines {
+            session.add_line(line);
         }
-    }
-    // B-63: whether this run may read a store nothing verifies is decided on its authority,
-    // asked only of a run that would: what its server lets it write.
-    let accepting = env(baked::LOWER_UNTRUSTED).is_some_and(|v| v == "1");
-    let may_write_trusted = !accepting
-        || baked::authority(
-            in_ci,
-            relay.as_ref().map(|(_, relay)| relay.writes_trusted()),
-        );
-    let session_folder = session.current().folder.clone();
-    let (state, unsigned) = lower_state(
-        &env,
-        may_write_trusted,
-        &store,
-        folder,
-        repository,
-        go,
-        match (&vouched, &relay) {
-            (Some(vouched), _) => baked::Asked::Answered(vouched),
-            (None, Some(_)) => baked::Asked::NoAnswer,
-            // B-63: no backend to ask: a signature is all the run can know.
-            (None, None) => baked::Asked::NoBackend,
-        },
-        signers,
-        &session_folder,
-    );
-    if let Some(why) = unsigned {
-        session.add_line(format!(
-            "build: the baked store's signature isn't evidence here: {why}"
-        ));
-    }
-    if let Err(err) = session.set_lower(&state) {
+        if let Err(err) = session.set_lower(&state) {
+            session.add_line(format!(
+                "build: the baked store isn't read in this run: {err}"
+            ));
+        }
+        return;
+    };
+    if let Err(err) = session.lower_from_relay() {
         session.add_line(format!(
             "build: the baked store isn't read in this run: {err}"
         ));
+        return;
+    }
+    relay.decide_lower(move |relay| {
+        let (state, mut lines) = decision.decide(Some((&share, relay)));
+        lines.extend(state.lines());
+        let reading = match hushrun_build::session::settle_lower(&decision.session_folder, &state) {
+            Ok(reading) => reading,
+            Err(err) => {
+                lines.push(format!(
+                    "build: the baked store isn't read in this run: {err}"
+                ));
+                None
+            }
+        };
+        (reading, lines)
+    });
+}
+
+/// B-63, B-64: what decides the baked store a run reads, gathered before COMMAND starts, so that
+/// the decision can be made off its path (ADR 0206).
+struct LowerDecision {
+    /// The store `HUSHRUN_BUILD_LOWER` names.
+    named: PathBuf,
+    in_ci: bool,
+    /// The run's own store, and its session's folder.
+    store: PathBuf,
+    session_folder: PathBuf,
+    repository: Option<String>,
+    /// The folder COMMAND runs in.
+    folder: Option<PathBuf>,
+    go: Option<String>,
+    signers: hushrun_core::policy::BakedTrust,
+}
+
+impl LowerDecision {
+    /// The store's state, and the lines said before its own. With the run's relay (`relay`,
+    /// with the session's share), when it talks to the backend the store was baked from, for its
+    /// repository, the relay first checks it (until its requests are answered, ADR 0144): what
+    /// the backend vouches for in the trusted scope, for the very bytes of `baked.json` read
+    /// here, is the run's evidence, and a newer manifest of one of its checks marks it replaced
+    /// before anything is reused.
+    fn decide(
+        &self,
+        relay: Option<(
+            &hushrun_build::session::Share,
+            &std::sync::Arc<crate::cmd::build_relay::Relay>,
+        )>,
+    ) -> (hushrun_build::baked::State, Vec<String>) {
+        use hushrun_build::baked;
+        let env = |name: &str| hushrun_ci::var_os(name);
+        let mut vouched = None;
+        if let Some((share, relay)) = relay
+            && let Ok((baked, contents)) = baked::Baked::read_bytes(&self.named)
+        {
+            let server = baked::Server {
+                host: share.by.host.clone(),
+                org: share.by.org.clone(),
+                repository: share.repository.clone(),
+                scope: String::new(),
+            };
+            if baked::server_verifies(&baked, &server)
+                && let Some(checked) = relay.check_baked(&baked)
+            {
+                vouched = Some(baked::Vouched {
+                    server: baked::Server {
+                        scope: checked.scope,
+                        ..server
+                    },
+                    baked_json: contents,
+                    rows: checked.verified,
+                });
+            }
+        }
+        // B-63: whether this run may read a store nothing verifies is decided on its authority,
+        // asked only of a run that would: what its server lets it write.
+        let accepting = env(baked::LOWER_UNTRUSTED).is_some_and(|v| v == "1");
+        let may_write_trusted = !accepting
+            || baked::authority(self.in_ci, relay.map(|(_, relay)| relay.writes_trusted()));
+        let (state, unsigned) = lower_state(
+            &env,
+            may_write_trusted,
+            &self.store,
+            self.folder.as_deref(),
+            self.repository.as_deref(),
+            self.go.as_deref(),
+            match (&vouched, relay) {
+                (Some(vouched), _) => baked::Asked::Answered(vouched),
+                (None, Some(_)) => baked::Asked::NoAnswer,
+                // B-63: no backend to ask: a signature is all the run can know.
+                (None, None) => baked::Asked::NoBackend,
+            },
+            &self.signers,
+            &self.session_folder,
+        );
+        let lines = unsigned
+            .map(|why| format!("build: the baked store's signature isn't evidence here: {why}"))
+            .into_iter()
+            .collect();
+        (state, lines)
     }
 }
 

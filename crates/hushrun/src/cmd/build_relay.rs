@@ -252,6 +252,23 @@ struct Check {
     /// (Gradle's, Maven's), each with the one platform its manifest is asked and closed under,
     /// apart from the check's own.
     tools: Vec<(Kind, String)>,
+    /// ADR 0206: the check's baked store, as the relay decides it off COMMAND's path.
+    lower: Lowering,
+}
+
+/// ADR 0206: the baked store a check reads, as its relay decides it on the backend's answers
+/// (`open`, the lookups of the store's rows, each part's `open`): its one home, moved by
+/// [`Relay::decide_lower`] alone and read by a reader's [`Request::Lower`]. A command that
+/// compiles nothing asks nothing and never waits for it; the first reader that needs the store
+/// waits for the decision there, however long the backend takes (ADR 0144).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lowering {
+    /// The relay decides nothing for this check: a reader that asks gets no store.
+    NotAsked,
+    /// Under way: a reader's question waits for it.
+    Deciding,
+    /// Decided: how the check reads its baked store, if at all.
+    Decided(Option<Box<hushrun_build::session::Reading>>),
 }
 
 /// The check's Go manifest (B-45): asked once `open` answered, kept until the first Go fetch
@@ -736,6 +753,7 @@ impl Relay {
                 stop_serving,
                 go,
                 tools: Vec::new(),
+                lower: Lowering::NotAsked,
             });
             state.go_manifest = GoManifest::NotAsked;
             state.tool_manifests.clear();
@@ -814,6 +832,89 @@ impl Relay {
                     return Opened::Stopped(why);
                 }
                 Phase::Opening => std::thread::sleep(self.config.tuning.tick),
+            }
+        }
+    }
+
+    /// ADR 0206: decides the check's baked store off COMMAND's path: `decide` runs on a thread of
+    /// its own (it waits for `open` and the backend's lookups) and gives the reading and the lines
+    /// to say, which become the check's [`Lowering::Decided`]. However `decide` ends, a panic or a
+    /// thread that can't start included, the check leaves [`Lowering::Deciding`], with no store
+    /// read: no reader waits on a decision nobody makes. A decision that ends after its check did
+    /// is dropped, lines and all.
+    pub(crate) fn decide_lower(
+        self: &Arc<Relay>,
+        decide: impl FnOnce(&Arc<Relay>) -> (Option<hushrun_build::session::Reading>, Vec<String>)
+        + Send
+        + 'static,
+    ) {
+        let run = {
+            let mut state = self.state();
+            let Some(check) = state.check.as_mut() else {
+                return;
+            };
+            check.lower = Lowering::Deciding;
+            check.run
+        };
+        /// Settles the check's decision when dropped: with what `decide` gave, else with none.
+        struct Settle {
+            relay: Arc<Relay>,
+            run: Hex32,
+            decided: Option<(Option<hushrun_build::session::Reading>, Vec<String>)>,
+        }
+        impl Settle {
+            fn with(mut self, decided: (Option<hushrun_build::session::Reading>, Vec<String>)) {
+                self.decided = Some(decided);
+            }
+        }
+        impl Drop for Settle {
+            fn drop(&mut self) {
+                let (reading, lines) = self.decided.take().unwrap_or_default();
+                self.relay.lower_decided(self.run, reading, lines);
+            }
+        }
+        let settle = Settle {
+            relay: self.clone(),
+            run,
+            decided: None,
+        };
+        // A thread that can't start drops the closure, and with it `settle`: decided as none.
+        let _ = std::thread::Builder::new()
+            .name("hushrun-baked-store".into())
+            .spawn(move || {
+                let decided = decide(&settle.relay);
+                settle.with(decided);
+            });
+    }
+
+    /// The one move out of [`Lowering::Deciding`], for the check `run` alone.
+    fn lower_decided(
+        &self,
+        run: Hex32,
+        reading: Option<hushrun_build::session::Reading>,
+        lines: Vec<String>,
+    ) {
+        let mut state = self.state();
+        match state.check.as_mut() {
+            Some(check) if check.run == run && check.lower == Lowering::Deciding => {
+                check.lower = Lowering::Decided(reading.map(Box::new));
+            }
+            _ => return,
+        }
+        for line in lines {
+            state.say(line);
+        }
+    }
+
+    /// ADR 0206: a reader's [`Request::Lower`]: the check's baked store once decided, waited for
+    /// while it is (the connection's heartbeats say the relay is working).
+    async fn lower(&self) -> Answer {
+        loop {
+            let lowering = self.state().check.as_ref().map(|check| check.lower.clone());
+            match lowering {
+                Some(Lowering::Deciding) => tokio::time::sleep(self.config.tuning.tick).await,
+                Some(Lowering::Decided(reading)) => return Answer::Lower { reading },
+                Some(Lowering::NotAsked) | None => return Answer::Lower { reading: None },
             }
         }
     }
@@ -901,6 +1002,7 @@ impl Relay {
             }
             Request::Vouch { key, outputs, .. } => self.vouch(Kind::Rustc, key, outputs).await,
             Request::Sharing => self.still_sharing(),
+            Request::Lower => self.lower().await,
             Request::Built { .. } => {
                 self.built(request);
                 Answer::Ok

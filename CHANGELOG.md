@@ -6,6 +6,17 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **A command that compiles nothing no longer waits for the baked store's check** ([ADR 0206](docs/adr/0206-a-baked-stores-word-is-waited-for-by-the-first-compile-that-needs-it.md),
+  B-63): with a baked store named and a relay, the relay checks the store with the backend
+  (`open`, the lookups of its rows, each part's `open`) while COMMAND runs, instead of before it,
+  and the first compile that looks in the store waits for that answer, as long as it takes. So
+  `hushrun run fmt -- cargo fmt --all -- --check` in a sandbox no longer pays those round trips
+  (20.3 s down to 0.2 s against a backend whose `open` takes 10 s), and a build reuses exactly
+  what the backend vouches for, as before. The baked store's lines are said only when its check
+  ended within the run.
+
 ## [0.25.2] - 2026-12-06
 
 ### Changed
