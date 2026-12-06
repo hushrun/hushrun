@@ -8,7 +8,7 @@
 //! can already read the machine's key.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hushrun_core::Digest;
 use serde::{Deserialize, Serialize};
@@ -281,19 +281,36 @@ pub enum Answer {
 /// a miss.
 #[cfg(unix)]
 pub fn ask(socket: &Path, request: &Request, wait: Duration) -> Option<Answer> {
-    ask_alive(socket, request, wait, &mut || {})
+    ask_alive(socket, request, wait, &Instant::now, &mut |_| {})
 }
 
-/// [`ask`], calling `alive` each time the relay says it is still working on the answer (a
-/// [`HEARTBEAT`]): a caller with a watchdog of its own takes the request as alive then.
+/// How often a wait on the relay reads its clock while no byte comes.
+#[cfg(unix)]
+const LOOK: Duration = Duration::from_millis(50);
+
+/// What [`ask_alive`] tells its caller while it waits on the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiting {
+    /// The relay wrote a [`HEARTBEAT`]: it is alive and still working on the answer.
+    Heartbeat,
+    /// The relay had written nothing more by this time, read on the caller's clock, and the wait
+    /// goes on.
+    Silent(Instant),
+}
+
+/// [`ask`], telling `on` what it sees while it waits: a caller with a watchdog of its own takes
+/// the request as alive at each [`Waiting::Heartbeat`]. The silence is measured on `now`, the
+/// caller's clock, so that a test decides by its own events whether the relay was silent for
+/// the whole `wait`, never by how fast the machine ran.
 #[cfg(unix)]
 pub fn ask_alive(
     socket: &Path,
     request: &Request,
     wait: Duration,
-    alive: &mut dyn FnMut(),
+    now: &dyn Fn() -> Instant,
+    on: &mut dyn FnMut(Waiting),
 ) -> Option<Answer> {
-    use std::io::{Read as _, Write as _};
+    use std::io::{ErrorKind, Read as _, Write as _};
     use std::os::unix::fs::MetadataExt as _;
 
     // The socket must be this user's: a listener someone else put there must not get a key.
@@ -302,19 +319,35 @@ pub fn ask_alive(
         return None;
     }
     let stream = connect_within(socket, wait)?;
-    // Each read waits at most `wait`: the heartbeats keep a working relay's answer coming.
-    stream.set_read_timeout(Some(wait)).ok()?;
+    // A read gives up every `LOOK` to read the clock: the heartbeats keep a working relay's
+    // answer coming, and only `wait` with no byte at all is silence.
+    stream.set_read_timeout(Some(LOOK.min(wait))).ok()?;
     stream.set_write_timeout(Some(wait)).ok()?;
     let mut line = serde_json::to_vec(request).ok()?;
     line.push(b'\n');
+    // The silence starts with the question, before the relay can have heard it.
+    let mut heard = now();
     (&stream).write_all(&line).ok()?;
     let mut answer = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let n = (&stream).read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
+        // The clock is read before the read: a byte the relay wrote by then ends the read at
+        // once, so a read that finds none means the relay said nothing until `looked` at least.
+        let looked = now();
+        let n = match (&stream).read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if looked.saturating_duration_since(heard) >= wait {
+                    return None;
+                }
+                on(Waiting::Silent(looked));
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        heard = now();
         let got = &chunk[..n];
         match got.iter().position(|b| *b == b'\n') {
             Some(end) => {
@@ -328,7 +361,7 @@ pub fn ask_alive(
         }
         // Only heartbeats so far: the relay is alive and still working.
         if answer.iter().all(|b| *b == b' ') {
-            alive();
+            on(Waiting::Heartbeat);
         }
     }
     serde_json::from_slice(answer.trim_ascii()).ok()
@@ -362,7 +395,8 @@ pub fn ask_alive(
     _socket: &Path,
     _request: &Request,
     _wait: Duration,
-    _alive: &mut dyn FnMut(),
+    _now: &dyn Fn() -> Instant,
+    _on: &mut dyn FnMut(Waiting),
 ) -> Option<Answer> {
     None
 }

@@ -1240,13 +1240,14 @@ pub(crate) fn caller(access: Option<&crate::results::BuildAccess>, in_ci: bool) 
             ),
             agent_token: matches!(
                 credential,
-                Some(BuildCredential::Token(_) | BuildCredential::Proxy)
+                Some(BuildCredential::Token(_) | BuildCredential::Keyless(_))
             ) && agent,
         },
-        // ADR 0193: an agent token the sandbox's network adds comes with no machine key here.
+        // ADR 0193: an agent token sent with no key, or one the sandbox's network adds, comes
+        // with no machine key here.
         (Some(credential), Some(access)) if agent => Caller::Agent {
             sandbox: !signed_in_here(&access.host),
-            signs: !matches!(credential, BuildCredential::Proxy),
+            signs: !matches!(credential, BuildCredential::Keyless(_)),
         },
         (Some(_), _) => Caller::Person { signed_in: true },
         (None, _) => Caller::Person { signed_in: false },

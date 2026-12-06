@@ -410,6 +410,68 @@ def compare_permissions(orig, edit, path, problems):
             problems.append(f"{path}.{k}: removed")
 
 
+def script_kept(v: str, new: str) -> bool:
+    """Whether package.json's script `v` became `new` only as init wraps a script: hushrun run in
+    front, a bare vitest made `vitest run` (C-15), or the hook's install after a script that was
+    there (C-24). [ADR 0051] A workspace package's script names its scope and no check."""
+    unwrapped = WRAP.sub("", re.sub(r"hushrun run (?:--scope \S+ )?-- ", "", new))
+    return unwrapped == v or re.sub(r"\bvitest run\b", "vitest", unwrapped) == v \
+        or new.startswith(v + " && (")
+
+
+def and_parts(command: str) -> list:
+    """`command`'s commands as init joins them, with `&&` and the spaces around it."""
+    return [part.strip() for part in command.split("&&")]
+
+
+# [ADR 0179] The script init leaves at X once it moves X's pre and post scripts into X:checked.
+CHECKED_RUN = re.compile(r"hushrun run (?P<scope>--scope \S+ )?(?P<name>[\w.:\-]+) -- "
+                         r"(?:npm|pnpm|yarn|bun) run (?P<checked>\S+)\Z")
+OWN_RUN = re.compile(r"hushrun run (?P<scope>--scope \S+ )?(?:(?P<name>[\w.:\-]+) )?-- ")
+
+
+def pre_post_moved(original: dict, edited: dict, script: str) -> bool:
+    """[ADR 0179] Whether `script`'s pre and post scripts moved into the check exactly as init
+    moves them, and nothing else changed with them:
+
+        "X:checked": "<preX> && <X's commands> && <postX>",
+        "X": "hushrun run X -- npm run X:checked"
+
+    with `preX` and `postX` gone, `X:checked` new, X's commands its own as init wraps them, and the
+    name and scope X's own hushrun run gave kept."""
+    checked = f"{script}:checked"
+    pre, post = original.get(f"pre{script}"), original.get(f"post{script}")
+    v, new, folded = original.get(script), edited.get(script), edited.get(checked)
+    if checked in original or (pre is None and post is None):
+        return False
+    if f"pre{script}" in edited or f"post{script}" in edited:
+        return False
+    if not all(isinstance(s, str) for s in (v, new, folded)) \
+            or not all(s is None or isinstance(s, str) for s in (pre, post)):
+        return False
+    run = CHECKED_RUN.match(new)
+    if not run or run["checked"] != checked:
+        return False
+    own = [OWN_RUN.match(part) for part in and_parts(v)]
+    for m in filter(None, own):
+        if (m["name"] and m["name"] != run["name"]) or (m["scope"] and m["scope"] != run["scope"]):
+            return False
+    parts = and_parts(folded)
+    head = and_parts(pre) if pre is not None else []
+    tail = and_parts(post) if post is not None else []
+    if len(parts) <= len(head) + len(tail) or parts[:len(head)] != head \
+            or (tail and parts[-len(tail):] != tail):
+        return False
+    middle = parts[len(head):len(parts) - len(tail)]
+    # X's commands, each with a `hushrun run … --` of its own taken off, as the check runs them:
+    # as they were, or a bare vitest made `vitest run` (C-15), and no hushrun run left in them.
+    plain = [OWN_RUN.sub("", part, count=1) if OWN_RUN.match(part) else part
+             for part in and_parts(v)]
+    return len(middle) == len(plain) and all(
+        now == was or re.sub(r"\bvitest run\b", "vitest", now) == was
+        for was, now in zip(plain, middle))
+
+
 def load_yaml_text(text: str):
     return yaml.load(text, Loader=analyze.Loader)
 
@@ -465,16 +527,16 @@ def check_edits(checkout: Path, plan: dict):
                 for k, v in (original.get("devDependencies") or {}).items():
                     if (edited.get("devDependencies") or {}).get(k) != v:
                         problems.append(f"{path}: devDependencies.{k} changed")
-                for k, v in (original.get("scripts") or {}).items():
-                    new = (edited.get("scripts") or {}).get(k)
-                    if new == v:
+                scripts = original.get("scripts") or {}
+                new_scripts = edited.get("scripts") or {}
+                # [ADR 0179] X, preX and postX, when their move into X:checked is init's exact one.
+                moved = {k for x in scripts if pre_post_moved(scripts, new_scripts, x)
+                         for k in (x, f"pre{x}", f"post{x}")}
+                for k, v in scripts.items():
+                    new = new_scripts.get(k)
+                    if new == v or k in moved:
                         continue
-                    # hushrun run in front, a bare vitest made `vitest run` (C-15), or the hook's
-                    # install after a script that was there (C-24).
-                    # [ADR 0051] A workspace package's script names its scope and no check.
-                    unwrapped = WRAP.sub("", re.sub(r"hushrun run (?:--scope \S+ )?-- ", "", new or ""))
-                    if new is None or (unwrapped != v and re.sub(r"\bvitest run\b", "vitest", unwrapped) != v
-                                       and not new.startswith(v + " && (")):
+                    if not isinstance(new, str) or not isinstance(v, str) or not script_kept(v, new):
                         problems.append(f"{path}: scripts.{k} changed beyond hushrun run")
     return problems
 

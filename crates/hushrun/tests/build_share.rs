@@ -1695,6 +1695,72 @@ fn a_sandbox_whose_network_adds_the_credential_reads_the_shared_store_and_upload
     assert!(!b.root.join("build.json").exists());
 }
 
+// covers: B-25
+#[test]
+fn a_sandbox_with_a_token_sent_with_no_key_reads_the_shared_store_and_uploads_nothing() {
+    // `HUSHRUN_AUTH=bearer` (C-141): `HUSHRUN_TOKEN` is an agent token sent with no key, as the
+    // results requests send it. Build requests carry it too, and the run is an agent token's
+    // that reads only, as with `HUSHRUN_AUTH=proxy` (ADR 0193).
+    let fake = FakeBuild::start();
+    let dir = tempfile::tempdir().unwrap();
+    let a = Machine::new(dir.path(), "a", None);
+    let (code, stderr) = a.build(&fake);
+    assert_eq!(code, 0, "{stderr}");
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    let bearer = |cmd: &mut assert_cmd::Command| {
+        cmd.env("HUSHRUN_TOKEN", FakeBuild::AGENT_TOKEN)
+            .env("HUSHRUN_AUTH", "bearer");
+    };
+    let mut status = b.hushrun(&fake);
+    bearer(&mut status);
+    let status = status
+        .env_remove("HUSHRUN_BUILD")
+        .args(["build", "status", "--format", "json"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["sharing"]["mode"], "on", "{status}");
+    assert!(
+        status["sharing"]["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("uploads nothing")),
+        "{status}"
+    );
+    let before = fake.seen().len();
+    let stderr = sandbox_run(&b, &fake, bearer);
+    assert!(
+        stderr.contains("2 of 2 crates reused (2 from the shared store)"),
+        "{stderr}"
+    );
+    std::fs::write(
+        b.repo.join("app/src/lib.rs"),
+        "pub fn four() -> u32 {\n    dep::two() * 2 + 0\n}\n",
+    )
+    .unwrap();
+    let stderr = sandbox_run(&b, &fake, bearer);
+    assert!(stderr.contains("1 of 2 crates reused"), "{stderr}");
+    assert!(!stderr.contains("sharing stopped"), "{stderr}");
+    let seen = &fake.seen()[before..];
+    assert!(seen.iter().any(|s| s.route == route::OPEN), "{seen:?}");
+    // Every request to the backend carried the token as it is, with no machine's signature; a
+    // pack comes from storage with what its signed address holds.
+    let sent = format!("Bearer {}", FakeBuild::AGENT_TOKEN);
+    let odd: Vec<_> = seen
+        .iter()
+        .filter(|s| s.route != route::STORE_GET)
+        .filter(|s| s.authorization.as_deref() != Some(sent.as_str()) || s.signature.is_some())
+        .map(|s| (&s.method, &s.route, &s.authorization, &s.signature))
+        .collect();
+    assert!(odd.is_empty(), "{odd:?}");
+    assert!(
+        !seen
+            .iter()
+            .any(|s| s.route == route::BEGIN || s.route == route::HINTS),
+        "{seen:?}"
+    );
+    assert!(!b.root.join("build.json").exists());
+}
+
 /// Signs a person in on `m` for the fake's host, as `hushrun login` leaves the machine.
 fn sign_in(m: &Machine, fake: &FakeBuild) {
     let mut hosts = serde_json::Map::new();
