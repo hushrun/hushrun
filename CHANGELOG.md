@@ -68,6 +68,13 @@ codes, environment variables, event formats, the ledger layout) are listed first
 - **No unkeyed-values line from a run that uploads nothing** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
   B-24): `build: N crates stay on this machine: their outputs hold the value of …` is said only by a
   run that would upload; a sandbox whose network adds the credential reads only.
+- **A `go` command no longer hangs when `close` finds a request still open** (B-40): the Go cache
+  program answered the requests a silent handler left open while it held the lock that each answer
+  takes, so `close` waited on itself and the `go` command never ended. It happened only when a
+  handler showed no life for the whole budget and `close` came before the watchdog answered.
+- **Build reuse honours `HUSHRUN_AUTH=bearer` too** ([ADR 0197](docs/adr/0197-a-token-sent-with-no-key-is-a-build-credential-too.md),
+  B-25): a token sent with no key is an agent token's that reads only, as with `proxy`, and build
+  requests carry it as results lookups do. One function decides both modes for every client.
 
 ## [0.25.1] - 2026-12-05
 

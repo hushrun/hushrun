@@ -3039,9 +3039,20 @@ pub enum BuildCredential {
     /// B-48, B-49: GitLab CI, where only the job's ID token counts: the one home of what
     /// `HUSHRUN_ID_TOKEN` is for this run, usable or not.
     Gitlab(GitlabCi),
-    /// \[ADR 0141, ADR 0193\] `HUSHRUN_AUTH=proxy`: requests carry no token, and the sandbox's
-    /// network adds the agent token for the backend's host, as it does to the run's results
-    /// requests. No machine key is here to sign with, so the run reads and uploads nothing.
+    /// \[ADR 0141, ADR 0193\] An agent token with no machine key here, as the run's results
+    /// requests carry it ([`Keyless`]). Nothing here signs, so the run reads and uploads nothing.
+    Keyless(Keyless),
+}
+
+/// \[ADR 0141, ADR 0193\] An agent token with no machine key here (C-141): what its requests carry.
+/// One function decides it for the results client and every build client, `Server::keyless`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keyless {
+    /// `HUSHRUN_TOKEN` sent as it is, with no key: `HUSHRUN_AUTH=bearer`, or a placeholder the
+    /// hosted sandbox's network replaces.
+    Bearer(String),
+    /// `HUSHRUN_AUTH=proxy`: requests carry no token, and the sandbox's network adds the agent
+    /// token for the backend's host.
     Proxy,
 }
 
@@ -3102,14 +3113,15 @@ impl Backend {
     /// In CI that is the job's ID token and nothing else, also beside an agent token (B-31); in
     /// GitHub Actions with none, the credential is `None`, whatever token the job holds; in other
     /// CI with none, an agent token, which reads only. Elsewhere a person's or an agent's token; with
-    /// none, no access. With `HUSHRUN_AUTH=proxy`, the agent token the network adds, which reads
-    /// only (ADR 0193). `None` for a directory.
+    /// none, no access. With `HUSHRUN_AUTH=proxy` or `bearer`, an agent token with no key here,
+    /// which reads only (ADR 0193, [`Keyless`]). `None` for a directory.
     pub fn build_access(&self) -> Option<BuildAccess> {
         let Store::Server(server) = &self.store else {
             return None;
         };
         let url = LedgerUrl::parse(&server.base).ok()?;
         let agent_token = matches!(server.signer(), Signer::Agent);
+        let keyless = server.keyless();
         // B-48: a GitLab job is CI for build blocks, also where nothing else says CI.
         let (credential, agent) = if server.in_ci || server.gitlab.is_some() {
             match (server.oidc.clone(), server.token.clone()) {
@@ -3151,16 +3163,15 @@ impl Backend {
                 // Anywhere else in CI an agent token reads the org's blocks, and writes none
                 // (`hushrun_build::share::what_a_run_does`).
                 (None, Some(token)) if agent_token => (Some(BuildCredential::Token(token)), true),
-                // ADR 0193: so does the agent token the job's network adds, as one held would.
-                (None, None) if server.credential == Credential::Proxy => {
-                    (Some(BuildCredential::Proxy), true)
-                }
+                // ADR 0193: so does an agent token with no key here, sent with no key or added
+                // by the job's network, as one held would.
+                (None, _) if keyless.is_some() => (keyless.map(BuildCredential::Keyless), true),
                 (None, _) => (None, false),
             }
-        } else if server.credential == Credential::Proxy {
-            // ADR 0193: the credential the network adds is an agent token's (ADR 0141), the
-            // build requests' as the results requests'.
-            (Some(BuildCredential::Proxy), true)
+        } else if keyless.is_some() {
+            // ADR 0193: an agent token with no key here (ADR 0141), the build requests' as the
+            // results requests'.
+            (keyless.map(BuildCredential::Keyless), true)
         } else {
             let token = server.token.clone()?;
             (Some(BuildCredential::Token(token)), agent_token)
@@ -3616,7 +3627,24 @@ impl Server {
             )
     }
 
+    /// \[ADR 0141, ADR 0193\] The one place that decides whether this server's credential is an
+    /// agent token with no machine key here, and what its requests carry then: `HUSHRUN_TOKEN`
+    /// sent with no key (`Credential::Bearer`), or nothing, where the network adds it
+    /// (`Credential::Proxy`). The results client signs nothing for it ([`Server::signer`]) and
+    /// every build client takes it as an agent token's that reads only
+    /// ([`Backend::build_access`]).
+    fn keyless(&self) -> Option<Keyless> {
+        match (&self.credential, &self.token) {
+            (Credential::Bearer, Some(token)) => Some(Keyless::Bearer(token.clone())),
+            (Credential::Proxy, None) => Some(Keyless::Proxy),
+            _ => None,
+        }
+    }
+
     fn signer(&self) -> Signer {
+        if self.keyless().is_some() {
+            return Signer::Nobody;
+        }
         let Some(token) = self.token.as_deref() else {
             return Signer::Nobody;
         };
