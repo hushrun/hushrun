@@ -745,7 +745,9 @@ dependencies layer of its image (B-65), new bytes at every bake. E is the SHA-25
 1. the C driver's dry run: the line without its inputs (each object and library given by path)
    and its output, with `-o /nonexistent/hushrun-link -###`, the link's `PATH` and the variables
    the line set (`SDKROOT`, `LC_ALL`, …). Its **whole text**, every word, with rustc's temporary
-   folder names (`rustcXXXXXX`) and gcc's temporary files (`ccXXXXXX.res`) made fixed and roots
+   folder names (`rustcXXXXXX`) and gcc's temporary files (`ccXXXXXX.res`) made fixed, gcc's in
+   `/tmp` whatever absolute folder holds them ([ADR 0206]: gcc names them in `TMPDIR`, else
+   `TMP`, `TEMP`, `/tmp`, even in a dry run, and the link reads nothing from that folder), and roots
    and bases replaced by their names, also after an option's letters (`-L{…}`), in each line
    as a whole and only then taken apart at spaces, so a root whose path holds a space (a
    checkout under `My Projects/`) is replaced like any other. A command line of the dry run

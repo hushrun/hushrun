@@ -393,7 +393,9 @@ fn after_option(line: &str, placeholders: &dyn Fn(&str) -> String) -> Vec<usize>
 }
 
 /// `word` with each `/rustcXXXXXX` folder (rustc's temporary folder, six letters or digits)
-/// written `/rustcXXXXXX`, and each `/ccXXXXXX.` (gcc's temporary files) written `/ccXXXXXX.`.
+/// written `/rustcXXXXXX`, and each `/ccXXXXXX.` (gcc's temporary files) written
+/// `/tmp/ccXXXXXX.` wherever it lies (\[ADR 0206\]): gcc makes them in `TMPDIR` (else `TMP`,
+/// `TEMP`, `/tmp`), a folder of the machine's set-up that the link never reads from.
 fn fixed_temporary(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
     let mut rest = word;
@@ -411,6 +413,9 @@ fn fixed_temporary(word: &str) -> String {
                 None => ends.is_none_or(|c| c == '/' || !c.is_ascii_alphanumeric()),
             };
             if name.len() == 6 && name.chars().all(|c| c.is_ascii_alphanumeric()) && right_end {
+                if end.is_some() {
+                    in_fixed_temporary_folder(&mut out);
+                }
                 out.push_str(prefix);
                 out.push_str("XXXXXX");
                 rest = &after[6..];
@@ -420,6 +425,22 @@ fn fixed_temporary(word: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// \[ADR 0206\] `out`, which ends with the `/` before a gcc temporary file's name, with the
+/// absolute folder that holds the file written `/tmp/`: the folder starts after the last space,
+/// `=`, `,` or quote, and is left as it is when it doesn't start with `/` there.
+fn in_fixed_temporary_folder(out: &mut String) {
+    let folder = &out[..out.len() - 1];
+    let start = folder
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || matches!(c, '=' | ',' | '\'' | '"'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    if out[start..].starts_with('/') {
+        out.truncate(start);
+        out.push_str("/tmp/");
+    }
 }
 
 /// What [`items`] gathers, in order.
@@ -2127,7 +2148,7 @@ mod tests {
                      echo 'Using built-in specs.' >&2\n\
                      echo '{version}' >&2\n\
                      echo \"COMPILER_PATH={r}/gcc/\" >&2\n\
-                     echo \" {r}/gcc/collect2 -plugin {r}/gcc/liblto_plugin.so \\\"-plugin-opt={r}/gcc/lto-wrapper\\\" \\\"-plugin-opt=-fresolution=/tmp/ccAb12Cd.res\\\" {r}/lib/crt1.o $* -L{r}/lib {libraries}\" >&2"
+                     echo \" {r}/gcc/collect2 -plugin {r}/gcc/liblto_plugin.so \\\"-plugin-opt={r}/gcc/lto-wrapper\\\" \\\"-plugin-opt=-fresolution=${{TMPDIR:-/tmp}}/ccAb12Cd.res\\\" {r}/lib/crt1.o $* -L{r}/lib {libraries}\" >&2"
                 ),
             );
             // The `-lgcc_s` the line asks for.
@@ -2517,6 +2538,51 @@ mod tests {
         s.env = vec![("SDKROOT".into(), Some("/sdk/two".into()))];
         assert_ne!(s.digest(), one);
         assert_ne!(one, before);
+    }
+
+    // covers: B-37
+    #[test]
+    fn the_folder_gcc_makes_its_temporary_files_in_is_not_part_of_e() {
+        // ADR 0206: gcc names its temporary files in `TMPDIR` even in a dry run
+        // (`-fresolution=$TMPDIR/ccXXXXXX.res`), and a sandbox whose `TMPDIR` is another folder
+        // than CI's gave every build script and proc macro another E.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Setup::new(dir.path());
+        s.env = vec![("TMPDIR".into(), Some("/tmp".into()))];
+        let in_tmp = s.digest();
+        for other in [
+            "/tmp/agent-1000",
+            "/var/folders/xy/T/",
+            "/home/dev/.cache/tmp",
+        ] {
+            s.env = vec![("TMPDIR".into(), Some(other.into()))];
+            assert_eq!(s.digest(), in_tmp, "TMPDIR={other}");
+        }
+        s.env = vec![("TMPDIR".into(), None)];
+        assert_eq!(s.digest(), in_tmp, "TMPDIR unset");
+        // As gcc 13 writes it, quoted or not, and in the options it hands on.
+        let plain = |text: &str| text.to_owned();
+        for (text, fixed) in [
+            (
+                r#" /x/collect2 "-plugin-opt=-fresolution=/tmp/agent-tmp/cc9ATJJs.res" -lc"#,
+                "/x/collect2 -plugin-opt=-fresolution=/tmp/ccXXXXXX.res -lc",
+            ),
+            (
+                " /x/collect2 -plugin-opt=-fresolution=/tmp/ccAb12Cd.res -lc",
+                "/x/collect2 -plugin-opt=-fresolution=/tmp/ccXXXXXX.res -lc",
+            ),
+            (
+                "COLLECT_GCC_OPTIONS='/run/user/1000/ccQ1w2E3.o' '-pie'",
+                "COLLECT_GCC_OPTIONS='/tmp/ccXXXXXX.o' '-pie'",
+            ),
+        ] {
+            assert_eq!(normalize(text, &plain), fixed);
+        }
+        // A file named like one in a folder that is no path stays where it is.
+        assert_eq!(
+            normalize(" /x/collect2 -Tlib/ccAb12Cd.ld", &plain),
+            "/x/collect2 -Tlib/ccXXXXXX.ld"
+        );
     }
 
     // covers: B-37
