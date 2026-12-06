@@ -23,7 +23,7 @@ use crate::key::{Asked, Bound, Link, LinkLibrary, Observed, Place, PlaceKind, Re
 use crate::messages::{Line, Recorded, Recorder};
 use crate::model::{Class, Folder, Located, NotStored, Outcome, PassedThrough, Programs, RootName};
 use crate::origin::Origin;
-use crate::portable::{self, Portability, Reason};
+use crate::portable::{self, Portability, Reason, ValueProof};
 use crate::relay::{self, Answer, Request};
 use crate::restore::Restore;
 use crate::roots::{Machine, RootPaths, Roots, resolve_on_disk};
@@ -487,6 +487,48 @@ struct Produced {
     dep_info: depinfo::DepInfo,
     /// Whether the block may leave the machine.
     portability: Portability,
+}
+
+/// The folders whose values a block's second key holds (`bound`, B-24) for `reasons`: each
+/// folder an output or a record holds, and each base a variable the compile read names
+/// (`through_bases`, B-10). [`Reason::UnkeyedValue`] adds none, so a block's folders are the same
+/// whatever its values' proof said (ADR 0203).
+fn bound_of(reasons: &[Reason], through_bases: &[(String, String)], roots: &Roots) -> Vec<Bound> {
+    let mut bound: Vec<Bound> = Vec::new();
+    for reason in reasons {
+        match reason {
+            Reason::CargoHomeInOutput | Reason::CargoHomeInRecord => {
+                bound.push(Bound::CargoHome);
+            }
+            Reason::RustupHomeInOutput | Reason::RustupHomeInRecord => {
+                bound.push(Bound::RustupHome);
+            }
+            Reason::HomeInOutput | Reason::HomeInRecord => bound.push(Bound::Home),
+            Reason::ToolchainInOutput => bound.push(Bound::Toolchain),
+            Reason::VariableNamesBase => {
+                for (_, value) in through_bases {
+                    for name in roots.named(value) {
+                        match name {
+                            RootName::CargoHome => bound.push(Bound::CargoHome),
+                            RootName::Toolchain => bound.push(Bound::Toolchain),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bound
+}
+
+/// What a second compile changes to prove that the outputs don't depend on it.
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    /// B-10: each variable that names a root or a base, pointing at a link to the same place.
+    Linked(&'a [(String, String)]),
+    /// B-24, ADR 0203: each variable that holds a value found in the outputs, set to another.
+    Valued(&'a [String]),
 }
 
 /// An output searched (B-10): whether it holds a root, which folders that name the machine, and
@@ -1836,8 +1878,7 @@ impl Call<'_> {
                     self.record_unit(floor, outputs, &digests);
                 }
                 if trusted && keep == Keep::Store {
-                    let min_free = u64::from(self.current.min_free_gb).saturating_mul(1 << 30);
-                    facts.low_space = store.free_bytes().is_ok_and(|free| free < min_free);
+                    facts.low_space = self.current.low_space(store, self.ports.now());
                     if !facts.low_space {
                         let (stored, bytes, second) =
                             self.store(store, cx, roots, &produced, &recorded, rustc_ms);
@@ -2070,7 +2111,7 @@ impl Call<'_> {
             _ => None,
         };
         if !tied && !facts.changed && !through_roots.is_empty() && stored_before().is_none() {
-            tied = !self.prove(roots, &through_roots, &outputs)?;
+            tied = !self.prove(roots, Change::Linked(&through_roots), &outputs)?;
         }
         // A variable that names only a base is the same in every checkout of one person: it
         // never ties the block to a checkout. Whether its value left a trace in the outputs (a
@@ -2082,7 +2123,9 @@ impl Call<'_> {
             _ => match stored_before() {
                 Some(description) => description
                     .is_none_or(|d| d.portability.reasons.contains(&Reason::VariableNamesBase)),
-                None => !self.prove(roots, &through_bases, &outputs).unwrap_or(false),
+                None => !self
+                    .prove(roots, Change::Linked(&through_bases), &outputs)
+                    .unwrap_or(false),
             },
         };
         if tied {
@@ -2096,53 +2139,75 @@ impl Call<'_> {
         .into_iter()
         .collect::<Result<_, _>>()
         .map_err(|_| NotStored::Messages)?;
-        let asked = self.asked.as_ref().ok_or(NotStored::Key)?;
-        let portability = portable::portable(&portable::Facts {
-            class: inv.class(),
-            asked,
-            observed: &observed,
-            records: &records,
-            in_outputs: &in_outputs,
-            machine: roots.machine_needles(),
-            stand_ins: &roots.stand_ins(),
-            variable_names_base,
-            externs: &common.externs_portable,
-            unkeyed: &unkeyed,
-            native_cpu: self.native_cpu,
-            toolchain_in_output,
-            keyed_by_place: self.keyed_by_place,
-            searchable: inv.searchable(),
-        });
+        let (native_cpu, keyed_by_place) = (self.native_cpu, self.keyed_by_place);
+        let stand_ins = roots.stand_ins();
+        let decide = |asked: &Asked, proof: ValueProof| {
+            portable::portable(&portable::Facts {
+                class: inv.class(),
+                asked,
+                observed: &observed,
+                records: &records,
+                in_outputs: &in_outputs,
+                machine: roots.machine_needles(),
+                stand_ins: &stand_ins,
+                variable_names_base,
+                externs: &common.externs_portable,
+                unkeyed: &unkeyed,
+                native_cpu,
+                toolchain_in_output,
+                keyed_by_place,
+                searchable: inv.searchable(),
+                proof,
+            })
+        };
+        // B-24, ADR 0203: a value no key holds, found in the outputs, is proved as B-10 proves a
+        // variable that names a base, where the proof could let the block leave: the compile
+        // once more with every variable that holds it set to another value. The same bytes:
+        // the value is there by coincidence (a doc comment in a dependency), not read from the
+        // environment. Once per block: a block stored before with this key holds the verdict.
+        let if_same = decide(self.asked.as_ref().ok_or(NotStored::Key)?, ValueProof::Same);
+        let uploads = self
+            .current
+            .share
+            .relay()
+            .is_some_and(|share| !share.reads_only);
+        let proof = if !facts.changed && portable::worth_proving(&unkeyed, uploads, &if_same) {
+            let mut keyed = observed.clone();
+            keyed.bound = roots.bound(&bound_of(&if_same.reasons, &through_bases, roots));
+            let stored = keyed
+                .key()
+                .ok()
+                .and_then(|key| match store.block(&key) {
+                    Ok(Some(block)) => Description::from_value(&block.description),
+                    _ => None,
+                })
+                .and_then(|d| ValueProof::stored(&d.portability, &if_same.variables));
+            match stored {
+                Some(verdict) => verdict,
+                None if self.through_a_dependency(store, cx.seal.as_ref(), &unkeyed, &outputs) => {
+                    ValueProof::ThroughDependency
+                }
+                None => {
+                    let names = self.holding(&unkeyed, &tracked);
+                    match self.prove(roots, Change::Valued(&names), &outputs) {
+                        Ok(true) => ValueProof::Same,
+                        _ => ValueProof::Differed,
+                    }
+                }
+            }
+        } else {
+            ValueProof::NotTried
+        };
+        let portability = if proof == ValueProof::Same {
+            if_same
+        } else {
+            decide(self.asked.as_ref().ok_or(NotStored::Key)?, proof)
+        };
         // B-10: a block that holds a folder of this machine holds its value here. One store can
         // serve people with other homes, and one person can move a cargo home or a toolchain:
         // the block is keyed by those folders' values, so another value finds another block and
         // stores its own beside it.
-        let mut bound: Vec<Bound> = Vec::new();
-        for reason in &portability.reasons {
-            match reason {
-                Reason::CargoHomeInOutput | Reason::CargoHomeInRecord => {
-                    bound.push(Bound::CargoHome);
-                }
-                Reason::RustupHomeInOutput | Reason::RustupHomeInRecord => {
-                    bound.push(Bound::RustupHome);
-                }
-                Reason::HomeInOutput | Reason::HomeInRecord => bound.push(Bound::Home),
-                Reason::ToolchainInOutput => bound.push(Bound::Toolchain),
-                Reason::VariableNamesBase => {
-                    for (_, value) in &through_bases {
-                        for name in roots.named(value) {
-                            match name {
-                                RootName::CargoHome => bound.push(Bound::CargoHome),
-                                RootName::Toolchain => bound.push(Bound::Toolchain),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        observed.bound = roots.bound(&bound);
+        observed.bound = roots.bound(&bound_of(&portability.reasons, &through_bases, roots));
         if self.current.key_log.is_some() {
             self.keys.borrow_mut().in_outputs = in_outputs.into_iter().collect();
         }
@@ -2258,12 +2323,123 @@ impl Call<'_> {
         Ok(out)
     }
 
-    /// B-10's proof: the compile once more into a scratch folder, with each variable that named
-    /// a root pointing at a link to the same place. Same bytes: the block may move.
+    /// The variables a proof of values found in the outputs sets to others (B-24, ADR 0203):
+    /// every one whose value holds one of `found`'s values, whatever its name (the shell's `_`,
+    /// a CI system's own), so that no variable the search passes over can be where the value
+    /// came from; less those either key holds (the first key's, and `tracked`, those the
+    /// dep-info names), which another machine with another value finds by another key anyway,
+    /// and which changed would change the compile's real inputs.
+    fn holding(&self, found: &[String], tracked: &[&str]) -> Vec<String> {
+        let values: Vec<&[u8]> = found
+            .iter()
+            .filter_map(|name| self.env.get(name))
+            .map(OsStr::as_encoded_bytes)
+            .filter(|value| !value.is_empty())
+            .collect();
+        let keyed = self.asked.as_ref().map(|asked| &asked.env);
+        self.env
+            .names()
+            .filter(|name| !keyed.is_some_and(|keyed| keyed.contains_key(*name)))
+            .filter(|name| !tracked.contains(name))
+            .filter(|name| {
+                self.env.get(name).is_some_and(|value| {
+                    let value = value.as_encoded_bytes();
+                    values
+                        .iter()
+                        .any(|needle| value.windows(needle.len()).any(|w| w == *needle))
+                })
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether a crate this compile could load holds one of `found`'s values while it may not
+    /// leave its machine with them (B-24, ADR 0203): the value may have come in through it,
+    /// which a second compile of this block can't tell from a coincidence. The crates it could
+    /// load are its `--extern` files, and every library in a folder it searches for crates
+    /// (`-L dependency=`, `crate=` or none): rustc finds a dependency's dependencies there and can
+    /// inline their generics, constants and macros, whose bytes needn't pass through the direct
+    /// dependency's. The toolchain's folders and this compile's own outputs are left out.
+    ///
+    /// A crate is cleared, and not read, when its record still describes it and says it is
+    /// portable, or names a block whose description holds no `unkeyed-value` (none found, or
+    /// proved coincidental). Any other is searched, in chunks; one that can't be read holds the
+    /// value. Cost: a listing of each folder and a record read for each library, made only where
+    /// a proof would otherwise follow; the verdict is kept with the block.
+    fn through_a_dependency(
+        &self,
+        store: &Store,
+        seal: Option<&sidecar::Seal>,
+        found: &[String],
+        outputs: &[OutputFile],
+    ) -> bool {
+        let mut values: Vec<Vec<u8>> = found
+            .iter()
+            .filter_map(|name| self.env.get(name))
+            .map(|value| value.as_encoded_bytes().to_vec())
+            .filter(|value| !value.is_empty())
+            .collect();
+        values.sort();
+        values.dedup();
+        if values.is_empty() {
+            return false;
+        }
+        let inv = self.invocation;
+        let cwd = Path::new(inv.cwd());
+        let mut files: BTreeSet<PathBuf> = inv
+            .externs()
+            .iter()
+            .filter_map(|ext| ext.path.as_deref())
+            .map(|path| cwd.join(path))
+            .collect();
+        for search in inv.search_paths() {
+            use crate::invocation::SearchKind;
+            if !matches!(
+                search.kind,
+                SearchKind::Dependency | SearchKind::Crate | SearchKind::All
+            ) {
+                continue;
+            }
+            let dir = cwd.join(&search.path);
+            if self.in_sysroot(&dir) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            files.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+                path.extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|ext| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "dll"))
+            }));
+        }
+        for output in outputs {
+            files.remove(&output.path);
+        }
+        let cleared = |path: &Path| {
+            let Some(known) = sidecar::recorded(path, seal) else {
+                return false;
+            };
+            known.portable
+                || known
+                    .block
+                    .and_then(|key| store.block(&key).ok().flatten())
+                    .and_then(|block| Description::from_value(&block.description))
+                    .is_some_and(|d| !d.portability.reasons.contains(&Reason::UnkeyedValue))
+        };
+        let needles = crate::scan::Needles::new(values);
+        files
+            .iter()
+            .filter(|path| path.is_file())
+            .any(|path| !cleared(path) && needles.in_file(path).map_or(true, |hit| hit.is_some()))
+    }
+
+    /// B-10's proof, and B-24's of values no key holds (ADR 0203): the compile once more into a
+    /// scratch folder, with `change` made. Same bytes: what changed isn't in them.
     fn prove(
         &mut self,
         roots: &Roots,
-        vars: &[(String, String)],
+        change: Change<'_>,
         outputs: &[OutputFile],
     ) -> Result<bool, NotStored> {
         let inv = self.invocation;
@@ -2273,7 +2449,7 @@ impl Call<'_> {
             self.ports.pid(),
             epoch_ms(self.ports.now())
         ));
-        let result = self.prove_in(&scratch, roots, vars, outputs);
+        let result = self.prove_in(&scratch, roots, change, outputs);
         let _ = std::fs::remove_dir_all(&scratch);
         result
     }
@@ -2282,14 +2458,32 @@ impl Call<'_> {
         &mut self,
         scratch: &Path,
         roots: &Roots,
-        vars: &[(String, String)],
+        change: Change<'_>,
         outputs: &[OutputFile],
     ) -> Result<bool, NotStored> {
         let inv = self.invocation;
         let scratch_out = scratch.join("out");
         std::fs::create_dir_all(&scratch_out).map_err(|_| NotStored::PlaceCheck)?;
         let mut extra = self.added(roots);
-        let mut env = Vec::with_capacity(vars.len());
+        let mut env = Vec::new();
+        let vars = match change {
+            Change::Linked(vars) => vars,
+            Change::Valued(names) => {
+                // A value none of the variables has.
+                for (i, name) in names.iter().enumerate() {
+                    let mut other = format!("hushrun-proof-{i}");
+                    while names.iter().any(|name| {
+                        self.env
+                            .get(name)
+                            .is_some_and(|value| other.as_bytes() == value.as_encoded_bytes())
+                    }) {
+                        other.push('-');
+                    }
+                    env.push((OsString::from(name), OsString::from(other)));
+                }
+                &[]
+            }
+        };
         for (i, (name, value)) in vars.iter().enumerate() {
             let target = Path::new(inv.cwd()).join(value);
             // Only a variable that names one place can be pointed elsewhere.

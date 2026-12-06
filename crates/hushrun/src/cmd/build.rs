@@ -15,6 +15,7 @@ use hushrun_build::model::{Mode, ProgramsSetting};
 use hushrun_build::session;
 use hushrun_build::settings::{self, Overrides, SettingsError};
 use hushrun_build::store::{Status, Store};
+use hushrun_build::trim::Bound;
 
 use crate::cli::{
     BakeFrom, BuildArgs, BuildBakeArgs, BuildCommand, BuildManifestArgs, GlobalOpts, ShareWord,
@@ -2861,6 +2862,15 @@ fn status(global: &GlobalOpts, place: &Place) -> CmdResult {
         .copied()
         .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
         .collect();
+    // B-245: the store's bound, as a run here keeps it, and its volume.
+    let bound = effective.as_ref().map(|s| bound_here(s, in_ci));
+    let volume = place
+        .store
+        .as_ref()
+        .and_then(|store| Store::new(store).space().ok());
+    let cap = bound
+        .zip(volume)
+        .and_then(|(bound, volume)| bound.cap_bytes(volume.total));
     // Settings `hushrun run` can't read turn reuse off there: a configuration error.
     let exit = if saved.is_err() {
         Exit::Usage
@@ -2881,6 +2891,10 @@ fn status(global: &GlobalOpts, place: &Place) -> CmdResult {
             "variables_error": place.overrides.as_ref().err().map(ToString::to_string),
             "store": place.store,
             "keep_days": effective.as_ref().map(|s| s.keep_days),
+            "max_gb": effective.as_ref().and_then(|s| s.max_gb),
+            "max_bytes": cap,
+            "free_bytes": volume.map(|v| v.free),
+            "trim_below_free_bytes": bound.map(|b| b.start_free()),
             "programs": effective.as_ref().map(|s| s.programs.as_str()),
             "share": effective.as_ref().map(|s| s.share.as_str()),
             "sharing": effective.as_ref().map(|s| {
@@ -3013,6 +3027,15 @@ fn status(global: &GlobalOpts, place: &Place) -> CmdResult {
                 )
             ),
         );
+        line(
+            "limit",
+            limit_words(
+                effective,
+                in_ci,
+                cap,
+                place.overrides().is_some_and(|o| o.max_gb.is_some()),
+            ),
+        );
         let (word, why) = sharing_here(place, effective);
         line(
             "share",
@@ -3036,12 +3059,13 @@ fn status(global: &GlobalOpts, place: &Place) -> CmdResult {
         );
     }
     if let Some(held) = held {
+        let of = cap.map_or(String::new(), |cap| format!(", of at most {}", size(cap)));
         if held.blocks == 0 {
-            line("size", "empty".to_string());
+            line("size", format!("empty{of}"));
         } else {
             line(
                 "size",
-                format!("{} in {}", size(held.bytes), blocks(held.blocks)),
+                format!("{} in {}{of}", size(held.bytes), blocks(held.blocks)),
             );
             line(
                 "used",
@@ -3137,6 +3161,52 @@ fn settings_failure(err: SettingsError) -> Failure {
     Failure::new(exit, err)
 }
 
+/// The store's bound a run here keeps (B-245): in CI no cap and the job's floor, since the job's
+/// store goes with the job; elsewhere the settings'.
+fn bound_here(settings: &settings::Settings, in_ci: bool) -> Bound {
+    if in_ci {
+        Bound::of(Some(0), session::CI_MIN_FREE_GB)
+    } else {
+        Bound::of(settings.max_gb, settings.min_free_gb)
+    }
+}
+
+/// `hushrun build status`'s line of the store's bound (B-245).
+fn limit_words(
+    effective: &settings::Settings,
+    in_ci: bool,
+    cap: Option<u64>,
+    overridden: bool,
+) -> String {
+    let bound = bound_here(effective, in_ci);
+    let cap = match (cap, effective.max_gb) {
+        _ if in_ci => "no cap in CI, where the job's store goes with the job".to_string(),
+        (_, Some(0)) => "no cap (max_gb: 0)".to_string(),
+        (Some(cap), Some(_)) => format!("at most {}", size(cap)),
+        (Some(cap), None) => format!(
+            "at most {}, {}% of the disk",
+            size(cap),
+            hushrun_build::trim::DEFAULT_PERCENT
+        ),
+        (None, _) => "a tenth of the disk, whose size can't be read here".to_string(),
+    };
+    let named = if overridden {
+        " (HUSHRUN_BUILD_MAX_GB)"
+    } else {
+        ""
+    };
+    let free = if bound.floor == 0 {
+        String::new()
+    } else {
+        format!(
+            "; below {} GB free, the blocks used least recently go until {} GB are",
+            bound.start_free() >> 30,
+            bound.stop_free() >> 30
+        )
+    };
+    format!("{cap}{named}{free}")
+}
+
 fn held_json(held: &Status) -> Value {
     serde_json::to_value(held).unwrap_or(Value::Null)
 }
@@ -3160,23 +3230,7 @@ fn blocks(n: u64) -> String {
 
 /// A size as people read it: bytes, KB, MB, GB or TB, in thousands as file managers count.
 pub(crate) fn size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} bytes");
-    }
-    // Tenths of the unit, in whole numbers.
-    let mut unit = 0;
-    let mut scaled = bytes;
-    while scaled >= 1_000_000 && unit < UNITS.len() - 1 {
-        scaled /= 1000;
-        unit += 1;
-    }
-    let tenths = scaled / 100;
-    if tenths < 100 {
-        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
-    } else {
-        format!("{} {}", tenths / 10, UNITS[unit])
-    }
+    hushrun_build::trim::size(bytes)
 }
 
 #[cfg(test)]

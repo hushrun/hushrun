@@ -8,6 +8,19 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Changed
 
+- **A block whose outputs hold a variable's value by coincidence goes up after a second compile**
+  ([ADR 0203](docs/adr/0203-a-value-in-the-outputs-by-coincidence-is-proved-by-a-second-compile.md),
+  B-24): a value no key holds found in a block's outputs, such as `SHELL=/bin/bash` or
+  `DEBIAN_FRONTEND=noninteractive` in the doc comments of mdBook's dependencies, no longer keeps
+  the block on its machine when the compile, made once more with every variable holding that
+  value set to another, writes the same bytes. Other bytes keep it there, as before. The proof
+  costs one compile per such crate, once per block, and is made only in a run that uploads, for a
+  block nothing else keeps here, never for a name that reads like a secret, and never where a
+  crate the compile could load (its dependencies and theirs) holds the value and may not leave
+  with it (the value may have come in through it). The block's
+  description records the verdict (`"proof": "same"`, `"differed"` or `"through-dependency"`,
+  additive).
+
 - **Clippy's checks of a workspace's crates are reused wherever the toolchain lies** ([ADR 0200](docs/adr/0200-clippys-driver-under-one-name.md),
   B-161): in a run with build reuse, `cargo clippy` hands cargo its driver through a link at
   `/tmp/hushrun-clippy-<the driver's digest>/clippy-driver`, the same path on every Unix machine
@@ -28,6 +41,26 @@ codes, environment variables, event formats, the ledger layout) are listed first
   where `-lSystem`'s places leave the key), so those compile once more and are stored again.
 
 ### Fixed
+
+- **The build store no longer fills the disk** ([ADR 0205](docs/adr/0205-the-store-stays-under-a-cap-and-gives-free-space-back.md),
+  B-245, B-14, B-21, B-22): the local store kept every block for 15 days whatever its size, and
+  reached 131.8 GB in a day on a 926 GiB Mac, which filled the disk twice. It now stays under a
+  cap, a tenth of its disk unless `max_gb` in `build.json` or `HUSHRUN_BUILD_MAX_GB` says
+  otherwise (0: none), and gives space back when the disk has less than twice `min_free_gb` free
+  (20 GB unless set) until three times is free. The blocks used least recently go first; never
+  one used in the last 10 minutes, one waiting to go up while anything else can, or one a build is
+  reading, which now holds it with a shared lock (B-14's expiry passes it over too). A trim runs
+  after each run and before a block is stored, at most every 10 minutes, every minute while space
+  is short. `hushrun build status` names the cap beside the size, and a run that removed blocks
+  says once how many and why. A CI job's store has no cap: it goes with the job.
+
+- **A large run's record is no longer delayed by the requests before COMMAND** ([ADR 0204](docs/adr/0204-a-runs-record-has-a-budget-of-its-own.md),
+  L-4): `hushrun run` had one 10 s budget for all of its requests, so a test run that planned its
+  reuse (the units lookup of about 3,950 keys, the hints) left its record, minutes later, about
+  1.2 s, and said `its record is delayed: … took longer than this command's 10 s budget`. The
+  budget now starts over when COMMAND ends: the record and what follows have 10 s of their own.
+  Measured on this repository's macOS tests: the lookup takes about 0.6 s, the record of 2,005
+  tests 6.3 s.
 
 - **A delayed run keeps its test results** ([ADR 0198](docs/adr/0198-a-large-runs-record-answers-before-its-test-results-are-written.md),
   C-143): a run with test files' or tests' results whose record didn't reach hushrun's server, or

@@ -1602,6 +1602,61 @@ fn low_free_space_stores_nothing() {
     assert_eq!(w.blocks(), 0);
 }
 
+// covers: B-22, B-245
+#[test]
+fn low_free_space_gives_back_blocks_unused_lately_and_the_run_says_so_once() {
+    let w = world_with(Mode::On, |s| s.min_free_gb = u32::MAX);
+    // A block last used an hour ago, and one used a minute ago, by another build.
+    let source = w.dir.path().join("old.rlib");
+    fs::write(&source, vec![7u8; 4096]).unwrap();
+    let description = serde_json::json!({ "repository": "test/repo" });
+    let file = |n: &str| crate::store::NewFile {
+        name: n.into(),
+        source: source.clone(),
+    };
+    let (old, recent) = (Digest::of(b"old"), Digest::of(b"recent"));
+    let now = SystemTime::now();
+    w.store()
+        .publish(
+            &old,
+            &description,
+            &[file("libold.rlib")],
+            now - Duration::from_secs(3600),
+        )
+        .unwrap();
+    w.store()
+        .publish(
+            &recent,
+            &description,
+            &[file("librecent.rlib")],
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+    let ws = w.checkout("ws");
+    settle();
+    let r = w.call(&ws, "a", &[]);
+    // Below the floor nothing is stored, as before; on the way, the trim gave back what it
+    // could: not the block another build used a minute ago.
+    assert_eq!(r.outcome(), not_stored(NotStored::LowSpace));
+    assert!(w.store().last_used(&old).is_none());
+    assert!(w.store().last_used(&recent).is_some());
+    // Within the minute the next compile doesn't trim again.
+    let r = w.call(&ws, "a", &[]);
+    assert_eq!(r.outcome(), not_stored(NotStored::LowSpace));
+    let summary = w.session.finish(SystemTime::now());
+    let said: Vec<&String> = summary
+        .lines()
+        .iter()
+        .filter(|line| line.contains("removed from the store"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", summary.lines());
+    assert!(said[0].starts_with("build: 1 block (4.0 KB) "), "{said:?}");
+    assert!(
+        said[0].contains("because the disk had less than"),
+        "{said:?}"
+    );
+}
+
 /// A checkout at `rest` whose `--extern sqlx` file has the same bytes in every checkout. The
 /// table of known macros goes by the extern's name: sqlx's read the first `.env` found walking up
 /// from the package and from the working directory (B-6 `declared`).
@@ -5618,6 +5673,276 @@ fn a_run_that_uploads_nothing_says_nothing_of_the_unkeyed_values_that_would_hold
             .iter()
             .any(|line| line.contains("FOO_TOKEN, which no key holds"));
         assert_eq!(line, said, "{reads_only}: {:?}", summary.lines());
+    }
+}
+
+/// How a run takes part in a shared store, for [`with_value_by_chance`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sharing {
+    Uploads,
+    ReadsOnly,
+    Not,
+}
+
+/// [ADR 0203] One compile of library `a` whose source holds `value` (a doc comment that happens
+/// to hold it, as `clap_complete`'s holds `/bin/bash`), with `name` set to it; `leak`, a variable
+/// the compile also writes into its outputs without the dep-info naming it. The relay that heard
+/// of the block, and what it was told.
+fn with_value_by_chance(
+    vars: &[(&str, &str)],
+    value: &str,
+    leak: Option<&str>,
+    sharing: Sharing,
+) -> (World, Result, Rc<RefCell<RelayStandIn>>, PathBuf) {
+    let mut w = world(Mode::On);
+    match sharing {
+        Sharing::Uploads => w.share_as("acme", false),
+        Sharing::ReadsOnly => w.share_as("acme", true),
+        Sharing::Not => {}
+    }
+    let ws = w.checkout("ws");
+    fs::write(
+        ws.join("a/src/lib.rs"),
+        format!("//! Completes for a shell such as `{value}`.\nmod foo;\n"),
+    )
+    .unwrap();
+    w.plan(
+        "a",
+        Plan {
+            leak_var: leak.map(str::to_string),
+            ..Plan::default()
+        },
+    );
+    settle();
+    let relay = relay_answering(|_| Some(Answer::Ok));
+    let r = call_by_chance(&w, &ws, vars, &relay, false);
+    assert_eq!(r.outcome(), STORED, "{}", r.stderr);
+    (w, r, relay, ws)
+}
+
+fn call_by_chance(
+    w: &World,
+    ws: &Path,
+    vars: &[(&str, &str)],
+    relay: &Rc<RefCell<RelayStandIn>>,
+    audit: bool,
+) -> Result {
+    let vars: Vec<(String, String)> = vars
+        .iter()
+        .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+        .collect();
+    let stand_in = relay.clone();
+    w.call_with(ws, "a", &[], move |fake| {
+        from_a_registry(fake);
+        fake.vars.extend(vars);
+        fake.relay = Some(stand_in);
+        fake.audit = audit;
+    })
+}
+
+/// Whether the relay was told of a block that may leave the machine.
+fn heard_portable(relay: &Rc<RefCell<RelayStandIn>>) -> bool {
+    relay
+        .borrow()
+        .asked
+        .iter()
+        .any(|r| matches!(r, Request::Built { portable: true, .. }))
+}
+
+// covers: B-24
+#[test]
+fn a_value_in_the_outputs_by_chance_is_proved_by_a_second_compile_and_the_block_may_leave() {
+    // ADR 0203: `/bin/bash` is in a dependency's doc comment, so in its metadata; a second
+    // compile with `SHELL` set to another value gives the same bytes, and the block goes up.
+    let shell = [("SHELL", "/bin/bash")];
+    let (w, r, relay, _) = with_value_by_chance(&shell, "/bin/bash", None, Sharing::Uploads);
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert_eq!(r.seen.compiles.len(), 2, "the compile and its proof");
+    assert!(portable.portable, "{portable:?}");
+    assert_eq!(portable.variables, ["SHELL"], "named, with the verdict");
+    assert_eq!(portable.proof, crate::portable::ValueProof::Same);
+    assert!(heard_portable(&relay));
+    let counts = session::Counts::of(Mode::On, 0, &w.session.current().entries());
+    assert_eq!(counts.unkeyed, 0);
+
+    // The same compile that also writes `SHELL`'s value into its outputs: the second compile's
+    // bytes differ, and the block stays here as before.
+    let (_, r, relay, _) =
+        with_value_by_chance(&shell, "/bin/bash", Some("SHELL"), Sharing::Uploads);
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert_eq!(r.seen.compiles.len(), 2);
+    assert!(!portable.portable, "{portable:?}");
+    assert_eq!(portable.variables, ["SHELL"]);
+    assert_eq!(portable.proof, crate::portable::ValueProof::Differed);
+    assert!(!heard_portable(&relay));
+
+    // Another variable with the same value, one the search doesn't look for (the shell's `_`),
+    // is what the compile writes: it is changed in the proof too, and the block stays.
+    let (_, r, relay, _) = with_value_by_chance(
+        &[("SHELL", "/bin/bash"), ("_", "/bin/bash")],
+        "/bin/bash",
+        Some("_"),
+        Sharing::Uploads,
+    );
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert!(!portable.portable, "{portable:?}");
+    assert_eq!(portable.variables, ["SHELL"]);
+    assert!(!heard_portable(&relay));
+}
+
+// covers: B-24
+#[test]
+fn a_value_by_chance_is_proved_only_where_the_block_could_leave() {
+    let shell = [("SHELL", "/bin/bash")];
+    // A run that uploads nothing, and one that doesn't share: no block would go up.
+    for sharing in [Sharing::ReadsOnly, Sharing::Not] {
+        let (_, r, _, _) = with_value_by_chance(&shell, "/bin/bash", None, sharing);
+        let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+        assert_eq!(r.seen.compiles.len(), 1, "{sharing:?}");
+        assert_eq!(portable.variables, ["SHELL"], "{sharing:?}");
+        assert!(portable.proof.not_tried(), "{sharing:?}");
+    }
+    // A secret's value stays here even where it is in the sources: the block would carry it.
+    let (_, r, relay, _) = with_value_by_chance(
+        &[("FOO_TOKEN", "s3cr3t-value-1234")],
+        "s3cr3t-value-1234",
+        None,
+        Sharing::Uploads,
+    );
+    let portable = r.entry.as_ref().unwrap().portable.clone().unwrap();
+    assert_eq!(r.seen.compiles.len(), 1);
+    assert_eq!(portable.variables, ["FOO_TOKEN"]);
+    assert!(!heard_portable(&relay));
+}
+
+// covers: B-24
+#[test]
+fn a_value_a_dependency_holds_and_may_not_take_away_is_never_proved_in_its_dependents() {
+    // ADR 0203: `a` writes `SHELL`'s value into its bytes, as a proc macro that reads it while it
+    // expands does, and stays here. `b`, built against it, holds the value too (a constant of
+    // `a`'s inlined), though its own compile reads nothing of `SHELL`: a second compile of `b`
+    // with another value gives the same bytes, and the value would leave the machine inside `b`.
+    // Where `a` holds it by coincidence and may leave, `b` is proved as any block is.
+    for (leak, b_leaves) in [(Some("SHELL"), false), (None, true)] {
+        let shell = [("SHELL", "/bin/bash")];
+        let (w, a, relay, ws) = with_value_by_chance(&shell, "/bin/bash", leak, Sharing::Uploads);
+        let a = a.entry.unwrap().portable.unwrap();
+        assert_eq!(a.portable, leak.is_none(), "{leak:?}: {a:?}");
+        fs::create_dir_all(ws.join("b/src")).unwrap();
+        fs::write(
+            ws.join("b/src/lib.rs"),
+            "pub const SHELL: &str = \"/bin/bash\";\n",
+        )
+        .unwrap();
+        settle();
+        let ext = format!("a={}", w.rlib(&ws, "a").display());
+        let stand_in = relay.clone();
+        let r = w.call_with(&ws, "b", &["--extern", &ext], move |fake| {
+            from_a_registry(fake);
+            fake.vars.insert("SHELL".into(), "/bin/bash".into());
+            fake.relay = Some(stand_in);
+        });
+        assert_eq!(r.outcome(), STORED, "{}", r.stderr);
+        let b = r.entry.unwrap().portable.unwrap();
+        assert_eq!(b.portable, b_leaves, "{leak:?}: {b:?}");
+        assert_eq!(b.variables, ["SHELL"], "{leak:?}");
+        // Only a proof that could let it go costs a compile.
+        assert_eq!(
+            r.seen.compiles.len(),
+            if b_leaves { 2 } else { 1 },
+            "{leak:?}"
+        );
+        let proof = if b_leaves {
+            crate::portable::ValueProof::Same
+        } else {
+            crate::portable::ValueProof::ThroughDependency
+        };
+        assert_eq!(b.proof, proof, "{leak:?}");
+    }
+}
+
+// covers: B-24
+#[test]
+fn a_value_an_indirect_dependency_holds_and_may_not_take_away_is_never_proved_either() {
+    // ADR 0203: `c` writes `SHELL`'s value into its bytes and stays here. `m` is built against
+    // `c`, and its bytes don't hold the value; `b` is built against `m` alone, and holds it (a
+    // generic or a constant of `c`'s that rustc found through `-L dependency=` and inlined).
+    // Where `c` holds it by coincidence, and may leave, `b` is proved as any block is: the
+    // mdBook case, a doc comment in a dependency of a dependency.
+    for (leak, b_leaves) in [(Some("SHELL"), false), (None, true)] {
+        let mut w = world(Mode::On);
+        w.share_as("acme", false);
+        let ws = w.checkout("ws");
+        for (name, source) in [
+            ("c", "//! Completes for a shell such as `/bin/bash`.\n"),
+            ("m", "pub fn m() {}\n"),
+            ("b", "pub const SHELL: &str = \"/bin/bash\";\n"),
+        ] {
+            fs::create_dir_all(ws.join(name).join("src")).unwrap();
+            fs::write(ws.join(name).join("src/lib.rs"), source).unwrap();
+        }
+        w.plan(
+            "c",
+            Plan {
+                leak_var: leak.map(str::to_string),
+                ..Plan::default()
+            },
+        );
+        settle();
+        let relay = relay_answering(|_| Some(Answer::Ok));
+        let call = |name: &str, more: &[&str]| {
+            let stand_in = relay.clone();
+            let r = w.call_with(&ws, name, more, move |fake| {
+                from_a_registry(fake);
+                fake.vars.insert("SHELL".into(), "/bin/bash".into());
+                fake.relay = Some(stand_in);
+            });
+            assert_eq!(r.outcome(), STORED, "{name}: {}", r.stderr);
+            r
+        };
+        let c = call("c", &[]).entry.unwrap().portable.unwrap();
+        assert_eq!(c.portable, leak.is_none(), "{leak:?}: {c:?}");
+        let ext = format!("c={}", w.rlib(&ws, "c").display());
+        let m = call("m", &["--extern", &ext])
+            .entry
+            .unwrap()
+            .portable
+            .unwrap();
+        assert!(m.portable && m.variables.is_empty(), "{leak:?}: {m:?}");
+        let ext = format!("m={}", w.rlib(&ws, "m").display());
+        let r = call("b", &["--extern", &ext]);
+        let b = r.entry.unwrap().portable.unwrap();
+        assert_eq!(b.portable, b_leaves, "{leak:?}: {b:?}");
+        assert_eq!(b.variables, ["SHELL"], "{leak:?}");
+        assert_eq!(
+            r.seen.compiles.len(),
+            if b_leaves { 2 } else { 1 },
+            "{leak:?}"
+        );
+        let proof = if b_leaves {
+            crate::portable::ValueProof::Same
+        } else {
+            crate::portable::ValueProof::ThroughDependency
+        };
+        assert_eq!(b.proof, proof, "{leak:?}");
+    }
+}
+
+// covers: B-24
+#[test]
+fn a_value_by_chance_is_proved_once_per_block() {
+    for leak in [None, Some("SHELL")] {
+        let shell = [("SHELL", "/bin/bash")];
+        let (w, first, relay, ws) =
+            with_value_by_chance(&shell, "/bin/bash", leak, Sharing::Uploads);
+        let verdict = first.entry.unwrap().portable.unwrap();
+        // The audit compiles the block it found again: the verdict stored with it holds.
+        fs::remove_file(w.rlib(&ws, "a")).unwrap();
+        let again = call_by_chance(&w, &ws, &shell, &relay, true);
+        let entry = again.entry.unwrap();
+        assert!(entry.found, "{leak:?}: {entry:?}");
+        assert_eq!(again.seen.compiles.len(), 1, "{leak:?}");
+        assert_eq!(entry.portable.unwrap(), verdict, "{leak:?}");
     }
 }
 

@@ -1501,7 +1501,22 @@ fn a_short_value_a_proc_macro_read_without_saying_never_reaches_another_machine(
     // Held back, the variable named and its value nowhere.
     assert!(stderr.contains("stay on this machine"), "{stderr}");
     assert!(stderr.contains("GREETING"), "{stderr}");
-    assert!(!stderr.contains("hold the value of prod"), "{stderr}");
+    assert!(!stderr.contains("prod-eu-west-1"), "{stderr}");
+    // `app` holds the value the proc macro read; `show` holds it through `app`, which a second
+    // compile of `show` can't tell from a coincidence (ADR 0203): neither leaves, on any system.
+    let verdicts = a.may_leave();
+    for (crate_name, proof) in [("app", "differed"), ("show", "through-dependency")] {
+        let line = verdicts
+            .lines()
+            .find(|line| line.starts_with(&format!("\"{crate_name}\":")))
+            .unwrap_or_else(|| panic!("{crate_name}: {verdicts}"));
+        assert!(
+            line.contains(r#""portable":false"#)
+                && line.contains("unkeyed-value")
+                && line.contains(&format!(r#""proof":"{proof}""#)),
+            "{verdicts}"
+        );
+    }
     let b = Machine::with(dir.path(), "b", Some(&a.repo), greeting_workspace);
     let (printed, stderr) = greet(&b, &fake, "staging-us-e-1");
     assert!(

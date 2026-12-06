@@ -271,6 +271,13 @@ impl HttpLedger {
         self.io.wait_at_most(wait);
     }
 
+    /// \[ADR 0204\] The budget (L-4) starts over, for a wait of its own: `hushrun run` calls it
+    /// once COMMAND ended, so that its record and what follows have the whole budget, whatever
+    /// the requests before COMMAND took.
+    pub fn renew_budget(&self) {
+        self.io.renew_budget();
+    }
+
     /// `GET {base}`: the protocol, the ledger's URL and its repository.
     pub fn info(&self) -> Result<LedgerInfo, LedgerError> {
         self.io.run(async {
