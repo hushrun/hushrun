@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-06
+
 ### Changed
 
 - **A block whose outputs hold a variable's value by coincidence goes up after a second compile**
