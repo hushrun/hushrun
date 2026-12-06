@@ -277,7 +277,12 @@ metadata can't be found, and a tied proc macro,
   the C runtime the standard library asks for (`-lc`, `-lm`, `-lrt`, `-lpthread`, `-ldl`,
   `-lutil`, `-lgcc_s`, `-lgcc`, `-lgcc_eh`, `-lSystem`), with what their scripts name, and the
   folders themselves are, like E, the linker and the SDK, left out of what a dependent names a
-  movable proc macro by; any other library found there, which a crate asked for, is in it. *Rests
+  movable proc macro by; any other library found there, which a crate asked for, is in it.
+  [ADR 0199] When E is known the C runtime's places are not in the key either: E holds the file
+  `ld` takes for each of those names, found again at every link and lookup (B-37), and a place
+  it doesn't take decides nothing (a static `libc.a` beside `libc.so` in a dynamic link, which a
+  glibc patch release rewrites). They stay in the hint, for B-11, and in the key where E is
+  unknown. *Rests
   on:* the standard library calling the C runtime for services whose answer, for one input,
   doesn't follow its version. *Breaks if:* a macro's expansion depended on the C library's version
   (a locale, a time zone): B-24's inputs not told;
@@ -795,6 +800,42 @@ dependencies layer of its image (B-65), new bytes at every bake. E is the SHA-25
    `System/Library/CoreServices/SystemVersion.plist` by content, and the `-platform_version`
    triple.
 
+[ADR 0199] **A shared library of the GNU C Library** (an ELF shared library that defines a version
+named `GLIBC_` and a digit: `libc.so.6`, `libm.so.6`, the loader `ld-linux-x86-64.so.2`, …) is in
+the list, wherever it is met (a library a program on the way loads, a program's loader, a library
+a `-l` or a script leads to), by its **interface and release** instead of its SHA-256, and its
+entry says so (`by`: `glibc-interface`). That is: its ELF header (class, byte order, OS ABI and
+its version, type, machine, flags); the release its banner names, the version after
+`release version ` (`2.39`), without the words before it, which carry a distribution's patch level
+(`Ubuntu GLIBC 2.39-0ubuntu8.12`); its `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH`,
+`DT_FLAGS` and `DT_FLAGS_1`; the versions it defines and those it needs; the digest of its
+`.note.gnu.property` and of its processor attributes section; and each dynamic symbol by name,
+version and whether that version is hidden, binding and type, visibility, and whether it is
+undefined, absolute, common or defined, with the size of an object, a thread-local or a common
+symbol, and an object's or thread-local's alignment as a linker derives it for a copy (its
+section's, lowered to the largest power of two its address is a multiple of). No address and no
+function's size: a linker writes a reference to a shared library's function with neither. One
+function computes it (`linkenv::c_library_identity`), remembered in a process by path and stat.
+So two patch releases of one glibc release with the same interface are one E (Ubuntu 24.04's
+`libc6` `2.39-0ubuntu8.9` and `8.12`, whose `libc.so.6` and loader hold other code and one function
+of another size, and whose start files, `libc_nonshared.a` and scripts are the same bytes), and
+another release, a symbol or version more or less, or an object of another size is another. A
+static `libc.a`, the start files, `libc_nonshared.a` and any library that defines no such version
+(musl's `libc.so`, `libgcc_s.so.1`) stay by SHA-256: what a link copies into its output is in E by
+its bytes. *Rests on:* a linker taking from a shared library only what this lists: the names,
+versions and symbols that decide which references it binds, the version each records and the
+`DT_NEEDED` it writes, and an object's size and alignment, which decide a copy relocation (the
+same objects linked against either of those Ubuntu packages gave the same bytes with GNU `ld`
+2.42 and `rust-lld`: a proc macro, a build script, and C programs as PIE and not, with a copy
+relocation and a function whose address is taken; and mdBook's 572 blocks baked in the one image,
+each compiled and linked again in the other, 59 of them linked, were the same bytes); and a
+linker program loading two patch releases of one glibc release behaving alike, as it already does
+with the different code one `libc.so.6` runs on two CPUs (its string and memory functions are
+chosen by CPU as it loads, `IFUNC`), which E never held. *Breaks if:* a linker read more of a
+shared library than this lists; or a patch release changed the result a function a linker program
+calls gives for that program's input, beyond a crash or a vulnerability fixed: that program would
+write other bytes for one E, which the audit (B-16) finds.
+
 Where a file lies is in E only as far as the dry run's text says it (two installs of one image
 have the same text); the places searched and found empty are not in it. A file that appears
 earlier in a search (another `ld` earlier on `PATH`, a newer GCC beside the old one) changes
@@ -841,7 +882,9 @@ The first link of a run also hashes what no earlier link of the run did, about 2
 (`rust-lld` 122 MB, `libLTO.dylib` 69 MB) and 330 MB on Linux (`libLLVM` 155 MB, which the
 toolchain's tools load): 0.4 to 0.5 s on Linux and about 0.7 s on this Mac, whose SHA-256 is
 slow under load. A file of 8 MiB or more is hashed under a lock on its run digest's name, so the
-links a cold build starts at once hash it once and the others wait for it and read it.
+links a cold build starts at once hash it once and the others wait for it and read it. Reading a
+GNU C Library's interface costs about 1 ms for Ubuntu 24.04's `libc.so.6` (3156 symbols) and less
+for the others, once per process for each library and stat.
 
 **B-19 Every failure runs rustc.** An error computing a key or reading the store MUST end in
 rustc running as asked with nothing stored; an error putting a block's files in place ends in a
@@ -1042,7 +1085,14 @@ that catches it, by compiling a reused block again and comparing. The reasons:
   the same for every job of a repository and turn up by chance (`https://github.com` is in the
   doc comments of nearly half of the libraries on crates.io); a project whose build reads one
   without telling names it in `build: env:` (B-35). It also breaks if a project gives its
-  own setting a name that a detected CI system documents as its own: that value travels.
+  own setting a name that a detected CI system documents as its own: that value travels. Other
+  values turn up by chance too: `/bin/bash` (`SHELL`) and `noninteractive` (`DEBIAN_FRONTEND`) are
+  in dependencies' doc comments, which rustc puts in a crate's metadata, and they hold those blocks
+  back where they are set (ADR 0202). A run with a shared store says the blocks held back and the
+  variables in one line, `build: N crates stay on this machine: their outputs hold the value of …,
+  which no key holds`, only when it would upload (`session::Share::reads_only`, from
+  `share::reads_only`): a run that reads only (B-25's agent token whose key isn't here, a token in
+  CI) holds nothing back by it, and says nothing.
 - `native-cpu`: it was compiled for this machine's CPU, `-C target-cpu=native` or `-mcpu=native`
   in `-C llvm-args` (B-5), whether or not the compiler said what that is here. *Rests on:* rustc
   handing the code generator every feature of the host CPU, which is more than its printed
@@ -1117,7 +1167,10 @@ caller asks it again from the same facts and nobody stores the answer:
 | An agent token in a sandbox, otherwise | off | off |
 
 "The org shares" is read from the run's results lookup, whose answer carries `Hushrun-Build:
-on`; only then is `open` asked, so an org that doesn't share pays no request. Build blocks belong
+on`; only then is `open` asked, so an org that doesn't share pays no request. A lookup that gave
+no answer by the time the session begins, as one given up for the run's wait (C-174), says neither:
+`open` says, as **Silence is no answer** below holds (ADR 0202; ADR 0201 keeps no word of its own on
+sharing). Build blocks belong
 to the repository, not to a scope: a run that can't tell which code it is (several scopes in
 `hushrun.yaml` and no `--scope`) makes no results lookup, and still shares, reading the
 repository with no scope chosen; its `open` is the one request that asks whether the org shares,
@@ -1169,6 +1222,17 @@ sandbox's image carries a person's saved sign-in for the backend: its agent runs
 person's settings, off by default, and reuse nothing until `HUSHRUN_BUILD=on`; or a person who
 never signed in to the backend runs an agent token on their own machine: it is taken for a
 sandbox, reuses in the store and shares as one.
+
+**Silence is no answer** (ADR 0202). Outside CI the check waits for its results lookup only so long
+(ADR 0174, ADR 0194, and C-201's least, ADR 0201), and a sandbox's first request through its network's proxy can take longer: a
+run that can send and whose lookup gave no answer by the time its session begins takes that for no
+word on the org, never for "the org doesn't share", and lets `open` say, as a run with no lookup
+does (`results::BuildAccess::unanswered`): its relay starts, a baked store is vouched for (B-63),
+and an org that doesn't share stops it silently. A lookup that answered without `Hushrun-Build: on`
+is the org's word, and no `open` follows it. In CI the check waits for the lookup, and nothing of
+this applies. *Rests on:* `open` answering whether the org shares as the results lookup's header
+does. *Breaks if:* the backend can't be reached at all: the run sends `open`, twice, in the
+background, and reuses its downloads as B-34 says through the relay.
 
 **A credential the network adds** (ADR 0193). With `HUSHRUN_AUTH=proxy` (C-141) a run's build
 requests carry no token, as its results requests don't, and the sandbox's network adds the agent
@@ -1236,13 +1300,24 @@ download, `begin`, report; the upload loop claims nothing new), and
 every wrapper is answered from what the relay holds: hints the prefetch downloaded, packs
 already in `incoming/`, downloads already under way, vouches already known. A 401, 403 or 404 in
 the middle of a run stops every request for the rest of the run, keeps the markers (B-29) and
-says one line; a server that can't be reached says one line too. A download, a comparison's
-download or a PUT that can't connect to the object store's host (a sandbox behind an allow-list
-reaches the backend and not the store) says, once per run, which host to allow:
-`build: the shared store's host, <host>, can't be reached from here: where this network allows
-only some hosts, allow <host> to reuse what other machines built`, the host alone
-(`build_relay::store_host`), never the link, its path or its query, which hold a signature; no
-error that names a link reaches any line. `hushrun build fetch` says it too. Every failure ends
+says one line; a server that can't be reached says one line too. **The store's host out of reach** (ADR 0202): a download or a comparison's
+download whose link can't connect to the object store's host, or that the network between refuses
+(`blocks::refused_by_network`: 403, 407, 451, 502, 503, 504 or 511 with a body that isn't the
+store's own XML `<Error>` with a `<Code>`, `blocks::is_store_error`; a sandbox behind an allow-list
+reaches the backend and not the store), is asked of the backend instead, `POST
+{base}/v0/build/blocks/get` with `{"kind", "address", "repository"?, "commit"?}`, whose answer is the
+pack itself, checked as one from a link. How the run's downloads go is one state of the relay's
+(`build_relay::Storage`), moved in one place (`State::store_out_of_reach`): `Direct` (from each
+link) until a link's host is out of reach; then `ThroughBackend` when the backend sent the pack,
+every later pack asked of it at once, said once: `build: the shared store's host, <host>, can't be
+reached from here: downloading through <backend host> instead (allow <host> for faster downloads)`;
+or `Unreachable` when the backend answers 404 with another code than `not_served`, or 405 (a server
+from before the route), and then no download is tried again in the run, and it says once which host
+to allow: `build: the shared store's host, <host>, can't be reached from here: where this network
+allows only some hosts, allow <host> to reuse what other machines built`. A PUT that can't connect
+says that line too. A store out of reach is no failure of the backend's, and rests nothing. The host
+alone is named (`build_relay::store_host`), never the link, its path or its query, which hold a
+signature; no error that names a link reaches any line. `hushrun build fetch` says them too. Every failure ends
 in rustc running as asked. *Rests on:* what one machine reuses of another's being worth more
 than the time a slow link or a loaded machine adds to a build, so that the outcome is the
 backend's answers alone; a server that stopped answering going silent, which a working one never
@@ -3336,7 +3411,7 @@ that runs in, or writes into, a `meson-private` folder (Meson's), passes through
 `configure-probe` and counts in no manifest: their folders and names say nothing that a later
 compile could reuse, and storing them would only fill the store.
 
-**B-240 `hushrun build pull`.** [ADR 0143, ADR 0148] It puts the repository's newest baked store where runs read one. The image is `--image`, else `<registry host of the backend's origin>/<org>/<image name of the repository>` (B-70), and the tag `--tag` (a tag, or `sha256:<64 hex>` for the image itself), else `hushrun-<platform>-latest` for `--platform` or this machine's (B-66). The credential, as Basic `hushrun:<token>`: `HUSHRUN_REGISTRY_TOKEN`, else the backend's token here when the image is on that backend's registry, else none (a public repository's image); for an image on a host that isn't hushrun's registry with none of these, docker's own credentials for that host, as `bake --oci` reads them. When the registry refuses and the credential sent was a session, it says `build pull: <image>:<tag>: this sandbox holds a session, which reads results and not the registry: set HUSHRUN_REGISTRY_TOKEN to a pull token an owner or admin makes for this repository`. It reads the manifest and the config, whose label (B-65) names the store's manifest identity and platform. With `--resolve` it prints `<image>@sha256:<64 hex>` on stdout and reads no layer and writes nothing. When the label's manifest is the `manifest` of the destination's `baked.json`, and the destination passes B-63's check by names, it downloads nothing and says `hushrun: <folder> holds <image>:<tag> (<digest>) already: nothing was downloaded`; `--force` pulls anyway. Otherwise it writes each layer to a file beside the destination as it arrives, hashed on the way, checked against its digest and at most 8 GiB, never holding a layer in memory ([ADR 0195] a layer its manifest says is at least 32 MiB is asked as up to 8 byte ranges of at least 16 MiB at once, each written at its place in the file and asked again from the byte it reached when its answer breaks off, three times at most, and the whole file is checked against the digest; when the registry answers a range with the whole blob, or the ranges don't make the layer, it is downloaded again in one request, whose verdict stands; [ADR 0196] each blob's GET, the config's included, follows the registry's redirects itself, ten at most, with the same `Range`, sending the registry's credential to its own origin and to no other host; when connecting to a redirect's host fails (its name, its port, TLS), the request is asked of the registry again with `Hushrun-Layer-Stream: 1`, which it never redirects, and so is every later blob of that registry in the process, and it says once `hushrun: can't reach <host>, where <registry> sends downloads: pulling through <registry> instead (allow <host> for a faster pull)`; the registry's own failure, an error answer from the redirect's host and a digest mismatch never ask for the stream), [ADR 0191] but a layer the destination was unpacked from, by this machine's record of the last pull there (`<cache dir>/pulled/<the SHA-256 of the destination's absolute path>.json`, `hushrun.pulled/v1`: the destination and each layer's digest with the files and links it unpacked, written whole after a swap), which it links from the destination into the folder instead (a copy where a link can't be made, a symbolic link made again), and a file unpacked over a linked one is removed first, never written through; a store so made that fails the checks below is pulled again whole, downloading every layer; and unpacks from each file only entries under `hushrun/`, regular files and folders, into a folder beside the destination; an entry outside the folder, a link, a device or a layer that ends inside an entry stops it. That folder must be a baked store (B-63, `baked.json` read, names and bytes checked), and when `hushrun.yaml` names signers of baked stores, its signature must verify (B-67); with `--require-signed` a store is refused also when `hushrun.yaml` names no signer or there is no `hushrun.yaml`: `build pull: hushrun.yaml names no signer of baked stores, and --require-signed was given: <folder> is as it was. hushrun init --bake prints the lines to add`. Only then does it replace the destination, `--to`, else `HUSHRUN_BUILD_LOWER`, else `/hushrun`, by renames: what was there stays when the swap fails, and no layer file is left behind. It says `hushrun: pulled <image>:<tag> (<digest>) into <folder>: <signed by … | why a run won't trust it unasked>`, with the whole digest, `sha256:` and 64 hex. With `--format json` it also prints `hushrun.build-pull/v1` (`docs/schemas/build-pull.v1.schema.json`) on stdout: `image`, `tag`, `digest`, `manifest`, `platform` and `state` (`pulled`, `already_there`, `resolved`), and, but for `resolved`, `to`, `downloaded_bytes`, [ADR 0191] `layers_on_disk` (the layers linked, not downloaded), `signature` (`named` when a signer `hushrun.yaml` names signed it, `not_checked` when it names none) and `signed_by` (the signer, or null); a field is never removed from `v1`. On GitHub Actions, unless `--no-ci-output`, it writes the step outputs `hushrun-image-digest` and `hushrun-manifest`. A tag that names nothing exits 12 (nothing published yet), and a store that doesn't check or a registry that refuses exits 1; either replaces nothing. A run still decides what it trusts as it begins (B-63, B-64).
+**B-240 `hushrun build pull`.** [ADR 0143, ADR 0148] It puts the repository's newest baked store where runs read one. The image is `--image`, else `<registry host of the backend's origin>/<org>/<image name of the repository>` (B-70), and the tag `--tag` (a tag, or `sha256:<64 hex>` for the image itself), else `hushrun-<platform>-latest` for `--platform` or this machine's (B-66). The credential, as Basic `hushrun:<token>`: `HUSHRUN_REGISTRY_TOKEN`, else the backend's token here when the image is on that backend's registry, else none (a public repository's image); for an image on a host that isn't hushrun's registry with none of these, docker's own credentials for that host, as `bake --oci` reads them. When the registry refuses and the credential sent was a session, it says `build pull: <image>:<tag>: this sandbox holds a session, which reads results and not the registry: set HUSHRUN_REGISTRY_TOKEN to a pull token an owner or admin makes for this repository`. It reads the manifest and the config, whose label (B-65) names the store's manifest identity and platform. With `--resolve` it prints `<image>@sha256:<64 hex>` on stdout and reads no layer and writes nothing. When the label's manifest is the `manifest` of the destination's `baked.json`, and the destination passes B-63's check by names, it downloads nothing and says `hushrun: <folder> holds <image>:<tag> (<digest>) already: nothing was downloaded`; `--force` pulls anyway. Otherwise it writes each layer to a file beside the destination as it arrives, hashed on the way, checked against its digest and at most 8 GiB, never holding a layer in memory ([ADR 0195] a layer its manifest says is at least 32 MiB is asked as up to 8 byte ranges of at least 16 MiB at once, each written at its place in the file and asked again from the byte it reached when its answer breaks off, three times at most, and the whole file is checked against the digest; when the registry answers a range with the whole blob, or the ranges don't make the layer, it is downloaded again in one request, whose verdict stands; [ADR 0196] each blob's GET, the config's included, follows the registry's redirects itself, ten at most, with the same `Range`, sending the registry's credential to its own origin and to no other host; when connecting to a redirect's host fails (its name, its port, TLS), the request is asked of the registry again with `Hushrun-Layer-Stream: 1`, which it never redirects, and so is every later blob of that registry in the process, and it says once `hushrun: can't reach <host>, where <registry> sends downloads: pulling through <registry> instead (allow <host> for a faster pull)`; [ADR 0202] an answer the network between gives for the redirect's host (`blocks::refused_by_network`: a proxy's status with a body that isn't the store's own XML error) counts as that host out of reach too; the registry's own failure, the store's own error answer and a digest mismatch never ask for the stream), [ADR 0191] but a layer the destination was unpacked from, by this machine's record of the last pull there (`<cache dir>/pulled/<the SHA-256 of the destination's absolute path>.json`, `hushrun.pulled/v1`: the destination and each layer's digest with the files and links it unpacked, written whole after a swap), which it links from the destination into the folder instead (a copy where a link can't be made, a symbolic link made again), and a file unpacked over a linked one is removed first, never written through; a store so made that fails the checks below is pulled again whole, downloading every layer; and unpacks from each file only entries under `hushrun/`, regular files and folders, into a folder beside the destination; an entry outside the folder, a link, a device or a layer that ends inside an entry stops it. That folder must be a baked store (B-63, `baked.json` read, names and bytes checked), and when `hushrun.yaml` names signers of baked stores, its signature must verify (B-67); with `--require-signed` a store is refused also when `hushrun.yaml` names no signer or there is no `hushrun.yaml`: `build pull: hushrun.yaml names no signer of baked stores, and --require-signed was given: <folder> is as it was. hushrun init --bake prints the lines to add`. Only then does it replace the destination, `--to`, else `HUSHRUN_BUILD_LOWER`, else `/hushrun`, by renames: what was there stays when the swap fails, and no layer file is left behind. It says `hushrun: pulled <image>:<tag> (<digest>) into <folder>: <signed by … | why a run won't trust it unasked>`, with the whole digest, `sha256:` and 64 hex. With `--format json` it also prints `hushrun.build-pull/v1` (`docs/schemas/build-pull.v1.schema.json`) on stdout: `image`, `tag`, `digest`, `manifest`, `platform` and `state` (`pulled`, `already_there`, `resolved`), and, but for `resolved`, `to`, `downloaded_bytes`, [ADR 0191] `layers_on_disk` (the layers linked, not downloaded), `signature` (`named` when a signer `hushrun.yaml` names signed it, `not_checked` when it names none) and `signed_by` (the signer, or null); a field is never removed from `v1`. On GitHub Actions, unless `--no-ci-output`, it writes the step outputs `hushrun-image-digest` and `hushrun-manifest`. A tag that names nothing exits 12 (nothing published yet), and a store that doesn't check or a registry that refuses exits 1; either replaces nothing. A run still decides what it trusts as it begins (B-63, B-64).
 
 ## Gradle (draft)
 
@@ -3892,3 +3967,27 @@ The diagnostics, clippy's lints among them, are stored and replayed as rustc's a
 nothing else that changes its output than its arguments, those variables and the files above
 (clippy 0.1.94: `clippy_config::lookup_conf_file`, `clippy_driver::track_files`). *Breaks if:* a
 clippy read another file or variable without listing it.
+
+[ADR 0200] The driver's path cargo hashes. Cargo hashes `RUSTC_WORKSPACE_WRAPPER`'s path, as text,
+into a workspace member's `-C metadata` and `-C extra-filename`, and `cargo-clippy` sets it to the
+`clippy-driver` beside its own executable, so a member's compile would name where the toolchain
+lies. In a run whose COMMAND gets the wrapper (B-2), on Unix, in a folder with a `Cargo.toml` at
+or above it, COMMAND's `PATH` starts with the session's folder of programs (ADR 0080), which holds
+`cargo-clippy`. Started by cargo, it starts the real one (the first `cargo-clippy` on `PATH` as
+COMMAND had it, past such folders) with `CARGO` naming itself and `HUSHRUN_CLIPPY_CARGO` the cargo
+that started it (`CARGO`, else `cargo`). Started by the real one as its cargo, it starts that cargo
+in its own place, with `CARGO` as before and `RUSTC_WORKSPACE_WRAPPER` replaced by
+`/tmp/hushrun-clippy-<the first 32 hexadecimal digits of the driver's SHA-256>/clippy-driver`, a
+link to the driver's resolved path (the digest read through the memo above), made under a
+temporary name and renamed over the old link, in a folder made with mode `0700` or used only when
+it is a folder, not a link, owned by this user, that neither group nor others can write to. A
+wrapper whose file name isn't `clippy-driver`, a driver that can't be read, or a folder that can't
+be made or isn't as said leaves the variable as `cargo-clippy` set it. So a member's `-C metadata`
+is the same on every machine with the same driver, wherever the toolchain lies, and another driver
+gives another; the first key is otherwise as above. *Rests on:* cargo hashing the variable's text
+without resolving it (cargo 0.95 and 0.101: `compute_metadata`, `maybe_get_tool`); `cargo-clippy`
+starting `$CARGO` and naming the driver from its own executable's folder (clippy 0.1.94 and
+0.1.100: `ClippyCmd`); the driver finding `rustc_driver` and its sysroot from its resolved path
+(`@loader_path/../lib`). *Breaks if:* cargo resolved the path before hashing it, or `cargo-clippy`
+stopped starting `$CARGO`: members are then keyed by the toolchain's place again, as before, and
+nothing is reused wrongly.

@@ -1957,7 +1957,7 @@ impl Backend {
                 loop {
                     let (status, answer) = match self.post_result(server, key, &path, &result) {
                         Ok(answer) => answer,
-                        Err(err) => return Err(self.kept_for_later(key, &result, err)),
+                        Err(err) => return Err(self.kept_for_later(key, &result, &[], err)),
                     };
                     if (200..300).contains(&status) {
                         server.took_a_record();
@@ -1967,7 +1967,7 @@ impl Backend {
                     if retryable(status) && status != 429 {
                         let err = server.refused(status, &answer, "recording the result");
                         let err = anyhow::Error::new(Unreachable(format!("{err:#}")));
-                        return Err(self.kept_for_later(key, &result, err));
+                        return Err(self.kept_for_later(key, &result, &[], err));
                     }
                     if refuses_saved(status, &answer)
                         && let Some(without) = without_saved(&result)
@@ -2025,11 +2025,13 @@ impl Backend {
     }
 
     /// \[ADR 0142\] Keeps `result` of `key` in the outbox when `err` says the server was out of
-    /// reach (C-143), outside CI: the error the run then says, which tells where it waits.
+    /// reach (C-143), outside CI: the error the run then says, which tells where it waits. \[ADR
+    /// 0198\] With `units`, the results of test files and tests it went with, which go with it.
     fn kept_for_later(
         &self,
         key: &Digest,
         result: &RunResult,
+        units: &[crate::units::store::UnitRecord],
         err: anyhow::Error,
     ) -> anyhow::Error {
         let Store::Server(server) = &self.store else {
@@ -2042,7 +2044,15 @@ impl Backend {
         let Some(dir) = crate::outbox::directory() else {
             return err;
         };
-        match crate::outbox::keep(&dir, key, &server.base, &server.outbox_credential(), result) {
+        let units: Vec<serde_json::Value> = units.iter().map(unit_json).collect();
+        match crate::outbox::keep_with_units(
+            &dir,
+            key,
+            &server.base,
+            &server.outbox_credential(),
+            result,
+            &units,
+        ) {
             Ok(()) => anyhow::Error::new(Delayed {
                 base: server.base.clone(),
                 why: format!("{err:#}"),
@@ -2141,14 +2151,17 @@ impl Backend {
     /// took `known` ms when it last ran here and a run that has spent `spent`, and is given up
     /// then, with no retry (C-174); \[ADR 0174\] and whether this machine holds a pass of its own
     /// of `key` the server took ([`Self::passed_here`]); \[ADR 0194\] and `told`, how long the
-    /// server last said the check takes ([`Self::told_duration`]). Called when the lookup starts:
-    /// what decides the wait is read then. [`Self::end_lookup_wait`] undoes it.
+    /// server last said the check takes ([`Self::told_duration`]); \[ADR 0201\] and how long the
+    /// server's last first answer took here ([`Self::answer_here`]), read at `now`. Called when
+    /// the lookup starts: what decides the wait is read then. [`Self::end_lookup_wait`] undoes it.
+    #[allow(clippy::too_many_arguments)]
     pub fn wait_for_lookup(
         &self,
         key: &Digest,
         elsewhere: Elsewhere,
         known: Option<u64>,
         told: Option<u64>,
+        now: i64,
         spent: Duration,
     ) {
         let Store::Server(server) = &self.store else {
@@ -2160,6 +2173,7 @@ impl Backend {
             self.passed_here(key),
             known,
             told,
+            self.answer_here(now),
             hushrun_ci::var(LOOKUP_WAIT_VARIABLE).ok().as_deref(),
             spent,
         );
@@ -2184,6 +2198,18 @@ impl Backend {
             like.check.as_str(),
             now,
         )
+    }
+
+    /// \[ADR 0201\] How long this server's last first answer took here, a new process's first
+    /// request, within a day of `now` (C-201). `None` in CI and for a backend that isn't a server.
+    pub fn answer_here(&self, now: i64) -> Option<u64> {
+        let Store::Server(server) = &self.store else {
+            return None;
+        };
+        if server.in_ci {
+            return None;
+        }
+        crate::check_here::answer_here(&crate::check_here::directory()?, &server.base, now)
     }
 
     /// \[ADR 0174\] The lookup is over: requests wait as long as the budget allows again.
@@ -2346,7 +2372,24 @@ impl Backend {
             // \[ADR 0060\] What `hushrun ready` reads of a key nothing recorded (C-22) moves
             // with what comes of the result, as it does when the run records it itself.
             let pass = entry.result.result == Verdict::Pass;
-            match self.post_result(server, &key, &path, &entry.result) {
+            // \[ADR 0198\] A run's results of test files and tests go with it, for its first
+            // tries: answered, or out of reach, that is what came of it. Any other answer (a
+            // server from before them, 404 or 405; past an older server's limits) and the result
+            // goes alone, as it does after those tries.
+            let units = entry.units_to_send();
+            let sent = if units.is_empty() {
+                None
+            } else {
+                match self.post_run(server, &key, &entry.result, units) {
+                    Ok((status, answer)) if (200..300).contains(&status) || retryable(status) => {
+                        Some(Ok((status, answer)))
+                    }
+                    Ok(_) => None,
+                    Err(err) => Some(Err(err)),
+                }
+            };
+            let sent = sent.unwrap_or_else(|| self.post_result(server, &key, &path, &entry.result));
+            match sent {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     server.took_a_record();
                     if entry.result.result != Verdict::Skip {
@@ -2458,6 +2501,21 @@ pub const LEAST_LOOKUP_WAIT: Duration = Duration::from_millis(10);
 /// code another machine may have run the check on.
 pub const FIRST_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 
+/// \[ADR 0201\] The most a lookup waits by how long an answer from its server takes here: a
+/// check of a few seconds is never made to wait longer than this by a slow network alone (C-201).
+pub const MOST_ANSWER_WAIT: Duration = Duration::from_secs(3);
+
+/// \[ADR 0201\] The least a lookup waits that may decide a skip (a check this machine never ran,
+/// code another machine may have passed): [`FIRST_LOOKUP_BUDGET`], or twice how long the last
+/// first answer from the server took here (`answer_here`, ms), when that is more, up to
+/// [`MOST_ANSWER_WAIT`]; and whether the answer's time decided it.
+pub fn least_deciding_wait(answer_here: Option<u64>) -> (Duration, bool) {
+    match answer_here.map(|ms| Duration::from_millis(ms.saturating_mul(2))) {
+        Some(twice) if twice > FIRST_LOOKUP_BUDGET => (twice.min(MOST_ANSWER_WAIT), true),
+        _ => (FIRST_LOOKUP_BUDGET, false),
+    }
+}
+
 /// \[ADR 0174\] Whether another machine may hold a pass of the code a run looks up (C-174).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Elsewhere {
@@ -2487,6 +2545,9 @@ pub enum WaitFor {
     PassedHere,
     /// What is left of the check's budget: 100 ms and a twentieth of its time here.
     Budget,
+    /// \[ADR 0201\] Twice how long the server's last first answer took here, up to 3 s: the
+    /// least a lookup that may decide a skip waits, where that is more than its other reasons.
+    AnswerHere,
 }
 
 impl WaitFor {
@@ -2501,6 +2562,7 @@ impl WaitFor {
             WaitFor::Pushed => "as long as a check waits on pushed code",
             WaitFor::PassedHere => "as long as a check waits on code this machine passed",
             WaitFor::Budget => "as long as this check waits on code that isn't pushed",
+            WaitFor::AnswerHere => "as long as a check waits by how long its last answer here took",
         }
     }
 }
@@ -2519,14 +2581,20 @@ impl WaitFor {
 ///   may have run the check on this code (`elsewhere`), or, \[ADR 0174\] as may be,
 ///   `passed_here`: this machine holds a trusted pass of its own of the key, past the window in
 ///   which it skips without asking (C-171), which the server has; [`LEAST_LOOKUP_WAIT`] at least.
+///   \[ADR 0201\] Wherever the lookup may decide a skip (no `known`, or another machine may hold
+///   a pass), never less than [`least_deciding_wait`] of `answer_here`, how long the server's
+///   last first answer took here: a check never run here does so on code only this machine has
+///   too, since another sandbox may have made the same change.
 ///
 /// Never more than the run's budget for its requests (L-4).
+#[allow(clippy::too_many_arguments)]
 pub fn lookup_wait(
     in_ci: bool,
     elsewhere: Elsewhere,
     passed_here: bool,
     known: Option<u64>,
     told: Option<u64>,
+    answer_here: Option<u64>,
     variable: Option<&str>,
     spent: Duration,
 ) -> Option<(Duration, WaitFor)> {
@@ -2551,12 +2619,24 @@ pub fn lookup_wait(
         (Elsewhere::Unlikely, false) => None,
     };
     let budget = |ms: u64| Duration::from_millis(100) + Duration::from_millis(ms / 20);
+    // \[ADR 0201\] The least a lookup that may decide a skip waits, and its reason when it
+    // decides.
+    let (least, measured) = least_deciding_wait(answer_here);
+    let at_least = |wait: Duration, why: WaitFor, plain: WaitFor| {
+        if wait >= least {
+            (wait, why)
+        } else if measured {
+            (least, WaitFor::AnswerHere)
+        } else {
+            (least, plain)
+        }
+    };
     let (whole, why) = match (known, told, possible) {
-        (None, None, _) => (FIRST_LOOKUP_BUDGET, WaitFor::NeverRanHere),
-        // \[ADR 0194\] Never less than a second where another machine may hold a pass.
-        (None, Some(ms), Some(_)) => (budget(ms).max(FIRST_LOOKUP_BUDGET), WaitFor::TimeElsewhere),
-        (None, Some(ms), None) => (budget(ms), WaitFor::TimeElsewhere),
-        (Some(ms), _, Some(why)) => (budget(ms).max(FIRST_LOOKUP_BUDGET), why),
+        (None, None, _) => at_least(Duration::ZERO, WaitFor::NeverRanHere, WaitFor::NeverRanHere),
+        // \[ADR 0194\] By the time elsewhere; \[ADR 0201\] never under the least, wherever the
+        // code is.
+        (None, Some(ms), _) => at_least(budget(ms), WaitFor::TimeElsewhere, WaitFor::TimeElsewhere),
+        (Some(ms), _, Some(why)) => at_least(budget(ms), why, why),
         (Some(ms), _, None) => (budget(ms), WaitFor::Budget),
     };
     let wait = whole
@@ -2902,6 +2982,15 @@ impl BuildAccess {
         self.credential.as_ref().is_some_and(BuildCredential::sends)
     }
 
+    /// \[ADR 0202\] The run can send, and no answer of this run's said whether the org shares:
+    /// its results lookup got no answer, or none yet when the wait for a check ran out (a
+    /// sandbox's first request through its network's proxy is slower than that wait; C-174, ADR
+    /// 0201). Silence is no "the org doesn't share": outside CI `open` says
+    /// ([`crate::cmd::wrap`]), the one place that decides it; nothing remembered stands in.
+    pub fn unanswered(&self) -> bool {
+        self.sends() && !self.answered && !self.shares
+    }
+
     /// B-25, B-48: no results lookup of this run said whether the org shares, though the run can
     /// send (a GitLab job with its ID token and no token to look results up with): `open` does.
     pub fn open_decides(&self) -> bool {
@@ -3198,8 +3287,8 @@ impl Backend {
         loop {
             let (status, answer) = match self.post_units(server, key, &result, &units[..sent]) {
                 Ok(answer) => answer,
-                // \[ADR 0142\] The result waits, without its test files' results.
-                Err(err) => return Err(self.kept_for_later(key, &result, err)),
+                // \[ADR 0142\] The result waits, \[ADR 0198\] with its test files' results.
+                Err(err) => return Err(self.kept_for_later(key, &result, &units[..sent], err)),
             };
             if status == 404 || status == 405 {
                 return self.record(key, &result).map(|()| UnitsKept {
@@ -3214,6 +3303,13 @@ impl Backend {
                     dropped: units.len() - sent,
                     told: told(&answer),
                 });
+            }
+            // \[ADR 0198\] A server that failed after L-4's retries wasn't reached, as for a
+            // result alone (C-143): the run waits on this machine, with its test files' results.
+            if retryable(status) && status != 429 {
+                let err = server.refused(status, &answer, "recording the result");
+                let err = anyhow::Error::new(Unreachable(format!("{err:#}")));
+                return Err(self.kept_for_later(key, &result, &units[..sent], err));
             }
             if sent > OLDER_MOST_RESULTS && older_limit(status, &answer) {
                 sent = OLDER_MOST_RESULTS;
@@ -3246,6 +3342,18 @@ impl Backend {
     ) -> anyhow::Result<(u16, Vec<u8>)> {
         // Keys as the protocol has them: 64 lowercase hex characters.
         let units: Vec<serde_json::Value> = units.iter().map(unit_json).collect();
+        self.post_run(server, key, result, &units)
+    }
+
+    /// `POST {base}/v0/runs/{key}` with `result` and `units`, each as a run's body carries it,
+    /// signed (ADR 0028): the status and the answer.
+    fn post_run(
+        &self,
+        server: &Server,
+        key: &Digest,
+        result: &RunResult,
+        units: &[serde_json::Value],
+    ) -> anyhow::Result<(u16, Vec<u8>)> {
         let body = serde_json::to_vec(&json!({
             "schema": RUN_UNITS_SCHEMA,
             "result": result,
@@ -3350,25 +3458,39 @@ impl Backend {
 
 impl Server {
     /// \[ADR 0194\] Keeps what the answers read since the last call said of how long checks take
-    /// (C-194), one write a repository, the shortest a check's figures in one lookup. Never in CI.
+    /// (C-194), one write a repository, \[ADR 0201\] the longest of a check's figures in one
+    /// lookup, so that a server's `checkTimes` (a check's longest recent pass) outranks the time
+    /// of the one pass it answers; and what was heard of the server (C-201): how long this
+    /// process's first request took to be answered. Nothing of sharing is kept: a run whose lookup
+    /// gave no answer lets `open` say (ADR 0202, [`BuildAccess::unanswered`]). Never in CI.
     fn keep_told(&self) {
         let told = std::mem::take(&mut *self.told.borrow_mut());
-        if told.is_empty() || self.in_ci {
+        if self.in_ci {
             return;
         }
         let Some(dir) = crate::check_here::directory() else {
             return;
         };
+        let now = crate::outbox::now_ms();
+        let answer_ms = self
+            .ledger
+            .first_answer()
+            .map(|took| u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
+        if let Err(err) = crate::check_here::hear(&dir, &self.base, answer_ms, now) {
+            tracing::debug!("what was heard of the server wasn't kept: {err}");
+        }
+        if told.is_empty() {
+            return;
+        }
         let mut by_repository: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
         for (repository, check, ms) in told {
-            let shortest = by_repository
+            let longest = by_repository
                 .entry(repository.to_ascii_lowercase())
                 .or_default()
                 .entry(check)
                 .or_insert(ms);
-            *shortest = (*shortest).min(ms);
+            *longest = (*longest).max(ms);
         }
-        let now = crate::outbox::now_ms();
         for (repository, checks) in by_repository {
             let figures: Vec<(String, u64)> = checks.into_iter().collect();
             if let Err(err) = crate::check_here::tell(&dir, &self.base, &repository, &figures, now)
@@ -3869,7 +3991,7 @@ mod tests {
         use Elsewhere::{Possible, Unlikely};
         let ms = Duration::from_millis;
         let wait = |elsewhere, known, variable, spent| {
-            lookup_wait(false, elsewhere, false, known, None, variable, spent)
+            lookup_wait(false, elsewhere, false, known, None, None, variable, spent)
         };
         // Code only this machine has, of a check that took 5 s here: 100 ms and a twentieth,
         // less 30 ms for what follows the lookup.
@@ -3931,19 +4053,28 @@ mod tests {
         // \[ADR 0174\] Code this machine passed, whose pass the server took, past the window in
         // which that skips unasked: the server holds a pass, as for pushed code.
         assert_eq!(
-            lookup_wait(false, Unlikely, true, Some(200), None, None, ms(0)),
+            lookup_wait(false, Unlikely, true, Some(200), None, None, None, ms(0)),
             Some((ms(970), WaitFor::PassedHere))
         );
         assert_eq!(
-            lookup_wait(false, Unlikely, true, Some(60_000), None, None, ms(100)),
+            lookup_wait(
+                false,
+                Unlikely,
+                true,
+                Some(60_000),
+                None,
+                None,
+                None,
+                ms(100)
+            ),
             Some((ms(2970), WaitFor::PassedHere))
         );
         assert_eq!(
-            lookup_wait(false, Possible, true, Some(200), None, None, ms(0)),
+            lookup_wait(false, Possible, true, Some(200), None, None, None, ms(0)),
             Some((ms(970), WaitFor::Pushed))
         );
         assert_eq!(
-            lookup_wait(false, Unlikely, true, None, None, None, ms(0)),
+            lookup_wait(false, Unlikely, true, None, None, None, None, ms(0)),
             Some((ms(970), WaitFor::NeverRanHere))
         );
         // The variable says another length, whatever was spent and wherever the code may have
@@ -3977,11 +4108,19 @@ mod tests {
             Some((ms(970), WaitFor::Pushed))
         );
         // \[ADR 0194\] A check this machine never ran, which the server said takes 4 minutes or
-        // 100 s: 100 ms and a twentieth of that, as for one it ran, within L-4; at least a second where another
-        // machine may hold a pass, and less than a second for a short check of code only this
-        // machine has.
+        // 100 s: 100 ms and a twentieth of that, as for one it ran, within L-4; \[ADR 0201\] and
+        // at least a second, wherever the code is: another sandbox may have made the same change.
         let told = |elsewhere, told: u64, spent| {
-            lookup_wait(false, elsewhere, false, None, Some(told), None, ms(spent))
+            lookup_wait(
+                false,
+                elsewhere,
+                false,
+                None,
+                Some(told),
+                None,
+                None,
+                ms(spent),
+            )
         };
         for elsewhere in [Possible, Unlikely] {
             assert_eq!(
@@ -3999,10 +4138,10 @@ mod tests {
         );
         assert_eq!(
             told(Unlikely, 2000, 0),
-            Some((ms(170), WaitFor::TimeElsewhere))
+            Some((ms(970), WaitFor::TimeElsewhere))
         );
         assert_eq!(
-            lookup_wait(false, Unlikely, true, None, Some(2000), None, ms(0)),
+            lookup_wait(false, Unlikely, true, None, Some(2000), None, None, ms(0)),
             Some((ms(970), WaitFor::TimeElsewhere))
         );
         // What this machine measured outranks what the server said.
@@ -4013,6 +4152,7 @@ mod tests {
                 false,
                 Some(5000),
                 Some(240_000),
+                None,
                 None,
                 ms(0)
             ),
@@ -4026,6 +4166,7 @@ mod tests {
                 false,
                 None,
                 Some(240_000),
+                Some(3000),
                 Some("400"),
                 ms(0)
             ),
@@ -4043,6 +4184,7 @@ mod tests {
                                 passed_here,
                                 known,
                                 known,
+                                known,
                                 variable,
                                 ms(0)
                             ),
@@ -4052,6 +4194,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    // covers: C-174, C-201
+    #[test]
+    fn a_lookup_that_may_decide_a_skip_waits_twice_the_last_answer_here_up_to_three_seconds() {
+        use Elsewhere::{Possible, Unlikely};
+        let ms = Duration::from_millis;
+        let wait = |elsewhere, known, told, answer| {
+            lookup_wait(false, elsewhere, false, known, told, answer, None, ms(0))
+        };
+        // A laptop, whose answers take 0.3 s: the second it always was.
+        assert_eq!(least_deciding_wait(Some(300)), (ms(1000), false));
+        assert_eq!(least_deciding_wait(None), (ms(1000), false));
+        assert_eq!(
+            wait(Unlikely, None, Some(200), Some(300)),
+            Some((ms(970), WaitFor::TimeElsewhere))
+        );
+        // A sandbox, whose first request takes 1.2 s: twice that, for a check never run here,
+        // which the server said takes 200 ms or nothing, wherever the code is; and for pushed
+        // code this machine ran the check on.
+        assert_eq!(least_deciding_wait(Some(1200)), (ms(2400), true));
+        for elsewhere in [Possible, Unlikely] {
+            for told in [None, Some(200), Some(1000)] {
+                assert_eq!(
+                    wait(elsewhere, None, told, Some(1200)),
+                    Some((ms(2370), WaitFor::AnswerHere))
+                );
+            }
+        }
+        assert_eq!(
+            wait(Possible, Some(200), None, Some(1200)),
+            Some((ms(2370), WaitFor::AnswerHere))
+        );
+        // Code only this machine has, of a check it ran: the check's budget alone, as before.
+        assert_eq!(
+            wait(Unlikely, Some(200), None, Some(1200)),
+            Some((ms(80), WaitFor::Budget))
+        );
+        // A long check's own budget, when it is more, keeps its reason.
+        assert_eq!(
+            wait(Possible, None, Some(100_000), Some(1200)),
+            Some((ms(5070), WaitFor::TimeElsewhere))
+        );
+        assert_eq!(
+            wait(Possible, Some(100_000), None, Some(1200)),
+            Some((ms(5070), WaitFor::Pushed))
+        );
+        // A cold start's 8 s answer makes no short check wait more than 3 s.
+        assert_eq!(least_deciding_wait(Some(8000)), (ms(3000), true));
+        assert_eq!(
+            wait(Unlikely, None, None, Some(8000)),
+            Some((ms(2970), WaitFor::AnswerHere))
+        );
     }
 
     fn pass(provider: Provider, job: Option<&str>) -> RunResult {

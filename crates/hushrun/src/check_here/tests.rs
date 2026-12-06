@@ -448,3 +448,42 @@ fn what_a_server_said_of_a_checks_time_is_read_for_thirty_days_and_for_that_serv
     // It is no check's record: doctor and why read past it.
     assert!(all(dir, Some(repository)).is_empty());
 }
+
+// covers: C-201
+#[test]
+fn what_was_heard_of_a_server_is_read_in_its_time_and_written_only_when_it_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = dir.path();
+    let base = "https://hushrun.example/o/acme";
+    let hour = 60 * 60 * 1000;
+    assert_eq!(answer_here(dir, base, NOW), None);
+    // Nothing answered: nothing is written.
+    hear(dir, base, None, NOW).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW), None);
+    // A sandbox's first request took 1.2 s.
+    hear(dir, base, Some(1200), NOW).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW), Some(1200));
+    let path = path_of(dir, &heard_id(base));
+    let written = std::fs::read(&path).expect("written");
+    // An answer within a quarter of the one kept changes nothing written.
+    hear(dir, base, Some(1000), NOW + 1000).expect("kept");
+    assert_eq!(std::fs::read(&path).expect("read"), written);
+    // A quarter faster, or an hour later, it is written.
+    hear(dir, base, Some(800), NOW + 2000).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW + 2000), Some(800));
+    hear(dir, base, Some(790), NOW + 2000 + hour).expect("kept");
+    assert_eq!(answer_here(dir, base, NOW + 2000 + hour), Some(790));
+    // Time is read when it is: an answer's time counts a day.
+    let then = NOW + 2000 + hour;
+    assert_eq!(answer_here(dir, base, then + DAY - 1), Some(790));
+    assert_eq!(answer_here(dir, base, then + DAY), None);
+    // ADR 0202: nothing of sharing is kept; a field this hushrun doesn't know is read past.
+    let text = String::from_utf8(std::fs::read(&path).expect("read")).expect("utf-8");
+    assert!(!text.contains("sharing"), "{text}");
+    let with_sharing = text.replacen('{', r#"{"sharing":{"on":true,"at":1},"#, 1);
+    std::fs::write(&path, with_sharing).expect("write");
+    assert_eq!(answer_here(dir, base, then), Some(790));
+    // Another server's says nothing of this one; it is no check's record.
+    assert_eq!(answer_here(dir, "https://other.example/o/acme", NOW), None);
+    assert!(all(dir, None).is_empty());
+}

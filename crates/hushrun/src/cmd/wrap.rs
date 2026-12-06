@@ -403,7 +403,16 @@ fn skip_or_run(
                         .is_none()
                         .then(|| backend.told_duration(&like, at))
                         .flatten();
-                    backend.wait_for_lookup(&code.key, elsewhere, known, told, invoked.elapsed());
+                    // \[ADR 0201\] And never shorter, where it may decide a skip, than an answer
+                    // from here takes (C-201).
+                    backend.wait_for_lookup(
+                        &code.key,
+                        elsewhere,
+                        known,
+                        told,
+                        at,
+                        invoked.elapsed(),
+                    );
                     let latest = backend.latest_for_job(&code.key, job.as_deref(), variant);
                     gave_up = latest.is_err().then(|| backend.gave_up_after()).flatten();
                     backend.end_lookup_wait();
@@ -1415,7 +1424,11 @@ impl<'a> BuildRun<'a> {
                 commit: build_commit(repo, crate::gitlab_job::in_ci(&Env::from_process())),
                 check: check.as_str().to_string(),
                 // B-48: a GitLab job with no token to look results up with lets `open` say.
-                open_decides: repo.open_decides || access.open_decides(),
+                // ADR 0202: so does a run outside CI whose results lookup hasn't answered: the
+                // check didn't wait for it, and its silence says nothing of the org.
+                open_decides: repo.open_decides
+                    || access.open_decides()
+                    || (access.unanswered() && !crate::gitlab_job::in_ci(&Env::from_process())),
                 access,
             }),
             _ => None,

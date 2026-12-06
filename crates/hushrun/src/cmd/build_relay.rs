@@ -48,7 +48,7 @@ use hushrun_build::share::{Caller, Org, Sharing, what_a_run_does};
 use hushrun_build::store::Store;
 use hushrun_core::Digest;
 use hushrun_core::blocks::{
-    self, CloseRequest, Counts, Found, Hex32, HintsLookupRequest, HintsLookupResponse,
+    self, CloseRequest, Counts, Found, GetRequest, Hex32, HintsLookupRequest, HintsLookupResponse,
     LookupRequest, LookupResponse, OpenRequest, Pair, Policy, ReportRequest,
 };
 
@@ -99,6 +99,24 @@ const MOST_CC_PLATFORMS: usize = 8;
 const FAILURES_TO_REST: u32 = 3;
 /// A download's unpacked size is taken as this many times its pack, for the free-space floor.
 const UNPACKED_PER_PACKED: u64 = 4;
+/// \[ADR 0202\] Why a download didn't come: the store's host can't be reached from here and the
+/// backend doesn't send packs. Not the backend's failure: it rests nothing.
+const STORE_OUT_OF_REACH: &str = "the shared store's host can't be reached from here";
+/// \[ADR 0202\] The most of an answer that isn't a success read to tell whose it is.
+const HEAD_BYTES: usize = 4096;
+
+/// \[ADR 0202\] The first [`HEAD_BYTES`] of `response`'s body, or what came before it failed.
+async fn head_of(mut response: reqwest::Response) -> Vec<u8> {
+    let mut head = Vec::new();
+    while head.len() < HEAD_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => head.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    head.truncate(HEAD_BYTES);
+    head
+}
 
 /// Why sharing is off when `open` answers the reason `contract` (B-25): the org's plan sets its
 /// shared storage by contract alone, and none is set yet. Never "upgrade": no plan gives it.
@@ -326,8 +344,8 @@ struct State {
     rested: bool,
     /// The run is a CI job's (B-31): its store goes with it.
     ci: bool,
-    /// The object store's host couldn't be reached once this run: said once (B-26).
-    store_unreachable: bool,
+    /// How this run's downloads reach the object store's packs (ADR 0202).
+    storage: Storage,
     /// The run's platform, once asked.
     platform: Option<String>,
 }
@@ -443,18 +461,37 @@ impl State {
         self.phase = Phase::Stopped(stop);
     }
 
-    /// B-26: a request to the object store couldn't connect to its host (a sandbox behind an
-    /// allow-list reaches the backend and not the store): the run's first says which host to
-    /// allow, in one line, by its name alone, never the link, its path or its query.
-    fn store_unreachable(&mut self, link: &str) {
+    /// B-26: an upload's PUT couldn't connect to the object store's host: the run says which host
+    /// to allow, once, by its name alone ([`allow_line`]). Downloads go on as [`Storage`] says.
+    fn store_put_out_of_reach(&mut self, link: &str) {
+        if let Some(host) = store_host(link) {
+            self.say(allow_line(&host));
+        }
+    }
+
+    /// B-26, ADR 0202: a download's link couldn't connect to the object store's host, or the
+    /// network between refused it (a sandbox behind an allow-list reaches the backend and not the
+    /// store): [`Storage`] moves on, the one place it does, to the backend when it sent the pack
+    /// (`backend_sends`, its host), else to nothing; and the run says so once, naming the host
+    /// alone, never the link, its path or its query.
+    fn store_out_of_reach(&mut self, link: &str, backend_sends: Option<&str>) {
         let Some(host) = store_host(link) else {
             return;
         };
-        if !self.store_unreachable {
-            self.store_unreachable = true;
-            self.say(format!(
-                "build: the shared store's host, {host}, can't be reached from here: where this network allows only some hosts, allow {host} to reuse what other machines built"
-            ));
+        match backend_sends {
+            Some(backend) if self.storage != Storage::ThroughBackend => {
+                self.storage = Storage::ThroughBackend;
+                self.say(format!(
+                    "build: the shared store's host, {host}, can't be reached from here: downloading through {backend} instead (allow {host} for faster downloads)"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if self.storage == Storage::Direct {
+                    self.storage = Storage::Unreachable;
+                }
+                self.say(allow_line(&host));
+            }
         }
     }
 
@@ -463,6 +500,28 @@ impl State {
             self.lines.push(line);
         }
     }
+}
+
+/// B-26: the line that says which host to allow, by its name alone.
+fn allow_line(host: &str) -> String {
+    format!(
+        "build: the shared store's host, {host}, can't be reached from here: where this network allows only some hosts, allow {host} to reuse what other machines built"
+    )
+}
+
+/// \[ADR 0202\] How a run's downloads reach the object store's packs: its one home, moved only by
+/// [`State::store_out_of_reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    /// Each pack comes from its link.
+    Direct,
+    /// A link's host can't be reached from here (its connection failed, or the network between
+    /// answered for it), and the backend sends packs itself (`blocks/get`): every later pack is
+    /// asked of it at once.
+    ThroughBackend,
+    /// A link's host can't be reached, and the backend doesn't send packs (a server from before
+    /// the route): no download is tried again this run.
+    Unreachable,
 }
 
 /// The relay.
@@ -624,7 +683,7 @@ impl Relay {
                 uploading: false,
                 rested: false,
                 ci: in_ci,
-                store_unreachable: false,
+                storage: Storage::Direct,
                 platform: None,
             }),
             config,
@@ -714,6 +773,7 @@ impl Relay {
             run: self.run.clone(),
             by: self.by.clone(),
             repository: self.config.repository.clone().unwrap_or_default(),
+            reads_only: hushrun_build::share::reads_only(self.caller()),
         })
     }
 
@@ -1951,30 +2011,7 @@ impl Relay {
         let part = dir.join(format!("{address}.part"));
         let done = dir.join(format!("{address}.pack"));
         let outcome: Result<(), Failure> = async {
-            let link = found
-                .get
-                .as_ref()
-                .ok_or_else(|| Failure::Failed("no link".into()))?;
-            let request = self
-                .client
-                .link(link)
-                .ok_or_else(|| Failure::Failed("a link this version can't follow".into()))?;
-            // A link's URL is signed: no error that names it reaches a line.
-            let mut response = match request.send().await {
-                Ok(response) => response,
-                Err(err) => {
-                    if err.is_connect() {
-                        self.state().store_unreachable(&link.url);
-                    }
-                    return Err(Failure::Unreachable(http::chain(&err.without_url())));
-                }
-            };
-            if !response.status().is_success() {
-                return Err(Failure::Failed(format!(
-                    "the store answered {}",
-                    response.status()
-                )));
-            }
+            let mut response = self.pack_response(kind, &found).await?;
             std::fs::create_dir_all(&dir).map_err(|err| Failure::Failed(err.to_string()))?;
             let mut file =
                 std::fs::File::create(&part).map_err(|err| Failure::Failed(err.to_string()))?;
@@ -2027,7 +2064,12 @@ impl Relay {
                     if let Some(fetch) = state.fetches.get_mut(&address) {
                         fetch.state = Download::Dropped;
                     }
-                    if !cancelled && let Err(failure) = &outcome {
+                    // ADR 0202: a store out of reach is not the backend's failure, and rests
+                    // nothing.
+                    if !cancelled
+                        && let Err(failure) = &outcome
+                        && failure != &Failure::Failed(STORE_OUT_OF_REACH.into())
+                    {
                         state.failed(now, self.config.tuning.rest, &failure.line());
                     }
                 }
@@ -2038,6 +2080,91 @@ impl Relay {
                 .await;
         }
         self.pump();
+    }
+
+    /// \[ADR 0202\] The answer whose body is `found`'s pack, its head read and a success: from its
+    /// link while the store's host can be reached ([`Storage::Direct`]); from the backend's
+    /// `blocks/get` once it can't, or when the network between refused it
+    /// ([`blocks::refused_by_network`]). Which way the next one goes is moved
+    /// here, once, and said.
+    async fn pack_response(&self, kind: Kind, found: &Found) -> Result<reqwest::Response, Failure> {
+        let storage = self.state().storage;
+        let link = match storage {
+            Storage::Unreachable => return Err(Failure::Failed(STORE_OUT_OF_REACH.into())),
+            Storage::ThroughBackend => return self.through_backend(kind, found, None).await,
+            Storage::Direct => found
+                .get
+                .as_ref()
+                .ok_or_else(|| Failure::Failed("no link".into()))?,
+        };
+        let request = self
+            .client
+            .link(link)
+            .ok_or_else(|| Failure::Failed("a link this version can't follow".into()))?;
+        // A link's URL is signed: no error that names it reaches a line.
+        match request.send().await {
+            Ok(response) if response.status().is_success() => return Ok(response),
+            Ok(response) => {
+                let status = response.status();
+                if !blocks::refused_by_network(status.as_u16(), &head_of(response).await) {
+                    return Err(Failure::Failed(format!("the store answered {status}")));
+                }
+            }
+            Err(err) if err.is_connect() => {}
+            Err(err) => return Err(Failure::Unreachable(http::chain(&err.without_url()))),
+        }
+        self.through_backend(kind, found, Some(&link.url)).await
+    }
+
+    /// \[ADR 0202\] `found`'s pack, sent by the backend (`blocks/get`), with the credential every
+    /// build request carries. `link`: the link whose host just couldn't be reached, which moves
+    /// [`Storage`] by the answer: on to the backend when it sends the pack, else to nothing (a
+    /// server from before the route answers 404 or 405, as for any route it lacks).
+    async fn through_backend(
+        &self,
+        kind: Kind,
+        found: &Found,
+        link: Option<&str>,
+    ) -> Result<reqwest::Response, Failure> {
+        let body = GetRequest {
+            kind: kind.word().to_string(),
+            address: found.address,
+            repository: self.config.repository.clone(),
+            commit: self.config.commit.clone(),
+        };
+        let response = self
+            .client
+            .post_for_body(blocks::GET_PATH, &body, self.config.tuning.lookup)
+            .await?;
+        let status = response.status().as_u16();
+        let sends = match status {
+            200 => true,
+            404 | 405 => {
+                let head = head_of(response).await;
+                let code = serde_json::from_slice::<serde_json::Value>(&head)
+                    .ok()
+                    .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
+                if code.as_deref() == Some(blocks::NOT_SERVED) {
+                    return Err(Failure::Failed("the backend serves no such block".into()));
+                }
+                if let Some(link) = link {
+                    self.state().store_out_of_reach(link, None);
+                }
+                return Err(Failure::Failed(STORE_OUT_OF_REACH.into()));
+            }
+            _ => false,
+        };
+        if !sends {
+            return Err(Failure::Failed(format!(
+                "{}: answered {status}",
+                blocks::GET_PATH
+            )));
+        }
+        if let Some(link) = link {
+            let backend = store_host(&self.config.access.base).unwrap_or_default();
+            self.state().store_out_of_reach(link, Some(&backend));
+        }
+        Ok(response)
     }
 
     /// B-32: opens an arrived pack with the key the wrapper brought and publishes it into the
@@ -2606,24 +2733,9 @@ impl Relay {
         else {
             return;
         };
-        let Some(link) = found.get.clone() else {
+        let Ok(response) = self.pack_response(kind, &found).await else {
             return;
         };
-        let Some(request) = self.client.link(&link) else {
-            return;
-        };
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(err) => {
-                if err.is_connect() {
-                    self.state().store_unreachable(&link.url);
-                }
-                return;
-            }
-        };
-        if !response.status().is_success() {
-            return;
-        }
         let Ok(bytes) = response.bytes().await else {
             return;
         };

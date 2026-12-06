@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use hushrun_core::blocks::{
-    self, Base64, BeginRequest, Class, CloseRequest, CommitRequest, Found, FoundHints, Hex32,
-    HintsLookupRequest, HintsLookupResponse, HintsRequest, HintsResponse, Limits, Link,
+    self, Base64, BeginRequest, Class, CloseRequest, CommitRequest, Found, FoundHints, GetRequest,
+    Hex32, HintsLookupRequest, HintsLookupResponse, HintsRequest, HintsResponse, Limits, Link,
     LookupRequest, LookupResponse, Mode, OpenRequest, Pair, Policy, PublishRequest, ReportRequest,
 };
 use serde_json::{Value, json};
@@ -51,6 +51,8 @@ pub mod route {
     pub const COMMIT: &str = "blocks/commit";
     pub const CLOSE: &str = "close";
     pub const REPORT: &str = "blocks/report";
+    /// \[ADR 0202\] `POST v0/build/blocks/get`: a pack sent by the server.
+    pub const GET: &str = "blocks/get";
     pub const IMAGES: &str = "build/images";
     /// `GET /store/<id>`: a download.
     pub const STORE_GET: &str = "store-get";
@@ -172,6 +174,9 @@ struct State {
     store_link: Arc<http::Link>,
     /// Bytes the object store was asked to send, whole or cut off.
     served_bytes: u64,
+    /// \[ADR 0202\] What answers a download link instead of the store, as a sandbox's proxy
+    /// refuses a host it doesn't allow: a status and a body.
+    store_refusal: Option<(u16, String)>,
     /// ID tokens the fake's token endpoint issued, each with its expiry in seconds since the
     /// epoch, and how long a new one lives.
     id_tokens: Vec<(String, u64)>,
@@ -300,6 +305,7 @@ impl FakeBuild {
             seen: Vec::new(),
             store_link: store_link.clone(),
             served_bytes: 0,
+            store_refusal: None,
             id_tokens: Vec::new(),
             id_token_seconds: 300,
             audiences: Vec::new(),
@@ -562,6 +568,12 @@ impl FakeBuild {
     /// when nothing listens there.
     pub fn set_store_origin(&self, origin: &str) {
         self.state().origin = origin.trim_end_matches('/').to_string();
+    }
+
+    /// \[ADR 0202\] Answers every download link with `status` and `body` instead of the object,
+    /// as a sandbox's egress proxy answers a host it doesn't allow (`None`: the store answers).
+    pub fn set_store_refusal(&self, refusal: Option<(u16, &str)>) {
+        self.state().store_refusal = refusal.map(|(status, body)| (status, body.to_string()));
     }
 
     /// The paths of the requests an unreachable server dropped, oldest first.
@@ -828,6 +840,7 @@ fn route_of(below: &str) -> Option<&'static str> {
         "v0/build/blocks/commit" => route::COMMIT,
         "v0/build/close" => route::CLOSE,
         "v0/build/blocks/report" => route::REPORT,
+        "v0/build/blocks/get" => route::GET,
         "v0/build/images" => route::IMAGES,
         "v0/machines" => route::MACHINES,
         _ if below.starts_with("v0/results/") => route::RESULTS,
@@ -1027,6 +1040,10 @@ fn handle(shared: &Mutex<State>, request: Request) -> Reply {
                 }
                 to_json(&HintsResponse { stored })
             }
+            Err(err) => invalid(err),
+        },
+        route::GET => match serde_json::from_slice::<GetRequest>(&request.body) {
+            Ok(ask) => get(&mut state, &ask),
             Err(err) => invalid(err),
         },
         route::LOOKUP => match serde_json::from_slice::<LookupRequest>(&request.body) {
@@ -1277,6 +1294,13 @@ fn store(state: &mut State, request: &Request, object: &str, pause: Option<Durat
                 .insert(object.to_string(), request.body.clone());
             answer(Response::new(200), pause)
         }
+        "GET" if state.store_refusal.is_some() => {
+            let (status, body) = state.store_refusal.clone().unwrap_or_default();
+            answer(
+                Response::bytes(status, body).header("content-type", "text/plain"),
+                pause,
+            )
+        }
         "GET" => match state.objects.get(object) {
             Some(bytes) => {
                 state.served_bytes += bytes.len() as u64;
@@ -1299,6 +1323,33 @@ fn link(origin: &str, method: &str, object: &str, seconds: u32) -> Link {
         url: format!("{origin}/store/{object}"),
         headers: BTreeMap::new(),
         expires_in_seconds: seconds,
+    }
+}
+
+/// \[ADR 0202\] The pack a lookup with `fetch` would link to, sent by the server.
+fn get(state: &mut State, ask: &GetRequest) -> Response {
+    let read = state.policy.read.clone();
+    let best = read.iter().find_map(|scope| {
+        state.blocks.iter().position(|b| {
+            b.address == ask.address
+                && b.scope == *scope
+                && b.served
+                && b.state == BlockState::Stored
+        })
+    });
+    let bytes = best
+        .filter(|_| !state.suspended.contains(&ask.address))
+        .and_then(|index| state.objects.get(&state.blocks[index].object).cloned());
+    match bytes {
+        Some(bytes) => {
+            state.served_bytes += bytes.len() as u64;
+            Response::bytes(200, bytes)
+        }
+        None => error(
+            404,
+            blocks::NOT_SERVED,
+            "no block of that address is served",
+        ),
     }
 }
 

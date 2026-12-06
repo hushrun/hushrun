@@ -31,6 +31,11 @@
 //! 6. on Apple's targets the SDK's `SDKSettings.json` and `SystemVersion.plist` by content, and
 //!    the `-platform_version` the driver passes.
 //!
+//! Wherever a shared library of the GNU C Library is met in those steps (`libc.so.6` as a program
+//! loads it or as `-lc`'s script names it, the loader), its entry is its interface and release
+//! ([`c_library_identity`]), not its SHA-256: a patch release that leaves both as they were
+//! changes neither a link's bytes nor E (\[ADR 0199\]).
+//!
 //! E is the SHA-256 of that ordered list of (role, name asked for, digest): which file answered
 //! which request is part of it. Where a file lies and the places searched and found empty are
 //! not: two machines with the same files in other folders have one E, and a file that appears
@@ -78,8 +83,60 @@ pub struct Item {
     /// library by `-l<name>` or as a script writes it, a shared library by the name its loader
     /// asks for, a file of the toolchain's `bin/` by its path there. Roots and bases replaced.
     pub name: String,
-    /// The file's SHA-256, or the text's for `dry-run` and `platform-version`.
+    /// The file's SHA-256, or the text's for `dry-run` and `platform-version`, or what `by`
+    /// says.
     pub sha256: Digest,
+    /// What `sha256` is the digest of when it is not the file's bytes: `glibc-interface` for a
+    /// shared library of the GNU C Library ([`c_library_identity`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// What an entry's digest is of for a shared library of the GNU C Library.
+pub const GLIBC_INTERFACE: &str = "glibc-interface";
+
+/// Names the form of a GNU C Library's interface, so that a change to what goes in gives new
+/// identities.
+const C_LIBRARY_SCHEMA: &str = "hushrun.build.glibc-interface/1";
+
+/// A shared library of the GNU C Library (one that defines a `GLIBC_2.x` version: `libc.so.6`,
+/// `libm.so.6`, the loader, …) by what decides a link against it and a program that loads it,
+/// never by its bytes (\[ADR 0199\]); `None` for any other file, which E holds by SHA-256.
+///
+/// It is the library's ELF header, the release its banner names (`2.39`, not the distribution's
+/// patch level beside it), its `DT_NEEDED`, `DT_SONAME`, run paths and flags, the versions it
+/// defines and needs, the section notes a linker checks, and each dynamic symbol by name,
+/// version, binding, type, visibility and whether it is defined, with an object's size and
+/// alignment: what a linker reads to resolve a reference and lay out a copy. Not a function's
+/// size or any address: a reference to a shared library's function is written with neither.
+/// So two patch releases of one glibc whose interface is the same (Ubuntu's `2.39-0ubuntu8.9`
+/// and `8.12`, whose `libc.so.6` differ in code and in one function's size) are one, and
+/// another release, a symbol more, or an object of another size is another.
+///
+/// Cost: about 1 ms for Ubuntu 24.04's `libc.so.6` (3156 symbols), once per process for each
+/// file and stat: a link names it once for each program that loads it and again as `-lc`
+/// finds it.
+pub fn c_library_identity(path: &Path) -> Option<Digest> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Seen = HashMap<PathBuf, (hushrun_digest::cache::Stat, Option<Digest>)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let stat = hushrun_digest::cache::Stat::of(&std::fs::metadata(path).ok()?);
+    if let Ok(seen) = SEEN.lock()
+        && let Some((was, identity)) = seen.as_ref().and_then(|seen| seen.get(path))
+        && *was == stat
+    {
+        return *identity;
+    }
+    // The struct's fields in their order and the symbols sorted: one text for one interface.
+    let identity = binary::c_library(path)
+        .and_then(|library| serde_json::to_vec(&(C_LIBRARY_SCHEMA, library)).ok())
+        .map(|text| Digest::of(&text));
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), (stat, identity));
+    }
+    identity
 }
 
 /// E for one link.
@@ -392,16 +449,24 @@ impl Gathered<'_, '_> {
             role: role.into(),
             name: name.into(),
             sha256: Digest::of(text.as_bytes()),
+            by: None,
         });
     }
 
+    /// A file by SHA-256, or a shared library of the GNU C Library by its interface and release
+    /// ([`c_library_identity`]); hashed either way, so that its stat is watched (B-11).
     fn file(&mut self, role: &str, name: &str, path: &Path) -> Result<(), Why> {
         let sha256 = (self.q.digest)(path)
             .map_err(|err| format!("{} can't be hashed: {err}", path.display()))?;
+        let (sha256, by) = match c_library_identity(path) {
+            Some(identity) => (identity, Some(GLIBC_INTERFACE.to_owned())),
+            None => (sha256, None),
+        };
         self.items.push(Item {
             role: role.into(),
             name: (self.q.placeholders)(name),
             sha256,
+            by,
         });
         Ok(())
     }
@@ -1444,6 +1509,529 @@ pub(crate) mod binary {
         }
         Some(out)
     }
+
+    /// What a linker takes from a shared library of the GNU C Library, and the release it
+    /// belongs to ([`super::c_library_identity`]).
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    pub struct CLibrary {
+        /// `EI_CLASS`, `EI_DATA`, `EI_OSABI`, `EI_ABIVERSION`, `e_type`, `e_machine`, `e_flags`.
+        pub header: [u64; 7],
+        /// The release the library says it is (`… release version 2.39.`, without the
+        /// distribution's words before it), when it holds that text: `libc.so.6` and the loader.
+        pub release: Option<String>,
+        /// `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH`, `DT_FLAGS` and `DT_FLAGS_1`, in
+        /// order, as (tag, text).
+        pub dynamic: Vec<(u64, String)>,
+        /// The versions it defines, by index: (index, flags, name and parents).
+        pub defines: Vec<(u64, u64, Vec<String>)>,
+        /// The versions it needs of each library.
+        pub needs: Vec<Needs>,
+        /// Its dynamic symbols, sorted.
+        pub symbols: Vec<CSymbol>,
+        /// The digest of each section a linker checks across its inputs: `.note.gnu.property`
+        /// and the processor's attributes (`SHT_ARM_ATTRIBUTES`, `SHT_RISCV_ATTRIBUTES`).
+        pub notes: Vec<(String, hushrun_core::Digest)>,
+    }
+
+    /// The versions a library needs of one library: its file, and each version by name, flags
+    /// and index.
+    pub type Needs = (String, Vec<(String, u64, u64)>);
+
+    /// One dynamic symbol as a linker reads it to resolve a reference: never its address, and
+    /// a function's size never (a reference to it is written with size 0, and its PLT entry
+    /// doesn't depend on it). An object's size and alignment are read: a copy relocation
+    /// reserves that much space, so aligned, in the program.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+    pub struct CSymbol {
+        pub name: String,
+        /// The version's name, empty for none (local or global).
+        pub version: String,
+        /// `VERSYM_HIDDEN`: not the default version, so never bound to a reference without one.
+        pub hidden: bool,
+        /// `st_info`: binding and type.
+        pub info: u64,
+        /// `st_other`: visibility.
+        pub other: u64,
+        /// `undefined`, `absolute`, `common` or `defined`.
+        pub place: &'static str,
+        /// An object's, a thread-local's or a common symbol's size; 0 for any other.
+        pub size: u64,
+        /// An object's or a thread-local's alignment as a linker derives it for a copy: its
+        /// section's alignment, lowered to the largest power of two its address is a multiple
+        /// of. 0 for any other.
+        pub align: u64,
+    }
+
+    /// The interface of the ELF shared library at `path` when it defines a version of the GNU
+    /// C Library (`GLIBC_<digit>…`); `None` for anything else, or one that can't be read whole.
+    pub fn c_library(path: &Path) -> Option<CLibrary> {
+        let file = File::open(path).ok()?;
+        let mut head = [0u8; 64];
+        at(&file, 0, &mut head)?;
+        if head[..4] != [0x7f, b'E', b'L', b'F'] {
+            return None;
+        }
+        let wide = head[4] == 2;
+        let r = Reader { big: head[5] == 2 };
+        let kind = r.u16(&head, 0x10)?;
+        // ET_DYN: a shared library (the loader is one too).
+        if kind != 3 {
+            return None;
+        }
+        let (shoff, shentsize, shnum, shstrndx, flags) = if wide {
+            (
+                r.u64(&head, 0x28)?,
+                r.u16(&head, 0x3a)?,
+                r.u16(&head, 0x3c)?,
+                r.u16(&head, 0x3e)?,
+                r.u32(&head, 0x30)?,
+            )
+        } else {
+            (
+                r.u32(&head, 0x20)?,
+                r.u16(&head, 0x2e)?,
+                r.u16(&head, 0x30)?,
+                r.u16(&head, 0x32)?,
+                r.u32(&head, 0x24)?,
+            )
+        };
+        let shdrs = bytes(&file, shoff, shentsize * shnum)?;
+        let section = |i: u64| -> Option<Section> {
+            if i >= shnum {
+                return None;
+            }
+            let base = usize::try_from(i * shentsize).ok()?;
+            Some(if wide {
+                Section {
+                    name: r.u32(&shdrs, base)?,
+                    kind: r.u32(&shdrs, base + 4)?,
+                    offset: r.u64(&shdrs, base + 0x18)?,
+                    size: r.u64(&shdrs, base + 0x20)?,
+                    link: r.u32(&shdrs, base + 0x28)?,
+                    info: r.u32(&shdrs, base + 0x2c)?,
+                    align: r.u64(&shdrs, base + 0x30)?,
+                }
+            } else {
+                Section {
+                    name: r.u32(&shdrs, base)?,
+                    kind: r.u32(&shdrs, base + 4)?,
+                    offset: r.u32(&shdrs, base + 0x10)?,
+                    size: r.u32(&shdrs, base + 0x14)?,
+                    link: r.u32(&shdrs, base + 0x18)?,
+                    info: r.u32(&shdrs, base + 0x1c)?,
+                    align: r.u32(&shdrs, base + 0x20)?,
+                }
+            })
+        };
+        let sections: Vec<Section> = (0..shnum).map(section).collect::<Option<_>>()?;
+        let names = sections
+            .get(usize::try_from(shstrndx).ok()?)
+            .and_then(|s| bytes(&file, s.offset, s.size))
+            .unwrap_or_default();
+        let name_of = |s: &Section| -> String {
+            usize::try_from(s.name)
+                .ok()
+                .and_then(|at| c_string(&names, at))
+                .unwrap_or_default()
+        };
+        let strings_of = |s: &Section| -> Option<Vec<u8>> {
+            let strings = sections.get(usize::try_from(s.link).ok()?)?;
+            bytes(&file, strings.offset, strings.size)
+        };
+        let find = |kind: u64| sections.iter().find(|s| s.kind == kind);
+
+        // The versions it defines: only a library of the GNU C Library defines `GLIBC_2.x`.
+        let mut defines = Vec::new();
+        let mut version_names = std::collections::BTreeMap::new();
+        if let Some(verdef) = find(0x6fff_fffd) {
+            let data = bytes(&file, verdef.offset, verdef.size)?;
+            let strings = strings_of(verdef)?;
+            let mut at = 0usize;
+            for _ in 0..verdef.info.clamp(1, 4096) {
+                let flags = r.u16(&data, at + 2)?;
+                let index = r.u16(&data, at + 4)?;
+                let count = r.u16(&data, at + 6)?;
+                let mut aux = at + usize::try_from(r.u32(&data, at + 12)?).ok()?;
+                let mut list = Vec::new();
+                for _ in 0..count.min(64) {
+                    list.push(c_string(
+                        &strings,
+                        usize::try_from(r.u32(&data, aux)?).ok()?,
+                    )?);
+                    aux += usize::try_from(r.u32(&data, aux + 4)?).ok()?;
+                }
+                if let Some(first) = list.first() {
+                    version_names.insert(index, first.clone());
+                }
+                defines.push((index, flags, list));
+                let next = usize::try_from(r.u32(&data, at + 16)?).ok()?;
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+        let glibc = defines.iter().any(|(_, flags, list)| {
+            flags & 1 == 0
+                && list.first().is_some_and(|name| {
+                    name.strip_prefix("GLIBC_")
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+        });
+        if !glibc {
+            return None;
+        }
+        let mut needs = Vec::new();
+        if let Some(verneed) = find(0x6fff_fffe) {
+            let data = bytes(&file, verneed.offset, verneed.size)?;
+            let strings = strings_of(verneed)?;
+            let mut at = 0usize;
+            for _ in 0..verneed.info.clamp(1, 4096) {
+                let count = r.u16(&data, at + 2)?;
+                let library = c_string(&strings, usize::try_from(r.u32(&data, at + 4)?).ok()?)?;
+                let mut aux = at + usize::try_from(r.u32(&data, at + 8)?).ok()?;
+                let mut list = Vec::new();
+                for _ in 0..count.min(4096) {
+                    let flags = r.u16(&data, aux + 4)?;
+                    let index = r.u16(&data, aux + 6)?;
+                    let name = c_string(&strings, usize::try_from(r.u32(&data, aux + 8)?).ok()?)?;
+                    version_names.insert(index, name.clone());
+                    list.push((name, flags, index));
+                    let next = usize::try_from(r.u32(&data, aux + 12)?).ok()?;
+                    if next == 0 {
+                        break;
+                    }
+                    aux += next;
+                }
+                needs.push((library, list));
+                let next = usize::try_from(r.u32(&data, at + 12)?).ok()?;
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+
+        let mut dynamic = Vec::new();
+        if let Some(dynamic_section) = find(6) {
+            let data = bytes(&file, dynamic_section.offset, dynamic_section.size)?;
+            let strings = strings_of(dynamic_section)?;
+            let entry = if wide { 16 } else { 8 };
+            for at in (0..data.len().saturating_sub(entry - 1)).step_by(entry) {
+                let tag = r.word(&data, at, wide)?;
+                let value = r.word(&data, at + entry / 2, wide)?;
+                match tag {
+                    0 => break,
+                    1 | 14 | 15 | 29 => {
+                        dynamic.push((tag, c_string(&strings, usize::try_from(value).ok()?)?))
+                    }
+                    30 | 0x6fff_fffb => dynamic.push((tag, value.to_string())),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut symbols = Vec::new();
+        if let Some(dynsym) = find(11) {
+            let data = bytes(&file, dynsym.offset, dynsym.size)?;
+            let strings = strings_of(dynsym)?;
+            let versym = match find(0x6fff_ffff) {
+                Some(s) => bytes(&file, s.offset, s.size)?,
+                None => Vec::new(),
+            };
+            let entry = if wide { 24 } else { 16 };
+            for (n, at) in (0..data.len() / entry).map(|n| (n, n * entry)) {
+                let (name, info, other, shndx, value, size) = if wide {
+                    (
+                        r.u32(&data, at)?,
+                        u64::from(*data.get(at + 4)?),
+                        u64::from(*data.get(at + 5)?),
+                        r.u16(&data, at + 6)?,
+                        r.u64(&data, at + 8)?,
+                        r.u64(&data, at + 16)?,
+                    )
+                } else {
+                    (
+                        r.u32(&data, at)?,
+                        u64::from(*data.get(at + 12)?),
+                        u64::from(*data.get(at + 13)?),
+                        r.u16(&data, at + 14)?,
+                        r.u32(&data, at + 4)?,
+                        r.u32(&data, at + 8)?,
+                    )
+                };
+                let version = if versym.is_empty() {
+                    0
+                } else {
+                    r.u16(&versym, n * 2)?
+                };
+                let index = version & 0x7fff;
+                let place = match shndx {
+                    0 => "undefined",
+                    0xfff1 => "absolute",
+                    0xfff2 => "common",
+                    _ => "defined",
+                };
+                // STT_OBJECT, STT_TLS, and a common symbol: what a copy or a definition takes.
+                let sized = matches!(info & 0xf, 1 | 6) || place == "common";
+                let align = match usize::try_from(shndx).ok().and_then(|i| sections.get(i)) {
+                    Some(s) if sized && place == "defined" => {
+                        let mut align = s.align.max(1);
+                        while align > 1 && !value.is_multiple_of(align) {
+                            align /= 2;
+                        }
+                        align
+                    }
+                    _ => 0,
+                };
+                symbols.push(CSymbol {
+                    name: c_string(&strings, usize::try_from(name).ok()?)?,
+                    version: if index > 1 {
+                        version_names.get(&index).cloned().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    hidden: version & 0x8000 != 0,
+                    info,
+                    other,
+                    place,
+                    size: if sized { size } else { 0 },
+                    align,
+                });
+            }
+        }
+        symbols.sort();
+
+        let mut notes = Vec::new();
+        let mut release = None;
+        for s in &sections {
+            let name = name_of(s);
+            let attributes = s.kind == 0x7000_0003;
+            if (s.kind == 7 && name == ".note.gnu.property") || attributes {
+                let data = bytes(&file, s.offset, s.size)?;
+                notes.push((name, hushrun_core::Digest::of(&data)));
+            } else if name == ".rodata" && release.is_none() {
+                release = bytes(&file, s.offset, s.size).and_then(|data| release_in(&data));
+            }
+        }
+        Some(CLibrary {
+            header: [
+                u64::from(head[4]),
+                u64::from(head[5]),
+                u64::from(head[7]),
+                u64::from(head[8]),
+                kind,
+                r.u16(&head, 0x12)?,
+                flags,
+            ],
+            release,
+            dynamic,
+            defines,
+            needs,
+            symbols,
+            notes,
+        })
+    }
+
+    struct Section {
+        name: u64,
+        kind: u64,
+        offset: u64,
+        size: u64,
+        link: u64,
+        info: u64,
+        align: u64,
+    }
+
+    /// The release a GNU C Library's banner names (`GNU C Library (Ubuntu GLIBC
+    /// 2.39-0ubuntu8.12) stable release version 2.39.`, `ld.so (…) stable release version
+    /// 2.39.`): the version after `release version `, without the words before it, which carry
+    /// a distribution's patch level.
+    fn release_in(data: &[u8]) -> Option<String> {
+        const MARK: &[u8] = b"release version ";
+        let at = data.windows(MARK.len()).position(|w| w == MARK)? + MARK.len();
+        let version: String = data[at..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit() || **c == b'.')
+            .map(|c| char::from(*c))
+            .collect();
+        let version = version.trim_end_matches('.');
+        (!version.is_empty()).then(|| version.to_owned())
+    }
+}
+
+/// A small 64-bit ELF shared library for tests: a GNU C Library's `libc.so.6` as a linker sees
+/// it, with what a patch release changes (its code, a function's size, the banner's patch
+/// level) apart from what a release changes.
+#[cfg(test)]
+pub(crate) mod fixture {
+    /// What the library holds.
+    #[derive(Clone)]
+    pub struct Library {
+        /// The banner in `.rodata`.
+        pub banner: String,
+        /// `.text`'s bytes.
+        pub code: Vec<u8>,
+        /// `fopen`'s size.
+        pub function_size: u64,
+        /// `stdout`'s size, and its address (its alignment follows from it).
+        pub object_size: u64,
+        pub object_at: u64,
+        /// The versions it defines after its own name.
+        pub versions: Vec<String>,
+        /// `fopen`'s version is not the default one.
+        pub hidden: bool,
+        /// One more function, `fopen64`.
+        pub more: bool,
+    }
+
+    impl Library {
+        /// glibc 2.39 as one distribution's patch release `patch` builds it.
+        pub fn glibc(patch: u32) -> Library {
+            Library {
+                banner: format!(
+                    "GNU C Library (Distro GLIBC 2.39-0distro8.{patch}) stable release version 2.39."
+                ),
+                code: format!("code of patch {patch}")
+                    .repeat(usize::try_from(patch).unwrap() + 1)
+                    .into_bytes(),
+                function_size: 1800 + u64::from(patch),
+                object_size: 8,
+                object_at: 0x40,
+                versions: vec!["GLIBC_2.2.5".into(), "GLIBC_2.39".into()],
+                hidden: false,
+                more: false,
+            }
+        }
+
+        pub fn bytes(&self) -> Vec<u8> {
+            let mut dynstr = b"\0".to_vec();
+            let mut add = |s: &str| {
+                let at = u32::try_from(dynstr.len()).unwrap();
+                dynstr.extend_from_slice(s.as_bytes());
+                dynstr.push(0);
+                at
+            };
+            let soname = add("libc.so.6");
+            let loader = add("ld-linux-x86-64.so.2");
+            let versions: Vec<u32> = self.versions.iter().map(|v| add(v)).collect();
+            let fopen = add("fopen");
+            let stdout = add("stdout");
+            let fopen64 = add("fopen64");
+            // Sections, by index: 1 .dynstr, 2 .dynsym, 3 .gnu.version, 4 .gnu.version_d,
+            // 5 .dynamic, 6 .rodata, 7 .text, 8 .data, 9 .shstrtab.
+            let symbol = |name: u32, info: u8, shndx: u16, value: u64, size: u64| {
+                let mut s = Vec::new();
+                s.extend_from_slice(&name.to_le_bytes());
+                s.extend_from_slice(&[info, 0]);
+                s.extend_from_slice(&shndx.to_le_bytes());
+                s.extend_from_slice(&value.to_le_bytes());
+                s.extend_from_slice(&size.to_le_bytes());
+                s
+            };
+            let mut dynsym = vec![0u8; 24];
+            let mut versym = vec![0u8, 0];
+            let fopen_version = 2u16 | if self.hidden { 0x8000 } else { 0 };
+            dynsym.extend(symbol(fopen, 0x12, 7, 0x10, self.function_size));
+            versym.extend_from_slice(&fopen_version.to_le_bytes());
+            dynsym.extend(symbol(stdout, 0x11, 8, self.object_at, self.object_size));
+            versym.extend_from_slice(&2u16.to_le_bytes());
+            if self.more {
+                dynsym.extend(symbol(fopen64, 0x12, 7, 0x20, 10));
+                versym.extend_from_slice(&3u16.to_le_bytes());
+            }
+            let mut verdef = Vec::new();
+            let names: Vec<u32> = std::iter::once(soname).chain(versions).collect();
+            for (i, name) in names.iter().enumerate() {
+                let last = i + 1 == names.len();
+                let flags: u16 = if i == 0 { 1 } else { 0 };
+                verdef.extend_from_slice(&1u16.to_le_bytes());
+                verdef.extend_from_slice(&flags.to_le_bytes());
+                verdef.extend_from_slice(&u16::try_from(i + 1).unwrap().to_le_bytes());
+                verdef.extend_from_slice(&1u16.to_le_bytes());
+                verdef.extend_from_slice(&0u32.to_le_bytes());
+                verdef.extend_from_slice(&20u32.to_le_bytes());
+                verdef.extend_from_slice(&(if last { 0u32 } else { 28 }).to_le_bytes());
+                verdef.extend_from_slice(&name.to_le_bytes());
+                verdef.extend_from_slice(&0u32.to_le_bytes());
+            }
+            let mut dynamic = Vec::new();
+            for (tag, value) in [(1u64, loader), (14, soname), (0, 0)] {
+                dynamic.extend_from_slice(&tag.to_le_bytes());
+                dynamic.extend_from_slice(&u64::from(value).to_le_bytes());
+            }
+            let mut shstrtab = b"\0".to_vec();
+            let mut section_names = Vec::new();
+            for name in [
+                ".dynstr",
+                ".dynsym",
+                ".gnu.version",
+                ".gnu.version_d",
+                ".dynamic",
+                ".rodata",
+                ".text",
+                ".data",
+                ".shstrtab",
+            ] {
+                section_names.push(u32::try_from(shstrtab.len()).unwrap());
+                shstrtab.extend_from_slice(name.as_bytes());
+                shstrtab.push(0);
+            }
+            // (type, data, link, info, alignment, entry size)
+            let verdefs = u32::try_from(names.len()).unwrap();
+            let sections: Vec<(u32, Vec<u8>, u32, u32, u64, u64)> = vec![
+                (3, dynstr, 0, 0, 1, 0),
+                (11, dynsym, 1, 1, 8, 24),
+                (0x6fff_ffff, versym, 2, 0, 2, 2),
+                (0x6fff_fffd, verdef, 1, verdefs, 8, 0),
+                (6, dynamic, 1, 0, 8, 16),
+                (1, self.banner.clone().into_bytes(), 0, 0, 32, 0),
+                (1, self.code.clone(), 0, 0, 16, 0),
+                (1, vec![0u8; 256], 0, 0, 64, 0),
+                (3, shstrtab, 0, 0, 1, 0),
+            ];
+            let mut out = vec![0u8; 64];
+            let mut headers = vec![0u8; 64];
+            for (i, (kind, data, link, info, align, entsize)) in sections.into_iter().enumerate() {
+                while !out.len().is_multiple_of(8) {
+                    out.push(0);
+                }
+                let offset = u64::try_from(out.len()).unwrap();
+                let size = u64::try_from(data.len()).unwrap();
+                out.extend(data);
+                let mut h = Vec::new();
+                h.extend_from_slice(&section_names[i].to_le_bytes());
+                h.extend_from_slice(&kind.to_le_bytes());
+                h.extend_from_slice(&0u64.to_le_bytes());
+                h.extend_from_slice(&0u64.to_le_bytes());
+                h.extend_from_slice(&offset.to_le_bytes());
+                h.extend_from_slice(&size.to_le_bytes());
+                h.extend_from_slice(&link.to_le_bytes());
+                h.extend_from_slice(&info.to_le_bytes());
+                h.extend_from_slice(&align.to_le_bytes());
+                h.extend_from_slice(&entsize.to_le_bytes());
+                headers.extend(h);
+            }
+            while !out.len().is_multiple_of(8) {
+                out.push(0);
+            }
+            let shoff = u64::try_from(out.len()).unwrap();
+            out.extend(headers);
+            out[..4].copy_from_slice(b"\x7fELF");
+            out[4] = 2; // 64-bit
+            out[5] = 1; // little-endian
+            out[6] = 1;
+            out[0x10..0x12].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            out[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+            out[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            out[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+            out[0x34..0x36].copy_from_slice(&64u16.to_le_bytes());
+            out[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+            out[0x3c..0x3e].copy_from_slice(&10u16.to_le_bytes());
+            out[0x3e..0x40].copy_from_slice(&9u16.to_le_bytes());
+            out
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1679,6 +2267,78 @@ mod tests {
         let mut other = Setup::new(dir.path());
         other.args.push("-Wl,-rpath,$ORIGIN/../../lib".into());
         assert_ne!(other.digest(), digest, "a flag of the line");
+    }
+
+    // covers: B-37
+    #[test]
+    fn a_glibc_patch_release_is_the_same_e_and_another_release_is_another() {
+        // Ubuntu's libc6 2.39-0ubuntu8.9 and 8.12: the start files, `libc_nonshared.a` and the
+        // linker scripts the same, `libc.so.6` and the loader other bytes (code, one function's
+        // size, the banner's patch level) with the same interface. A link against either writes
+        // the same bytes (ADR 0199), so E is one.
+        use super::fixture::Library;
+        let e = |library: &Library| {
+            let dir = tempfile::tempdir().unwrap().keep();
+            let s = Setup::new(&dir);
+            file(&s.root.join("lib/libc.so.6"), &library.bytes());
+            s.identity()
+        };
+        let LinkEnv::Known { digest, items } = e(&Library::glibc(9)) else {
+            panic!("{:?}", e(&Library::glibc(9)));
+        };
+        assert_eq!(
+            e(&Library::glibc(12)).digest(),
+            Some(digest),
+            "another patch release of glibc 2.39"
+        );
+        // The list says what the entry is the digest of.
+        let listed = serde_json::to_value(&items).unwrap();
+        let libc = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "libc.so.6")
+            .unwrap();
+        assert_eq!(libc["by"], "glibc-interface", "{listed:#}");
+        // What a linker or a program that loads it would see differ.
+        let base = Library::glibc(9);
+        let others = [
+            Library {
+                banner: base
+                    .banner
+                    .replace("release version 2.39", "release version 2.40"),
+                ..base.clone()
+            },
+            Library {
+                object_size: 16,
+                ..base.clone()
+            },
+            Library {
+                object_at: 0x48,
+                ..base.clone()
+            },
+            Library {
+                hidden: true,
+                ..base.clone()
+            },
+            Library {
+                more: true,
+                ..base.clone()
+            },
+            Library {
+                versions: vec!["GLIBC_2.2.5".into(), "GLIBC_2.40".into()],
+                ..base.clone()
+            },
+        ];
+        for other in &others {
+            assert_ne!(e(other).digest(), Some(digest), "{}", other.banner);
+        }
+        // A library that is not glibc's (no `GLIBC_` version) is still its bytes.
+        let not_glibc = |patch| Library {
+            versions: vec!["GCC_3.0".into()],
+            ..Library::glibc(patch)
+        };
+        assert_ne!(e(&not_glibc(9)).digest(), e(&not_glibc(12)).digest());
     }
 
     // covers: B-37

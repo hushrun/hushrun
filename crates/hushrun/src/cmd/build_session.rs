@@ -216,6 +216,7 @@ pub(crate) fn begin_own(
     if let Some(sysroot) = rustc_sysroot(folder, &env) {
         session.hide_sources(&sysroot);
     }
+    give_clippy(&mut session, Some(folder), &env);
     if go {
         let program = go_program(&mut session, &env);
         session.set_go(program);
@@ -573,6 +574,46 @@ fn give_meson(session: &mut Session, root: &Path, env: &dyn Fn(&str) -> Option<O
     }
 }
 
+/// \[ADR 0200\] B-161: in a Cargo package or workspace (a `Cargo.toml` in `folder` or above it),
+/// hushrun's own `cargo-clippy` first on COMMAND's `PATH`, which starts the real one and gives cargo
+/// clippy's driver through a link whose path is the same text wherever the toolchain lies
+/// ([`hushrun_build::clippy`]). Not on Windows, and not for a run whose `RUSTC_WRAPPER` is left
+/// out: nothing would key the compiles. Elsewhere `PATH` stays as it is.
+fn give_clippy(
+    session: &mut Session,
+    folder: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) {
+    let cargo = folder.is_some_and(|folder| {
+        folder
+            .ancestors()
+            .any(|dir| dir.join("Cargo.toml").is_file())
+    });
+    if cfg!(windows) || session.rustc_left_out() || !cargo {
+        return;
+    }
+    let made = std::env::current_exe().and_then(|exe| {
+        crate::units::program::make(
+            &session.current().folder,
+            &exe,
+            &[hushrun_build::clippy::PROGRAM],
+        )
+    });
+    let vars = made
+        .map_err(|err| err.to_string())
+        .and_then(|dir| crate::units::program::variables(&dir, env("PATH")));
+    match vars {
+        Ok(vars) => {
+            for (name, value) in vars {
+                session.add_cc_env(name.into(), value);
+            }
+        }
+        Err(err) => session.add_line(format!(
+            "build: clippy's checks of the workspace's crates are reused only where the toolchain lies at the same path: can't put hushrun's cargo-clippy on PATH: {err}"
+        )),
+    }
+}
+
 /// B-100: gives COMMAND the TypeScript hook, for the checkout the run is in, where the folder
 /// is a Node package's or below one. A hook that can't be set up costs a line, never the run.
 fn give_tsc(session: &mut Session, here: &Here<'_>) {
@@ -814,6 +855,7 @@ fn begin_sandbox(here: &Here<'_>, store: &Path) -> Result<Session, Option<String
     }
     give_cc(&mut session, here);
     give_tsc(&mut session, here);
+    give_clippy(&mut session, here.folder.as_deref(), here.env);
     if let Some(folder) = &here.folder {
         session.check(folder, None);
         if let Some(sysroot) = (here.sysroot)(folder) {
@@ -1728,6 +1770,7 @@ fn begin_with(
     }
     give_cc(&mut session, here);
     give_tsc(&mut session, here);
+    give_clippy(&mut session, here.folder.as_deref(), here.env);
     // B-23: before COMMAND, the crates whose inputs changed in ways cargo can't see lose their
     // outputs, so that cargo builds them. What it removed is said with the run's summary.
     if let Some(folder) = &here.folder {

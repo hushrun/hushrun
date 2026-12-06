@@ -160,6 +160,7 @@ impl Machine {
                         credential: "c".into(),
                     },
                     repository: "example.com/acme/shop".into(),
+                    reads_only: false,
                 })
                 .unwrap();
         }

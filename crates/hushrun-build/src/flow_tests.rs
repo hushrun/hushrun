@@ -690,6 +690,11 @@ fn settle() {
 impl World {
     /// Gives the run a relay (B-26): `session.json` names one, run by `org` on a fake host.
     fn share(&mut self, org: &str) {
+        self.share_as(org, false);
+    }
+
+    /// [`World::share`], for a run that reads only (`reads_only`, ADR 0202) or uploads too.
+    fn share_as(&mut self, org: &str, reads_only: bool) {
         let socket = self.dir.path().join("no-relay.sock");
         self.session
             .set_share(session::Share {
@@ -701,6 +706,7 @@ impl World {
                     credential: crate::origin::fingerprint("hru_test"),
                 },
                 repository: "test/repo".into(),
+                reads_only,
             })
             .unwrap();
     }
@@ -2364,6 +2370,88 @@ fn a_library_found_in_the_drivers_folders_is_keyed_and_its_scripts_followed() {
     // A script that does more than name files can't be followed.
     fs::write(sys.join("libc.so"), b"SECTIONS { .text : { *(.text) } }").unwrap();
     assert_eq!(link(), not_stored(NotStored::LinkInputs));
+}
+
+// covers: B-6, B-37
+#[cfg(unix)]
+#[test]
+fn a_glibc_patch_release_reuses_a_link_and_another_release_does_not() {
+    // Two images whose libc6 differ only in a distribution's patch release (Ubuntu's
+    // 2.39-0ubuntu8.9 and 8.12): `libc.so.6` holds other code and one function of another size,
+    // its interface and release the same, and `libc.a` other bytes, which a dynamic link doesn't
+    // read. E takes the library by that interface and holds the file `ld` takes for `-lc`, in
+    // place of every place of the C runtime (ADR 0199), so a build script or proc macro linked
+    // against one is reused against the other; another release is another link.
+    use crate::linkenv::fixture::Library;
+    let w = world(Mode::On);
+    let ws = w.checkout("ws");
+    let early = w.dir.path().join("early");
+    let bin = w.dir.path().join("bin");
+    fs::create_dir_all(&early).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    gcc_setup(&ws, &bin);
+    let sys = w.dir.path().join("sys");
+    fs::create_dir_all(&sys).unwrap();
+    fs::write(sys.join("libc.so.6"), Library::glibc(9).bytes()).unwrap();
+    // The static library beside it, which a dynamic link doesn't take.
+    fs::write(sys.join("libc.a"), b"!<arch>\nc of patch 9").unwrap();
+    fs::write(
+        sys.join("libc.so"),
+        format!(
+            "/* GNU ld script */\nGROUP ( {}/libc.so.6 )\n",
+            sys.display()
+        ),
+    )
+    .unwrap();
+    let (w_, s) = (ws.display(), sys.display());
+    let dry_run = format!(
+        "Using built-in specs.\ngcc version 99.1.0 (fixture)\nCOMPILER_PATH={w_}/tools/\n {w_}/tools/collect2 {w_}/lib/crt1.o -L{s} -lc\n"
+    );
+    let path = std::env::join_paths([&early, &bin]).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let libraries = format!("{s}/");
+    let vars = [
+        ("PATH", path.as_str()),
+        ("FAKE_LD", "ld"),
+        ("FAKE_DRY_RUN", dry_run.as_str()),
+        ("FAKE_LIBRARIES", libraries.as_str()),
+    ];
+    let target = ["--target", "x86_64-unknown-linux-gnu"];
+    let line = format!(
+        r#""{}/cc" "{{ws}}/target/debug/deps/x.o" "-lc" "-o" "{{ws}}/target/debug/deps/liba-xa.so""#,
+        bin.display()
+    );
+    let link = || link_proc_macro(&w, &ws, &line, &vars, &target);
+    assert_eq!(link(), STORED);
+    let description = last_block(&w).description;
+    let items = description["link_environment"]["known"]["items"].clone();
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == format!("{s}/libc.so.6")),
+        "E holds the library the script names: {description}"
+    );
+    assert_eq!(link(), REUSED);
+    fs::write(sys.join("libc.so.6"), Library::glibc(12).bytes()).unwrap();
+    fs::write(sys.join("libc.a"), b"!<arch>\nc of patch 12").unwrap();
+    assert_eq!(link(), REUSED, "another patch release of glibc 2.39");
+    let next = Library {
+        banner: Library::glibc(12)
+            .banner
+            .replace("release version 2.39", "release version 2.40"),
+        ..Library::glibc(12)
+    };
+    fs::write(sys.join("libc.so.6"), next.bytes()).unwrap();
+    assert_eq!(link(), STORED, "another release");
+    assert_eq!(link(), REUSED);
+    fs::write(sys.join("libc.so.6"), b"\x7fELF not glibc's").unwrap();
+    assert_eq!(
+        link(),
+        STORED,
+        "a library that is not glibc's, by its bytes"
+    );
 }
 
 // covers: B-4
@@ -5514,6 +5602,23 @@ fn an_output_holding_an_unkeyed_secret_stays_here_and_only_its_name_is_written()
     let counts = session::Counts::of(Mode::On, 0, &w.session.current().entries());
     assert_eq!(counts.unkeyed, 1);
     assert_eq!(counts.unkeyed_variables, ["FOO_TOKEN"]);
+}
+
+// covers: B-24
+#[test]
+fn a_run_that_uploads_nothing_says_nothing_of_the_unkeyed_values_that_would_hold_blocks_back() {
+    // ADR 0202: the line says why blocks don't go up; from a run that reads only (a sandbox
+    // whose network adds the credential), none would go up anyway.
+    for (reads_only, said) in [(false, true), (true, false)] {
+        let (mut w, _) = with_value_in_output("FOO_TOKEN", "s3cr3t-value-1234", false);
+        w.share_as("acme", reads_only);
+        let summary = w.session.finish(SystemTime::now());
+        let line = summary
+            .lines()
+            .iter()
+            .any(|line| line.contains("FOO_TOKEN, which no key holds"));
+        assert_eq!(line, said, "{reads_only}: {:?}", summary.lines());
+    }
 }
 
 // covers: B-24

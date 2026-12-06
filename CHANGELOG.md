@@ -6,8 +6,68 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Changed
+
+- **Clippy's checks of a workspace's crates are reused wherever the toolchain lies** ([ADR 0200](docs/adr/0200-clippys-driver-under-one-name.md),
+  B-161): in a run with build reuse, `cargo clippy` hands cargo its driver through a link at
+  `/tmp/hushrun-clippy-<the driver's digest>/clippy-driver`, the same path on every Unix machine
+  with the same toolchain, so a sandbox whose toolchain lies elsewhere than CI's reuses the
+  members' checks CI stored. Each member's clippy check compiles once more after the update.
+
+- **A glibc security update no longer rebuilds every build script and proc macro** ([ADR 0199](docs/adr/0199-a-glibc-patch-release-is-the-same-link.md),
+  B-37, B-6): a linked output's link environment holds a shared library of the GNU C Library
+  (`libc.so.6`, `libm.so.6`, the loader) by its interface and release (its symbols and versions,
+  an object's size, `2.39`) instead of its bytes, which a distribution's patch release changes
+  without changing what a link writes; and where the link environment is known, the places the C
+  runtime could be found in (a static `libc.a` a dynamic link never reads among them) are no
+  longer in the key beside it. A store baked on an image with Ubuntu's glibc 2.39-0ubuntu8.12 is
+  now reused in one with 8.9: clippy on mdBook reused 285 of 328 crates there, 248 before, and
+  every build script and proc macro had the key it had where it was baked. Another glibc
+  release, the start files, a static link's `libc.a` and every other library are keyed as
+  before. Keys of every linked output whose link environment is known change once (on macOS too,
+  where `-lSystem`'s places leave the key), so those compile once more and are stored again.
+
 ### Fixed
 
+- **A delayed run keeps its test results** ([ADR 0198](docs/adr/0198-a-large-runs-record-answers-before-its-test-results-are-written.md),
+  C-143): a run with test files' or tests' results whose record didn't reach hushrun's server, or
+  that the server failed after the retries, waits in the outbox with them, and `hushrun ready`,
+  `hushrun flush` or the next run sends them with it in the run's request (`POST
+  {base}/v0/runs/{key}`) for 2 tries, then the result alone. Before, the result waited without
+  them, so a large run whose record took past the 10 s budget (3,780 tests of this repository on a
+  Mac) recorded none of its tests, and a run the server failed with a 5xx wasn't kept at all.
+  hushrun's server now answers such a run before it writes its test results (7 to 13 s for 3,930
+  results before, about what a result alone takes now). The outbox entry's `units` is additive.
+- **A check that passed elsewhere skips in a sandbox whose first request is slow** ([ADR 0201](docs/adr/0201-a-lookup-that-may-decide-a-skip-waits-as-long-as-an-answer-takes-here.md),
+  C-174, C-194, C-201): 0.25.1 sized the wait of a check never run here by the time it took on
+  the warmest machine (fmt 0.2 s, clippy 1 s on a Mac), so a sandbox gave its lookup up after
+  114 to 949 ms and ran checks that had passed (clippy 50.9 s). A lookup that may decide a skip
+  now waits at least twice as long as the server's last first answer took here, up to 3 s (on a
+  laptop, the second it always was); a check never run here never waits under that, wherever its
+  code is; and of the times one answer says for a check, the longest is kept. The line says `as
+  long as a check waits by how long its last answer here took` when that decided the wait. How
+  long the server's first answer took here is kept in `<cache dir>/checks/heard-<id>.json`.
+- **A lookup given up for its wait no longer turns build reuse off** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  ADR 0201, B-25, B-63): outside CI, when the check starts before the run's results lookup has
+  answered (a sandbox's first request through its network's proxy is slower than the wait for a
+  check never run there), `hushrun run NAME -- COMMAND` lets the build layer's `open` say whether
+  the org shares instead of taking the silence for "no". Before, the run started no relay: no
+  shared store, no vouching for a baked store, and in an agent's sandbox no reuse at all (Cursor's
+  clippy printed no `build:` line; its test build reused 176 of 296 crates, against 234 with
+  0.25.0). In Claude Code on the web a pulled baked store is vouched for again, and the shared
+  store is read. A sandbox's run waits for `open` before COMMAND then, as a run with no lookup does.
+- **Packs come through the backend when the store's host is out of reach** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-26): a download whose link can't connect, or that a proxy refuses with an answer of its own, is
+  asked of the backend (`POST {base}/v0/build/blocks/get`, a backend route deployed with this), and
+  every later pack of the run goes there at once; one line names the host to allow for faster
+  downloads. A backend without the route leaves the line that names the host to allow, as before.
+- **A proxy's refusal of the storage host is taken for out of reach** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-240): `hushrun build pull` and `hushrun packages pull` pull through the registry also when the
+  network answers the redirect's host with its own 403 (or 407, 451, 502, 503, 504, 511) instead of
+  the store's XML error, as they did for a failed connection.
+- **No unkeyed-values line from a run that uploads nothing** ([ADR 0202](docs/adr/0202-reads-from-a-sandbox-whose-network-adds-the-credential.md),
+  B-24): `build: N crates stay on this machine: their outputs hold the value of …` is said only by a
+  run that would upload; a sandbox whose network adds the credential reads only.
 - **A `go` command no longer hangs when `close` finds a request still open** (B-40): the Go cache
   program answered the requests a silent handler left open while it held the lock that each answer
   takes, so `close` waited on itself and the `go` command never ended. It happened only when a

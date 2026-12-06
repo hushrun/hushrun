@@ -638,3 +638,40 @@ fn only_a_caller_writing_a_trusted_scope_writes_trusted_blocks() {
     assert!(!policy(Some("person/1")).writes_trusted());
     assert!(!policy(None).writes_trusted());
 }
+
+// covers: B-26
+#[test]
+fn a_stores_own_error_is_told_from_a_networks_refusal() {
+    // R2's and MinIO's, with and without the XML declaration: the store's word.
+    assert!(is_store_error(
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>"
+    ));
+    assert!(is_store_error(b"<Error><Code>NoSuchKey</Code></Error>"));
+    // A proxy's refusal, a captive portal's page, nothing: the network's.
+    assert!(!is_store_error(b"Host not in allowlist\n"));
+    assert!(!is_store_error(b"<html><body>403 Forbidden</body></html>"));
+    assert!(!is_store_error(b""));
+    assert!(!is_store_error(b"<Error>no code</Error>"));
+    // A proxy's status with its own page is a refusal; the store's 404, or its XML 403, isn't.
+    assert!(refused_by_network(403, b"Host not in allowlist\n"));
+    assert!(refused_by_network(502, b"<html>Bad Gateway</html>"));
+    assert!(!refused_by_network(404, b""));
+    assert!(!refused_by_network(
+        403,
+        b"<Error><Code>AccessDenied</Code></Error>"
+    ));
+}
+
+// covers: B-26
+#[test]
+fn a_get_names_one_block_as_a_lookup_does() {
+    round_trip(
+        &GetRequest {
+            kind: "rustc/1".into(),
+            address: hex(3),
+            repository: Some("github.com/acme/shop".into()),
+            commit: None,
+        },
+        json!({"kind": "rustc/1", "address": hex(3), "repository": "github.com/acme/shop"}),
+    );
+}

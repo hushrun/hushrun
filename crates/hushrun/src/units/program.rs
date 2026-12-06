@@ -662,10 +662,70 @@ pub fn from_args(args: &[OsString]) -> Option<ExitCode> {
 
 /// One start of the program `name` with `args`, from the process's environment.
 fn run(name: &str, args: &[OsString]) -> ExitCode {
+    // \[ADR 0200\] B-161: `cargo-clippy`, started by the real one as its cargo, starts that cargo.
+    if name == hushrun_build::clippy::PROGRAM
+        && let Some(code) = clippy_cargo(args)
+    {
+        return code;
+    }
     let program = PROGRAMS.iter().copied().find(|p| p.name() == name);
     let was = path_was(std::env::var_os(PATH_WAS));
     let units = std::env::var_os(super::runner::UNITS_VAR).map(PathBuf::from);
     run_with(name, args, program, was, units.as_deref())
+}
+
+/// \[ADR 0200\] B-161: what hushrun's `cargo-clippy` starts ([`hushrun_build::clippy::step`]),
+/// from the process's variables: the folder of programs it is in, and the store's compiler memos
+/// once it is the real `cargo-clippy`'s cargo, which reads the driver.
+fn clippy_step() -> hushrun_build::clippy::Step {
+    let env = |name: &str| std::env::var_os(name);
+    let programs = env(DIR_VAR)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let memo = env(hushrun_build::clippy::CARGO_VAR)
+        .and_then(|_| hushrun_build::session::current(&env))
+        .map(|current| current.store.join(hushrun_build::compiler::MEMOS));
+    hushrun_build::clippy::step(&env, programs.as_deref(), memo.as_deref())
+}
+
+/// \[ADR 0200\] B-161: as the real `cargo-clippy`'s cargo, starts the cargo that started it, in
+/// this process's place, with the driver's link in `RUSTC_WORKSPACE_WRAPPER`. `None` when it was
+/// started by cargo: it then starts the real `cargo-clippy` as any program on `PATH` starts its own.
+fn clippy_cargo(args: &[OsString]) -> Option<ExitCode> {
+    let hushrun_build::clippy::Step::Cargo { cargo, set, remove } = clippy_step() else {
+        return None;
+    };
+    let mut command = Command::new(&cargo);
+    command.args(args).envs(set);
+    for name in &remove {
+        command.env_remove(name);
+    }
+    Some(start_in_place(command, Path::new(&cargo)))
+}
+
+/// Starts `command`, the program `program`, in this process's place, so its stdio, exit status and
+/// signals are its own; where a process can't be replaced, waits for it and ends as it did.
+#[cfg(unix)]
+fn start_in_place(mut command: Command, program: &Path) -> ExitCode {
+    use std::os::unix::process::CommandExt as _;
+    let err = command.exec();
+    eprintln!("error: can't start {}: {err}", program.display());
+    ExitCode::from(if err.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    })
+}
+
+#[cfg(not(unix))]
+fn start_in_place(mut command: Command, program: &Path) -> ExitCode {
+    match command.status() {
+        Ok(status) => super::runner::end_with(status.code(), None),
+        Err(err) => {
+            eprintln!("error: can't start {}: {err}", program.display());
+            ExitCode::from(127)
+        }
+    }
 }
 
 /// [`run`], with what it reads of the environment given: `was` [`PATH_WAS`] read (`None` when it
@@ -730,6 +790,12 @@ fn run_with(
                 std::env::var_os(var)
             }
         }));
+    }
+    // \[ADR 0200\] B-161: the real `cargo-clippy` starts this program again as its cargo.
+    if name == hushrun_build::clippy::PROGRAM
+        && let hushrun_build::clippy::Step::Clippy { set } = clippy_step()
+    {
+        command.envs(set);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,

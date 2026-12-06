@@ -129,6 +129,7 @@ impl Machine {
                     run: "run-1".into(),
                     by: identity(),
                     repository: "example.com/acme/shop".into(),
+                    reads_only: false,
                 })
                 .unwrap();
         }

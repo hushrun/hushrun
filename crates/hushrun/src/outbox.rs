@@ -59,6 +59,11 @@ pub const SCHEMA: &str = "hushrun.outbox/v1";
 /// How long a pending entry waits before it is given up: 7 days.
 pub const KEPT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// \[ADR 0198\] How many tries send an entry's results of test files and tests with it: after
+/// these, its result goes alone, so that a server whose answer to them never comes in time (one
+/// from before ADR 0198, for a large run) can't hold the result back.
+pub const UNIT_TRIES: u32 = 2;
+
 /// An entry's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -134,6 +139,23 @@ pub struct Entry {
     /// refusal or a drop, is still to tell, by the next run of its check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untold: bool,
+    /// \[ADR 0198\] The results of test files and tests the run sent with its result, as a
+    /// run's body carries them (`POST {base}/v0/runs/{key}`): kept with it when its record was
+    /// delayed, so that they go when it does. None for a skip, or a run without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<serde_json::Value>,
+}
+
+impl Entry {
+    /// \[ADR 0198\] What of its results of test files and tests the next try sends with it: all
+    /// of them for its first [`UNIT_TRIES`] tries, then none.
+    pub fn units_to_send(&self) -> &[serde_json::Value] {
+        if self.attempts < UNIT_TRIES {
+            &self.units
+        } else {
+            &[]
+        }
+    }
 }
 
 /// \[ADR 0173\] What a later process needs to digest the files a run started on again: where
@@ -264,7 +286,20 @@ pub fn keep(
     credential: &str,
     result: &RunResult,
 ) -> io::Result<()> {
-    keep_as(dir, key, base, credential, result, None, false)
+    keep_as(dir, key, base, credential, result, &[], None, false)
+}
+
+/// \[ADR 0198\] As [`keep`], with `units`, the results of test files and tests the run sent with
+/// `result`, as its body carries them: a run whose record was delayed.
+pub fn keep_with_units(
+    dir: &Path,
+    key: &Digest,
+    base: &str,
+    credential: &str,
+    result: &RunResult,
+    units: &[serde_json::Value],
+) -> io::Result<()> {
+    keep_as(dir, key, base, credential, result, units, None, false)
 }
 
 /// \[ADR 0173\] Keeps `result`, with which a run just ended, for a flush to check and send
@@ -278,15 +313,17 @@ pub fn leave(
     result: &RunResult,
     files: Option<Files>,
 ) -> io::Result<()> {
-    keep_as(dir, key, base, credential, result, files, true)
+    keep_as(dir, key, base, credential, result, &[], files, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn keep_as(
     dir: &Path,
     key: &Digest,
     base: &str,
     credential: &str,
     result: &RunResult,
+    units: &[serde_json::Value],
     files: Option<Files>,
     untold: bool,
 ) -> io::Result<()> {
@@ -336,6 +373,7 @@ fn keep_as(
             settled_at: None,
             files,
             untold,
+            units: units.to_vec(),
         },
     )
 }
@@ -1145,6 +1183,51 @@ mod tests {
         // A lookup out of reach answers what still waits, for its server only.
         assert!(local(dir.path(), &other, "https://b/o/acme", &|_| true).is_some());
         assert!(local(dir.path(), &other, "https://a/o/acme", &|_| true).is_none());
+    }
+
+    // covers: C-143, ADR 0198
+    #[test]
+    fn a_runs_test_results_go_with_it_for_two_tries_then_it_goes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Digest::of(b"one");
+        let units =
+            vec![serde_json::json!({"key": "a".repeat(64), "result": "pass", "durationMs": 3})];
+        keep_with_units(
+            dir.path(),
+            &key,
+            "https://a/o/acme",
+            "token",
+            &result(),
+            &units,
+        )
+        .unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            flush(dir.path(), "https://a/o/acme", "token", &mut |entry| {
+                sent.push(entry.units_to_send().len());
+                (
+                    Outcome::Unreachable,
+                    Some("no answer within the budget".into()),
+                )
+            })
+            .unwrap();
+        }
+        // The units stay kept: an older CLI reading the entry sends its result alone.
+        assert_eq!(sent, [1, 1, 0]);
+        assert_eq!(
+            read(dir.path(), &key.hex(), "https://a/o/acme")
+                .unwrap()
+                .units,
+            units
+        );
+        // An entry without them never had any to send.
+        let other = Digest::of(b"two");
+        keep(dir.path(), &other, "https://a/o/acme", "token", &result()).unwrap();
+        let entry = read(dir.path(), &other.hex(), "https://a/o/acme").unwrap();
+        assert!(entry.units.is_empty() && entry.units_to_send().is_empty());
+        let file =
+            std::fs::read_to_string(path_of(dir.path(), &other.hex(), "https://a/o/acme")).unwrap();
+        assert!(!file.contains("\"units\":["), "{file}");
     }
 
     // covers: C-143

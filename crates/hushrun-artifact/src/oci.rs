@@ -335,7 +335,9 @@ impl OciRegistry {
     /// \[ADR 0196\] One GET of the blob `digest` (bytes `from..to` when `range` says), with
     /// [`LAYER_STREAM`] when `stream`, following each redirect: to the registry's own origin with
     /// its credential, to any other without it, `Range` with each. A failure to connect to
-    /// another host (resolving its name, its port, TLS) is [`Asked::Unreachable`]; any other
+    /// another host (resolving its name, its port, TLS), or an answer the network between gave
+    /// for it (`hushrun_core::blocks::refused_by_network`, ADR 0202), is [`Asked::Unreachable`];
+    /// any other
     /// failure, or an answer that isn't a success, is an error.
     async fn ask_blob(
         &self,
@@ -399,6 +401,31 @@ impl OciRegistry {
             } else {
                 // Another host: never the registry's credential.
                 match get(&self.blobs, &at, false).send().await {
+                    // \[ADR 0202\] The network between refused it with its own answer (a proxy's
+                    // 403 page, not the store's XML error): out of reach, as a failed connection.
+                    Ok(response)
+                        if !response.status().is_success()
+                            && !response.status().is_redirection() =>
+                    {
+                        let status = response.status();
+                        let body = response.bytes().await.unwrap_or_default();
+                        let head = &body[..body.len().min(4096)];
+                        if hushrun_core::blocks::refused_by_network(status.as_u16(), head) {
+                            let unreachable = authority(&at);
+                            return Ok(Asked::Unreachable {
+                                error: ArtifactError::Network(format!(
+                                    "{unreachable}: {what}: HTTP {status} from the network, not the store"
+                                )),
+                                host: unreachable,
+                            });
+                        }
+                        let said: String =
+                            String::from_utf8_lossy(head).chars().take(300).collect();
+                        return Err(ArtifactError::Network(format!(
+                            "{}: {what}: HTTP {status}: {said}",
+                            authority(&at)
+                        )));
+                    }
                     Ok(response) => response,
                     Err(e) if e.is_connect() => {
                         let unreachable = authority(&at);
@@ -1428,6 +1455,17 @@ mod tests {
         Fail,
     }
 
+    /// Where [`Redirecting`]'s redirects lead.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Store {
+        /// A store that serves the blobs.
+        Serves,
+        /// A port nothing listens on.
+        Closed,
+        /// \[ADR 0202\] A host a sandbox's egress proxy refuses with its own 403 page.
+        ProxyRefuses,
+    }
+
     /// The bytes `range` (`bytes=a-b`) names of `blob` as a 206, or the whole as a 200.
     fn served(blob: &[u8], range: Option<&str>) -> hushrun_testkit::http::Response {
         use hushrun_testkit::http::Response;
@@ -1465,8 +1503,8 @@ mod tests {
     }
 
     impl Redirecting {
-        /// `blobs` by digest; `store` false: the store's port has nothing listening.
-        fn start(blobs: &[&[u8]], store: bool, answer: Blobs) -> Redirecting {
+        /// `blobs` by digest, behind `store`.
+        fn start(blobs: &[&[u8]], store: Store, answer: Blobs) -> Redirecting {
             use hushrun_testkit::http::{Reply, Response, Server};
             let held: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
                 blobs
@@ -1476,10 +1514,16 @@ mod tests {
             );
             let at_store: Arc<Mutex<Vec<Asked>>> = Arc::default();
             let (stored, log) = (held.clone(), at_store.clone());
-            let (store_addr, store_server) = if store {
+            let (store_addr, store_server) = if store != Store::Closed {
                 let server = Server::start(move |request| {
                     let asked = Asked::of(&request);
                     log.lock().unwrap().push(asked.clone());
+                    if store == Store::ProxyRefuses {
+                        return Reply::Send(
+                            Response::bytes(403, "Host not in allowlist\n")
+                                .header("content-type", "text/plain"),
+                        );
+                    }
                     Reply::Send(match stored.get(&asked.digest) {
                         Some(blob) => served(blob, asked.range.as_deref()),
                         None => Response::new(404),
@@ -1605,7 +1649,7 @@ mod tests {
     #[test]
     fn a_layer_redirected_to_storage_comes_from_there_without_the_registrys_credential() {
         let (large, small) = large_and_small();
-        let fake = Redirecting::start(&[&large, &small], true, Blobs::Redirect);
+        let fake = Redirecting::start(&[&large, &small], Store::Serves, Blobs::Redirect);
         let pulled = fake.pull(&[&large, &small]);
         assert_eq!(pulled[0].as_ref().unwrap(), &large);
         assert_eq!(pulled[1].as_ref().unwrap(), &small);
@@ -1635,7 +1679,7 @@ mod tests {
     #[test]
     fn a_redirect_this_machine_cant_reach_comes_through_the_registry_and_is_remembered() {
         let (large, small) = large_and_small();
-        let fake = Redirecting::start(&[&large, &small], false, Blobs::Redirect);
+        let fake = Redirecting::start(&[&large, &small], Store::Closed, Blobs::Redirect);
         let pulled = fake.pull(&[&large, &small]);
         assert_eq!(pulled[0].as_ref().unwrap(), &large);
         assert_eq!(pulled[1].as_ref().unwrap(), &small);
@@ -1664,9 +1708,24 @@ mod tests {
 
     // covers: B-240
     #[test]
+    fn a_proxys_refusal_of_the_storage_host_comes_through_the_registry_too() {
+        // ADR 0202: an egress proxy that answers a host it doesn't allow with its own 403 (not
+        // the store's XML error) is the network's refusal, as a connection that fails.
+        let (_, small) = large_and_small();
+        let fake = Redirecting::start(&[&small], Store::ProxyRefuses, Blobs::Redirect);
+        let pulled = fake.pull(&[&small, &small]);
+        assert_eq!(pulled[0].as_ref().unwrap(), &small);
+        assert_eq!(pulled[1].as_ref().unwrap(), &small);
+        assert_eq!(fake.told().len(), 1, "{:?}", fake.told());
+        // The store was asked once; the second pull went to the registry at once.
+        assert_eq!(fake.at_store().len(), 1);
+    }
+
+    // covers: B-240
+    #[test]
     fn a_registry_that_fails_isnt_asked_to_stream_instead() {
         let (_, small) = large_and_small();
-        let fake = Redirecting::start(&[&small], true, Blobs::Fail);
+        let fake = Redirecting::start(&[&small], Store::Serves, Blobs::Fail);
         let pulled = fake.pull(&[&small]);
         let error = pulled[0].as_ref().unwrap_err();
         assert!(error.to_string().contains("500"), "{error}");
@@ -1675,7 +1734,7 @@ mod tests {
         assert!(asked.iter().all(|a| !a.streamed), "{asked:?}");
         assert!(fake.told().is_empty(), "{:?}", fake.told());
         // A store that answers, with an error of its own, is no unreachable host either.
-        let fake = Redirecting::start(&[&small], true, Blobs::Redirect);
+        let fake = Redirecting::start(&[&small], Store::Serves, Blobs::Redirect);
         fake.at_store.lock().unwrap().clear();
         let artifacts = fake.artifacts();
         let dir = tempfile::tempdir().unwrap();

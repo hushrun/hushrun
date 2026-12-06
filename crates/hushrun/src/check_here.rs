@@ -540,6 +540,84 @@ pub fn told_duration(
     (now.saturating_sub(said.at) < KEPT_MS).then_some(said.duration_ms)
 }
 
+/// \[ADR 0201\] The schema of what this machine heard from a server, whatever the repository
+/// (C-201).
+pub const HEARD_SCHEMA: &str = "hushrun.server-heard/v1";
+
+/// \[ADR 0201\] What this machine last heard from a server: how long a new process's first
+/// request took to be answered here. `<cache dir>/checks/heard-<id>.json`, the id over the
+/// server's URL. No verdict: the figure is read only within its time ([`ANSWER_KEPT_MS`]),
+/// decided when it is read. Nothing of sharing is kept: a lookup that gave no answer lets `open`
+/// say (ADR 0202).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    pub schema: String,
+    pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<AnswerHeard>,
+}
+
+/// \[ADR 0201\] How long a new process's first request to the server took to be answered here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerHeard {
+    /// Milliseconds, from when the request was sent until its answer was read.
+    pub ms: u64,
+    /// When, in milliseconds since the epoch, by this machine's clock.
+    pub at: i64,
+}
+
+/// \[ADR 0201\] How long an answer's time counts: a day. A machine's network changes (a laptop
+/// moves, a sandbox is new), and a sandbox lives hours.
+pub const ANSWER_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// \[ADR 0201\] How often an answer's time that hardly changed is written again: an hour.
+const ANSWER_AGAIN_MS: i64 = 60 * 60 * 1000;
+
+fn heard_id(base: &str) -> String {
+    let id = Digest::of(base.as_bytes()).hex();
+    format!("heard-{}", &id[..32])
+}
+
+fn read_heard(path: &Path, base: &str) -> Option<Heard> {
+    let heard: Heard = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (heard.schema == HEARD_SCHEMA && heard.base == base).then_some(heard)
+}
+
+/// \[ADR 0201\] Keeps what `base` was heard to do at `now` (C-201): `answer_ms`, how long a new
+/// process's first request to it took to be answered. Read, changed and written whole while
+/// `checks.lock` is held, and only when it changed: an answer's time a quarter or more away from
+/// the one kept, or the kept one an hour old.
+pub fn hear(dir: &Path, base: &str, answer_ms: Option<u64>, now: i64) -> io::Result<()> {
+    let Some(ms) = answer_ms else {
+        return Ok(());
+    };
+    let _lock = Lock::take(dir)?;
+    let id = heard_id(base);
+    let path = path_of(dir, &id);
+    let mut heard = read_heard(&path, base).unwrap_or_else(|| Heard {
+        schema: HEARD_SCHEMA.to_string(),
+        base: base.to_string(),
+        answer: None,
+    });
+    let again = heard.answer.as_ref().is_none_or(|kept| {
+        let (new, old) = (u128::from(ms), u128::from(kept.ms));
+        new * 4 >= old * 5 || new * 4 <= old * 3 || now.saturating_sub(kept.at) >= ANSWER_AGAIN_MS
+    });
+    if !again {
+        return Ok(());
+    }
+    heard.answer = Some(AnswerHeard { ms, at: now });
+    write(dir, &id, &heard)
+}
+
+/// \[ADR 0201\] How long a new process's first request to `base` last took to be answered here,
+/// when that was within a day of `now` (C-201).
+pub fn answer_here(dir: &Path, base: &str, now: i64) -> Option<u64> {
+    let answer = read_heard(&path_of(dir, &heard_id(base)), base)?.answer?;
+    (now.saturating_sub(answer.at) < ANSWER_KEPT_MS).then_some(answer.ms)
+}
+
 /// \[ADR 0176\] The files that differ between the git trees `old` and `new` in the repository at
 /// `root`, from one `git diff-tree`: `None` when git can't say, as when `old` was pruned.
 pub fn changed(root: &Path, old: &str, new: &str) -> Option<Vec<String>> {

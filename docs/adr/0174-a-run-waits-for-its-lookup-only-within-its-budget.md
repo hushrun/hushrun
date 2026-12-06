@@ -6,7 +6,9 @@
 - **Amended:** 2026-12-03, decision 10 (a pass of this machine's past its window); by
   [0175](0175-what-this-machine-remembers-of-a-check.md), decision 9; by
   [0194](0194-a-check-never-run-here-waits-by-its-time-elsewhere.md), decision 1 (a check this
-  machine never ran waits by the time a server said it takes)
+  machine never ran waits by the time a server said it takes); by
+  [0201](0201-a-lookup-that-may-decide-a-skip-waits-as-long-as-an-answer-takes-here.md), decision 2
+  (a lookup that may decide a skip waits at least twice the last answer here, up to 3 s)
 
 ## Context
 

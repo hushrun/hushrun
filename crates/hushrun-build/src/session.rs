@@ -475,6 +475,10 @@ pub struct Share {
     /// The run's repository as the server reads it; empty when none.
     #[serde(default)]
     pub repository: String,
+    /// \[ADR 0202\] The run reads the shared store and uploads nothing, whatever the org says
+    /// (`share::reads_only`): a CI job's token, or an agent's token whose key isn't here.
+    #[serde(default)]
+    pub reads_only: bool,
 }
 
 /// One compile's line in the run's log (B-20).
@@ -2201,8 +2205,11 @@ impl Session {
         if current.audit == Audit::Never {
             summary.lines.push(AUDIT_OFF.to_string());
         }
-        // B-24: with a shared store, what the search for unkeyed values held back, by name.
-        if current.share.relay().is_some() && summary.counts.unkeyed > 0 {
+        // B-24: with a shared store, what the search for unkeyed values held back, by name;
+        // ADR 0202: never from a run that uploads nothing, where it held nothing back.
+        if current.share.relay().is_some_and(|share| !share.reads_only)
+            && summary.counts.unkeyed > 0
+        {
             let n = summary.counts.unkeyed;
             summary.lines.push(format!(
                 "build: {} {} on this machine: {} the value of {}, which no key holds (a project names such a variable under build: env:)",
@@ -3356,6 +3363,7 @@ mod tests {
                 credential: crate::origin::fingerprint("hru_test"),
             },
             repository: String::new(),
+            reads_only: false,
         };
         let read = |session: &Session| {
             let folder = session.env()[1].1.clone();

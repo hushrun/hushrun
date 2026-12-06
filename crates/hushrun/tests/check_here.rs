@@ -256,6 +256,8 @@ fn a_checks_time_kept_by_an_older_hushrun_is_still_read() {
         .expect("checks")
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        // What was heard of the server and its checks' times is no check's record (C-194, C-201).
+        .filter(|name| !name.starts_with("heard-") && !name.starts_with("told-"))
         .find_map(|name| name.strip_suffix(".json").map(str::to_string))
         .expect("a record");
     let older = || {

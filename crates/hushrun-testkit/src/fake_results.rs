@@ -462,8 +462,8 @@ impl FakeResults {
     }
 
     /// \[ADR 0194\] From now on a lookup's answer that holds a result says how long each check of
-    /// that result's repository takes, `checkTimes`: the shortest of each check's passes it holds,
-    /// once for a lookup of several keys (C-12).
+    /// that result's repository takes, `checkTimes`: \[ADR 0201\] the longest of each check's
+    /// passes it holds, once for a lookup of several keys (C-12).
     pub fn tell_check_times(&self) {
         self.state().check_times = true;
     }
@@ -951,13 +951,14 @@ fn newest(state: &State, key: &str, request: &Request, anonymous: bool) -> Value
     if job.is_some() {
         answer["forJob"] = json!(true);
     }
-    // \[ADR 0194\] How long the result's repository's checks take: the shortest pass of each.
+    // \[ADR 0194\] How long the result's repository's checks take: \[ADR 0201\] the longest pass
+    // of each.
     if let Some(repository) = newest
         .as_ref()
         .and_then(|r| r["repository"].as_str())
         .filter(|_| state.check_times)
     {
-        let mut shortest: BTreeMap<String, u64> = BTreeMap::new();
+        let mut longest: BTreeMap<String, u64> = BTreeMap::new();
         for result in state.results.values().flatten() {
             if result["repository"].as_str() != Some(repository) || result["result"] != "pass" {
                 continue;
@@ -965,11 +966,11 @@ fn newest(state: &State, key: &str, request: &Request, anonymous: bool) -> Value
             if let (Some(check), Some(ms)) =
                 (result["check"].as_str(), result["durationMs"].as_u64())
             {
-                let kept = shortest.entry(check.to_string()).or_insert(ms);
-                *kept = (*kept).min(ms);
+                let kept = longest.entry(check.to_string()).or_insert(ms);
+                *kept = (*kept).max(ms);
             }
         }
-        let checks: Vec<Value> = shortest
+        let checks: Vec<Value> = longest
             .into_iter()
             .map(|(check, ms)| json!({"check": check, "durationMs": ms}))
             .collect();
