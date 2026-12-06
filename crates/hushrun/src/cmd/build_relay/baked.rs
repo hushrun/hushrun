@@ -659,7 +659,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// What the relay learned of a run's baked store as the run began (B-63): what its backend
-/// vouched for, and whether a manifest of one of its checks is newer.
+/// vouched for, and whether a manifest of one of its checks is newer. Learning it changed
+/// nothing of the run: what it does to the run waits for the decision's publication (ADR 0206).
 pub(crate) struct Checked {
     /// The rows the backend serves in the repository's trusted scope with that row's outputs,
     /// SHA-256 and size, as the store has them (its class, cost and link environment are the
@@ -667,6 +668,43 @@ pub(crate) struct Checked {
     pub(crate) verified: Vec<PackRow>,
     /// The repository's trusted scope, as `open` named it.
     pub(crate) scope: String,
+    /// The newer manifest a part's `open` named, which marks the store replaced.
+    pub(crate) newer: Option<Hex32>,
+    /// The lookups it made, their effects on the run not yet recorded.
+    pub(crate) lookups: Vec<Looked>,
+}
+
+/// ADR 0206: a lookup of a baked store's rows, made and not yet recorded in the run
+/// ([`Relay::record_lookup`]).
+pub(crate) struct Looked {
+    pub(crate) addresses: Vec<Hex32>,
+    pub(crate) answer: Result<super::http::Answered<blocks::LookupResponse>, super::http::Failure>,
+}
+
+/// ADR 0206: a folder of its own in the store's `tmp/` that a decision off COMMAND's path settles
+/// its files in before they may reach the session's folder; removed when this goes, and swept a
+/// day after a crash left it (B-14).
+pub(crate) struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    pub(crate) fn new(store: &Store) -> io::Result<Scratch> {
+        let path = store
+            .root()
+            .join("tmp")
+            .join(baked::unique("baked-decision"));
+        fs::create_dir_all(&path)?;
+        Ok(Scratch(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Relay {
@@ -674,13 +712,14 @@ impl Relay {
     /// (without fetching) for the run's repository, keeping each row the backend serves in the
     /// repository's trusted scope (the `protected/…` scope `open` named among those the run
     /// reads) with that row's outputs, SHA-256 and size, and asks `open` for each part of each
-    /// check, which marks the store replaced in this machine's store when another, not empty, is
-    /// named. Evidence is per block: a lookup that fails leaves out only the blocks it was for.
+    /// check, for another manifest, not empty. It changes nothing of the run (no state, no file,
+    /// no line): the replaced mark and the lookups' effects are the caller's to publish (ADR
+    /// 0206). Evidence is per block: a lookup that fails leaves out only the blocks it was for.
     /// ADR 0144: no time limit; each request ends on its answer or its server's silence, so what
     /// is vouched for never depends on the machine's speed. `None`: `open` failed or was refused,
     /// or named no trusted scope, which is no evidence and no replacement.
     pub(crate) fn check_baked(self: &Arc<Relay>, baked: &Baked) -> Option<Checked> {
-        let (verified, scope) = self.vouched_rows(&baked.packs)?;
+        let (verified, scope, lookups) = self.vouched_rows_unrecorded(&baked.packs)?;
         let newer = Arc::new(std::sync::Mutex::new(None::<Hex32>));
         let relay = self.clone();
         let owned = baked.clone();
@@ -724,21 +763,12 @@ impl Relay {
             .await;
         });
         let newer = *newer.lock().ok()?;
-        if let Some(newer) = newer
-            && baked::mark_replaced(
-                &self.config.store,
-                &baked.manifest,
-                &newer,
-                SystemTime::now(),
-            )
-            .is_ok()
-        {
-            self.state().say(
-                "build: the baked store has a newer manifest at its source: a block from it is reused only once the server vouches for it"
-                    .to_string(),
-            );
-        }
-        Some(Checked { verified, scope })
+        Some(Checked {
+            verified,
+            scope,
+            newer,
+            lookups,
+        })
     }
 
     /// B-63, B-65: of `rows`, those the backend serves for the run's repository in its trusted
@@ -750,6 +780,19 @@ impl Relay {
         self: &Arc<Relay>,
         rows: &[PackRow],
     ) -> Option<(Vec<PackRow>, String)> {
+        let (verified, scope, lookups) = self.vouched_rows_unrecorded(rows)?;
+        let mut state = self.state();
+        for looked in lookups {
+            self.record_lookup(&mut state, &looked.addresses, false, looked.answer);
+        }
+        Some((verified, scope))
+    }
+
+    /// [`Relay::vouched_rows`], its lookups' effects on the run left to the caller (ADR 0206).
+    fn vouched_rows_unrecorded(
+        self: &Arc<Relay>,
+        rows: &[PackRow],
+    ) -> Option<(Vec<PackRow>, String, Vec<Looked>)> {
         if !matches!(self.wait_open(), Opened::Answering) {
             return None;
         }
@@ -760,6 +803,7 @@ impl Relay {
             (scope, policy.limits.lookup.max(1) as usize)
         };
         let verified = Arc::new(std::sync::Mutex::new(Vec::<PackRow>::new()));
+        let looked = Arc::new(std::sync::Mutex::new(Vec::<Looked>::new()));
         let relay = self.clone();
         // Every chunk of every kind, looked up a few at a time.
         let mut chunks: Vec<(Kind, Vec<PackRow>)> = Vec::new();
@@ -771,16 +815,24 @@ impl Relay {
                 .collect();
             chunks.extend(of_kind.chunks(limit).map(|c| (kind, c.to_vec())));
         }
-        let (into, trusted) = (verified.clone(), scope.clone());
+        let (into, trusted, made) = (verified.clone(), scope.clone(), looked.clone());
         self.runtime.block_on(async move {
             use futures_util::StreamExt as _;
             let lookups = futures_util::stream::iter(chunks)
                 .map(|(kind, chunk)| {
                     let relay = relay.clone();
+                    let made = made.clone();
                     async move {
                         let addresses: Vec<Hex32> = chunk.iter().map(|r| r.address).collect();
                         // A lookup that fails vouches for none of these, and no other's.
-                        let found = relay.lookup_in(kind, &addresses, false).await;
+                        let answer = relay.lookup_asked(kind, &addresses, false).await;
+                        let found = match &answer {
+                            Some(Ok(answered)) => Some(answered.body.found.clone()),
+                            _ => None,
+                        };
+                        if let (Some(answer), Ok(mut made)) = (answer, made.lock()) {
+                            made.push(Looked { addresses, answer });
+                        }
                         (chunk, found)
                     }
                 })
@@ -805,7 +857,8 @@ impl Relay {
             lookups.await;
         });
         let verified = std::mem::take(&mut *verified.lock().ok()?);
-        Some((verified, scope))
+        let looked = std::mem::take(&mut *looked.lock().ok()?);
+        Some((verified, scope, looked))
     }
 
     /// B-63: whether this run may write the repository's trusted blocks, as `open` answered:

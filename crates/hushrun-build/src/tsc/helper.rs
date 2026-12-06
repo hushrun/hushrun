@@ -260,10 +260,20 @@ pub fn lookup(var: &dyn Fn(&str) -> Option<OsString>, now: SystemTime, input: &[
                     .as_ref()
                     .is_some_and(crate::origin::Origin::downloaded_only);
                 let first_download = downloaded && origin.as_ref().is_some_and(|o| !o.reused);
-                let audited = current
-                    .audits_reuse(origin.as_ref().filter(|_| first_download), |reuse| {
-                        crate::audit::sample(&hit.block.key, current.started_ms, reuse)
-                    });
+                let waits = crate::cc::share::Waits::of(var);
+                let audited = current.audits_reuse(
+                    origin.as_ref().filter(|_| first_download),
+                    &mut |_, request| {
+                        crate::cc::share::ask(
+                            &current,
+                            request,
+                            waits.most,
+                            &waits,
+                            &mut crate::relay::ask,
+                        )
+                    },
+                    |reuse| crate::audit::sample(&hit.block.key, current.started_ms, reuse),
+                );
                 if current.mode == Mode::On && !audited {
                     return match restore(&places, &hit, downloaded) {
                         Ok(reused) => {
