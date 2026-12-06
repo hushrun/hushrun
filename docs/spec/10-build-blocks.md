@@ -745,7 +745,9 @@ dependencies layer of its image (B-65), new bytes at every bake. E is the SHA-25
 1. the C driver's dry run: the line without its inputs (each object and library given by path)
    and its output, with `-o /nonexistent/hushrun-link -###`, the link's `PATH` and the variables
    the line set (`SDKROOT`, `LC_ALL`, …). Its **whole text**, every word, with rustc's temporary
-   folder names (`rustcXXXXXX`) and gcc's temporary files (`ccXXXXXX.res`) made fixed and roots
+   folder names (`rustcXXXXXX`) and gcc's temporary files (`ccXXXXXX.res`) made fixed, gcc's in
+   `/tmp` whatever absolute folder holds them ([ADR 0207]: gcc names them in `TMPDIR`, else
+   `TMP`, `TEMP`, `/tmp`, even in a dry run, and the link reads nothing from that folder), and roots
    and bases replaced by their names, also after an option's letters (`-L{…}`), in each line
    as a whole and only then taken apart at spaces, so a root whose path holds a space (a
    checkout under `My Projects/`) is replaced like any other. A command line of the dry run
@@ -4022,8 +4024,11 @@ once per install (a memo in the compiler memos, `driver-<digest>.json`, named by
 and dates); a driver that can't be read passes the call through (`compiler`). The first key's
 variables add every variable whose name starts with `CLIPPY_` or `__CLIPPY_` (`CLIPPY_ARGS`, the
 lints `cargo clippy -- …` gives; `CLIPPY_CONF_DIR`; `CLIPPY_DISABLE_DOCS_LINKS`), with roots
-replaced. The driver lists in the dep-info the configuration it read (`clippy.toml` or
-`.clippy.toml`), the package's `Cargo.toml`, and `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as
+replaced, but `CLIPPY_TERMINAL_WIDTH` ([ADR 0208]): `cargo-clippy` sets it to the width of a
+terminal on any of its standard streams (`0` with none), and the driver reads it only to lay out
+the fields an unknown field's error lists, after which the compile fails and nothing is stored.
+The driver lists in the dep-info the configuration it read (`clippy.toml` or `.clippy.toml`),
+the package's `Cargo.toml`, and `CLIPPY_ARGS` and `CLIPPY_CONF_DIR` as
 `env-dep` lines, but not the places it looked for a configuration and found none: B-6's
 `declared` holds each of `.clippy.toml` and `clippy.toml` as an upward search, as a macro's
 `.env` is held, from `CLIPPY_CONF_DIR` when it is set and not empty, else from the package
@@ -4031,8 +4036,11 @@ folder; so a configuration that appears where the driver would find it first cha
 The diagnostics, clippy's lints among them, are stored and replayed as rustc's are (B-12).
 *Rests on:* the driver linking the toolchain's `rustc_driver` (in B-17's identity) and reading
 nothing else that changes its output than its arguments, those variables and the files above
-(clippy 0.1.94: `clippy_config::lookup_conf_file`, `clippy_driver::track_files`). *Breaks if:* a
-clippy read another file or variable without listing it.
+(clippy 0.1.94: `clippy_config::lookup_conf_file`, `clippy_driver::track_files`), and reading
+`CLIPPY_TERMINAL_WIDTH` only for an error's layout (clippy 0.1.94: `calculate_dimensions`).
+*Breaks if:* a clippy read another file or variable without listing it, or laid out a passing
+compile's messages by the terminal's width: a reused block then replays them with other line
+breaks.
 
 [ADR 0200] The driver's path cargo hashes. Cargo hashes `RUSTC_WORKSPACE_WRAPPER`'s path, as text,
 into a workspace member's `-C metadata` and `-C extra-filename`, and `cargo-clippy` sets it to the

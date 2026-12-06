@@ -143,6 +143,10 @@ pub const CLIPPY_CONFIG: [&str; 2] = [".clippy.toml", "clippy.toml"];
 /// The variable that names the folder clippy's driver starts that search from, in place of the
 /// package's.
 pub const CLIPPY_CONF_DIR: &str = "CLIPPY_CONF_DIR";
+/// \[ADR 0208\] The variable `cargo-clippy` sets to the width of the terminal on its standard
+/// streams (`0` with none): clippy's driver reads it only to lay out the fields it lists when a
+/// configuration file names an unknown one, an error after which nothing is stored. Not keyed.
+pub const CLIPPY_TERMINAL_WIDTH: &str = "CLIPPY_TERMINAL_WIDTH";
 
 /// What to add for a compile whose direct `--extern` crates are `externs` (their names, not
 /// paths). Places may overlap (the package can be the workspace); the wrapper takes each
