@@ -746,7 +746,7 @@ dependencies layer of its image (B-65), new bytes at every bake. E is the SHA-25
    and its output, with `-o /nonexistent/hushrun-link -###`, the link's `PATH` and the variables
    the line set (`SDKROOT`, `LC_ALL`, …). Its **whole text**, every word, with rustc's temporary
    folder names (`rustcXXXXXX`) and gcc's temporary files (`ccXXXXXX.res`) made fixed, gcc's in
-   `/tmp` whatever absolute folder holds them ([ADR 0206]: gcc names them in `TMPDIR`, else
+   `/tmp` whatever absolute folder holds them ([ADR 0207]: gcc names them in `TMPDIR`, else
    `TMP`, `TEMP`, `/tmp`, even in a dry run, and the link reads nothing from that folder), and roots
    and bases replaced by their names, also after an option's letters (`-L{…}`), in each line
    as a whole and only then taken apart at spaces, so a root whose path holds a space (a
@@ -4024,7 +4024,7 @@ once per install (a memo in the compiler memos, `driver-<digest>.json`, named by
 and dates); a driver that can't be read passes the call through (`compiler`). The first key's
 variables add every variable whose name starts with `CLIPPY_` or `__CLIPPY_` (`CLIPPY_ARGS`, the
 lints `cargo clippy -- …` gives; `CLIPPY_CONF_DIR`; `CLIPPY_DISABLE_DOCS_LINKS`), with roots
-replaced, but `CLIPPY_TERMINAL_WIDTH` ([ADR 0207]): `cargo-clippy` sets it to the width of a
+replaced, but `CLIPPY_TERMINAL_WIDTH` ([ADR 0208]): `cargo-clippy` sets it to the width of a
 terminal on any of its standard streams (`0` with none), and the driver reads it only to lay out
 the fields an unknown field's error lists, after which the compile fails and nothing is stored.
 The driver lists in the dep-info the configuration it read (`clippy.toml` or `.clippy.toml`),

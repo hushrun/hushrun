@@ -394,7 +394,7 @@ fn after_option(line: &str, placeholders: &dyn Fn(&str) -> String) -> Vec<usize>
 
 /// `word` with each `/rustcXXXXXX` folder (rustc's temporary folder, six letters or digits)
 /// written `/rustcXXXXXX`, and each `/ccXXXXXX.` (gcc's temporary files) written
-/// `/tmp/ccXXXXXX.` wherever it lies (\[ADR 0206\]): gcc makes them in `TMPDIR` (else `TMP`,
+/// `/tmp/ccXXXXXX.` wherever it lies (\[ADR 0207\]): gcc makes them in `TMPDIR` (else `TMP`,
 /// `TEMP`, `/tmp`), a folder of the machine's set-up that the link never reads from.
 fn fixed_temporary(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
@@ -427,7 +427,7 @@ fn fixed_temporary(word: &str) -> String {
     out
 }
 
-/// \[ADR 0206\] `out`, which ends with the `/` before a gcc temporary file's name, with the
+/// \[ADR 0207\] `out`, which ends with the `/` before a gcc temporary file's name, with the
 /// absolute folder that holds the file written `/tmp/`: the folder starts after the last space,
 /// `=`, `,` or quote, and is left as it is when it doesn't start with `/` there.
 fn in_fixed_temporary_folder(out: &mut String) {
@@ -2543,7 +2543,7 @@ mod tests {
     // covers: B-37
     #[test]
     fn the_folder_gcc_makes_its_temporary_files_in_is_not_part_of_e() {
-        // ADR 0206: gcc names its temporary files in `TMPDIR` even in a dry run
+        // ADR 0207: gcc names its temporary files in `TMPDIR` even in a dry run
         // (`-fresolution=$TMPDIR/ccXXXXXX.res`), and a sandbox whose `TMPDIR` is another folder
         // than CI's gave every build script and proc macro another E.
         let dir = tempfile::tempdir().unwrap();

@@ -1,4 +1,4 @@
-# 0207. The terminal's width is not an input of clippy
+# 0208. The terminal's width is not an input of clippy
 
 - **Status:** proposed; built
 - **Date:** 2026-12-06

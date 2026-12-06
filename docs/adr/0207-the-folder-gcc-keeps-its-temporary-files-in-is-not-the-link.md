@@ -1,4 +1,4 @@
-# 0206. The folder gcc keeps its temporary files in is not the link
+# 0207. The folder gcc keeps its temporary files in is not the link
 
 - **Status:** proposed; built
 - **Date:** 2026-12-06

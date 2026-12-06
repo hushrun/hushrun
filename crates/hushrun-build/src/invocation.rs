@@ -1292,7 +1292,7 @@ fn read_env(
         // A linked output: every variable the linker reads from its own environment.
         let linker = class != Class::Library && linker_reads(name);
         // B-161: under clippy's driver, every variable clippy reads by its own prefix, but the
-        // terminal's width, which only lays out an error's text (ADR 0207).
+        // terminal's width, which only lays out an error's text (ADR 0208).
         let clippy = driver
             && (name.starts_with("CLIPPY_") || name.starts_with("__CLIPPY_"))
             && name != crate::known::CLIPPY_TERMINAL_WIDTH;
@@ -1969,7 +1969,7 @@ pub(crate) mod tests {
         assert_eq!(inv.rustc(), RUSTC);
         assert!(inv.key_env().contains_key("CLIPPY_DISABLE_DOCS_LINKS"));
         assert!(inv.key_env().contains_key("__CLIPPY_INTERNAL_TESTS"));
-        // ADR 0207: the width of a terminal on `cargo clippy`'s standard streams is no input; a
+        // ADR 0208: the width of a terminal on `cargo clippy`'s standard streams is no input; a
         // shell with a terminal and one without key a member's check alike.
         assert!(!inv.key_env().contains_key("CLIPPY_TERMINAL_WIDTH"));
         let no_terminal = Env::from_vars([
