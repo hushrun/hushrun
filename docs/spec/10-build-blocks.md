@@ -2169,6 +2169,31 @@ the run's summary, `(N from the baked store)`. A replaced store is read only in 
 or would, since elsewhere nothing opened from it could be reused. A first key kept on this machine
 (B-34) reads nothing from it.
 
+[ADR 0209] **Why linked outputs it holds compiled here** is said once a run. A program, a proc
+macro or a build script whose lookup, in a run that reads a baked store, followed hints that gave
+second keys and found no block (here, in the store, or through a relay) has the digest of each
+link environment E (B-37) the lookup computed noted in the session's folder (`link-misses/`, a
+line appended whole per compile), and E's list once per digest (written whole, never over another
+compile's); a library and an E that is unknown are not noted, and a reuse notes nothing. As the
+run ends, the compiles none of whose E is a digest the store's rows of their class hold (B-63; the
+rows the run may open, read from its index once) are counted by class, and when there are any the
+run says, after the summary's first line, `build: 31 build scripts and 12 proc macros compiled
+here: the baked store's were all linked in another link environment (C driver, linker, start
+files, C runtime) than this machine's, where <what links here>`: from the list of the E most of
+them had, the C driver as rustc named it, the first two libraries it loads that aren't the GNU C
+Library's (a clang loads its own), the program its dry run names, and the folders of the start
+files (`cc loads libclang-cpp.so.18.1, libLLVM.so.18.1, … and runs /usr/bin/ld, with start files
+in /usr/lib/x86_64-linux-gnu and /usr/lib/gcc/x86_64-linux-gnu/14`). It doesn't name the store's
+side: a block's E list is in its description, inside its pack, sealed with the block's own key
+(B-27), which a miss didn't compute, and a hint holds no digest. A class whose rows carry no E (a
+store baked from a backend, whose rows have none) is never counted. None of it is read on a
+lookup's path, and no key, reuse, or anything stored or sent follows from it. *Rests on:* a
+row's digest being the SHA-256 of its description's `link_environment` as JSON
+(`baked::row_link_environment`, the one definition a bake writes it by and the run compares by),
+which two equal E give alike. *Breaks if:* every row of a class came from links whose lines (their
+flags, which E's dry run holds) differ from this machine's for another reason than the machine:
+the line then blames the machine's link environment for what was the line's.
+
 A block opened from a baked store is never built here: it never goes up (B-29), gives way to a
 compile here (B-32), and a difference an audit or a dependent finds is acted on as for a download
 (B-15, B-16, B-34; its first reuse here is audited one time in ten, or never when its source is

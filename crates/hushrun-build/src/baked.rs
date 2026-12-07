@@ -1442,6 +1442,23 @@ pub fn write_index(path: &Path, rows: &[PackRow]) -> io::Result<()> {
     written
 }
 
+/// The digest a baked store's row holds of a linked output's link environment (B-37, B-63): the
+/// SHA-256 of its description's `link_environment` as JSON, E's list with its digest or why it is
+/// unknown. The one definition a bake writes and a run's summary compares by
+/// ([`crate::link_misses`]); no key, no reuse and nothing opened decides by it.
+pub fn row_link_environment(env: &serde_json::Value) -> Option<Hex32> {
+    Some(Hex32::sha256(serde_json::to_vec(env).ok()?.as_slice()))
+}
+
+/// Every row of an [`INDEX`] file, read whole: for the run's summary, once, never on a lookup's
+/// path (which finds one row by a binary search). Empty when there is none.
+pub fn index_rows(path: &Path) -> Vec<PackRow> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    bytes.chunks(INDEX_LINE).filter_map(index_row).collect()
+}
+
 /// An [`INDEX`] file, open.
 struct Index {
     file: Mutex<fs::File>,

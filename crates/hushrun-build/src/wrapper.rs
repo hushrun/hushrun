@@ -1416,7 +1416,22 @@ impl Call<'_> {
                 }
             }
         }
+        // [ADR 0209] A linked output whose hints gave second keys that neither store holds, in a
+        // run that reads a baked store: the E its lookup computed, for the run's one line. Only
+        // on a miss, after every decision; nothing decides by it.
+        let missed = |candidates: &[(Digest, Observed, Vec<inputs::Watched>)]| {
+            if lower.is_some() {
+                crate::link_misses::note(
+                    &self.current.folder,
+                    self.invocation.class(),
+                    candidates.iter().filter_map(|(_, observed, _)| {
+                        observed.link.as_ref()?.environment_list.as_ref()
+                    }),
+                );
+            }
+        };
         let Some(share) = share else {
+            missed(&candidates);
             return Lookup::Missing;
         };
         if candidates.is_empty() {
@@ -1430,6 +1445,7 @@ impl Call<'_> {
         };
         let Some(Answer::Ready { key }) = self.ports.relay(&share.socket, &asked, relay::WAIT)
         else {
+            missed(&candidates);
             return Lookup::Missing;
         };
         let Some((_, observed, watched)) = candidates.into_iter().find(|(k, _, _)| *k == key)

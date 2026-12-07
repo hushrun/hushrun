@@ -188,10 +188,10 @@ fn kind_of(word: &str) -> Option<Kind> {
     baked::KINDS.iter().copied().find(|k| k.word() == word)
 }
 
-/// The digest of a linked output's link environment (B-37), from its description.
+/// The digest of a linked output's link environment (B-37), from its description: the one
+/// definition a run's summary compares it by too (ADR 0209).
 fn link_environment(description: &serde_json::Value) -> Option<Hex32> {
-    let env = description.get("link_environment")?;
-    Some(Hex32::sha256(serde_json::to_vec(env).ok()?.as_slice()))
+    baked::row_link_environment(description.get("link_environment")?)
 }
 
 /// B-63, B-68: the checks of a store baked from this machine, from the manifests runs saved

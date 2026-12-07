@@ -612,6 +612,37 @@ impl Ports for Fake {
             },
         )
     }
+
+    /// A baked store's hints as the binary opens them, the sealing left out (B-64): a hint file
+    /// is its own bytes. No test here opens a pack.
+    fn unseal(&self) -> Option<&dyn crate::baked::Unseal> {
+        Some(&Unsealed)
+    }
+}
+
+/// [`Fake::unseal`]'s stand-in for the binary's cipher.
+struct Unsealed;
+
+impl crate::baked::Unseal for Unsealed {
+    fn hint(&self, _step: &Digest, sealed: &[u8]) -> Option<Vec<u8>> {
+        Some(sealed.to_vec())
+    }
+
+    fn block(
+        &self,
+        _store: &Store,
+        _kind: crate::model::Kind,
+        _pack: &Path,
+        _row: &crate::baked::PackRow,
+        _key: &Digest,
+        _step: &Digest,
+        _origin: &crate::origin::Origin,
+        _floor: u64,
+        _repository: Option<&str>,
+        _now: SystemTime,
+    ) -> std::result::Result<(), String> {
+        Err("no pack is opened in these tests".into())
+    }
 }
 
 /// A store, a session, a fake toolchain and checkouts.
@@ -2507,6 +2538,131 @@ fn a_glibc_patch_release_reuses_a_link_and_another_release_does_not() {
         STORED,
         "a library that is not glibc's, by its bytes"
     );
+}
+
+// covers: B-64, B-37
+#[cfg(unix)]
+#[test]
+fn a_linked_output_the_baked_store_holds_in_another_link_environment_is_said_once() {
+    // A store baked where `cc` is one program, read where it is another: every linked output
+    // compiles here, and the run says why once, with what links here, so a person can compare.
+    // Nothing else of E differs. A miss for another reason (a source changed) says nothing.
+    use crate::baked::{Evidence, Lower, LowerPart, PackRow, Source, State, Trust, Untrusted};
+    use crate::model::Kind;
+    use hushrun_core::blocks::{self, Class, Hex32};
+    let mut w = world(Mode::On);
+    let ws = w.checkout("ws");
+    let early = w.dir.path().join("early");
+    let bin = w.dir.path().join("bin");
+    fs::create_dir_all(&early).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let dry_run = gcc_setup(&ws, &bin);
+    let path = std::env::join_paths([&early, &bin]).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let vars = [
+        ("PATH", path.as_str()),
+        ("FAKE_LD", "ld"),
+        ("FAKE_DRY_RUN", dry_run.as_str()),
+    ];
+    let target = ["--target", "x86_64-unknown-linux-gnu"];
+    let line = format!(
+        r#""{}/cc" "{{ws}}/target/debug/deps/x.o" "-lc" "-o" "{{ws}}/target/debug/deps/liba-xa.so""#,
+        bin.display()
+    );
+    let link = |w: &World| link_proc_macro(w, &ws, &line, &vars, &target);
+
+    // Where the store is baked: its hint and its row, as a bake from a machine's store writes
+    // them (B-63).
+    assert_eq!(link(&w), STORED);
+    let entry = w.session.current().entries().last().unwrap().clone();
+    let (step, key) = (entry.step.unwrap(), entry.key.unwrap());
+    let block = last_block(&w);
+    let baked = w.dir.path().join("baked");
+    let hints = crate::baked::hints_dir(
+        &baked,
+        &blocks::address(Kind::Rustc.word(), step.as_bytes()),
+    );
+    fs::create_dir_all(&hints).unwrap();
+    for hint in w.store().hints(&step) {
+        fs::write(hints.join(Hex32::sha256(&hint).to_string()), &hint).unwrap();
+    }
+    let row = PackRow {
+        kind: Kind::Rustc.word().into(),
+        address: blocks::address(Kind::Rustc.word(), key.as_bytes()),
+        bytes: 4,
+        sha256: Hex32([2; 32]),
+        outputs: Hex32([3; 32]),
+        class: Class::ProcMacro,
+        cost_ms: 100,
+        scope: None,
+        link_environment: crate::baked::row_link_environment(
+            &block.description["link_environment"],
+        ),
+    };
+    // Here: a fresh store, which finds the hint in the baked store alone.
+    fs::remove_dir_all(w.store().root().join("steps")).unwrap();
+    w.session
+        .set_lower(&State::Current(Lower {
+            folder: baked,
+            manifest: Hex32([9; 32]),
+            contents: Hex32([7; 32]),
+            claim: Trust::Untrusted {
+                because: Untrusted::LocalStore,
+            },
+            source: Source::Store,
+            repository: None,
+            checks: vec![None],
+            parts: vec![LowerPart {
+                kind: Kind::Rustc.word().into(),
+                platform: "x86_64-unknown-linux-gnu".into(),
+            }],
+            evidence: Evidence::Accepted,
+            notes: Vec::new(),
+            openable: vec![row],
+            index: None,
+        }))
+        .unwrap();
+
+    // A source changed: a miss, in the store's own link environment.
+    fs::write(ws.join("a/src/lib.rs"), "mod foo;\n// changed\n").unwrap();
+    assert_eq!(link(&w), STORED);
+    assert!(
+        !w.store().shared_hints(&step).is_empty(),
+        "the lookup followed the baked store's hint"
+    );
+    // Another `cc`: a miss in another link environment, said once however many there are.
+    fs::write(bin.join("cc"), b"another driver").unwrap();
+    assert_eq!(link(&w), STORED);
+    assert_eq!(
+        link(&w),
+        REUSED,
+        "a reuse here says nothing of the baked store"
+    );
+    fs::write(ws.join("a/src/lib.rs"), "mod foo;\n// changed again\n").unwrap();
+    assert_eq!(link(&w), STORED);
+
+    let World { session, dir, .. } = w;
+    let lines = session.finish(SystemTime::now()).lines().to_vec();
+    let said: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("link environment"))
+        .collect();
+    assert_eq!(said.len(), 1, "{lines:#?}");
+    let said = said[0];
+    assert!(
+        said.starts_with(
+            "build: 2 proc macros compiled here: the baked store's were all linked in another \
+             link environment (C driver, linker, start files, C runtime) than this machine's, \
+             where "
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("where {}/cc runs ", bin.display())) && said.contains("collect2"),
+        "it names the driver and what it runs: {said}"
+    );
+    assert!(said.contains("start files in "), "{said}");
+    drop(dir);
 }
 
 // covers: B-4

@@ -65,6 +65,7 @@ pub mod invocation;
 pub mod key;
 pub mod known;
 pub mod link;
+pub mod link_misses;
 pub mod linkenv;
 pub mod loader;
 pub mod manifests;
