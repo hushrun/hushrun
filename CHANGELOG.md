@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.25.3] - 2026-12-07
+
 ### Changed
 
 - **A sandbox whose `TMPDIR` isn't `/tmp` reuses CI's build scripts and proc macros**
