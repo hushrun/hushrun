@@ -6,6 +6,13 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Security
+
+- Update serde_json to 1.0.157 for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)
+  and [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650). hushrun doesn't use
+  `RawValue` (the first); it does parse JSON from its backend and from files a run reads into
+  `Value`, where the second's deep nesting could overflow the stack.
+
 ## [0.25.3] - 2026-12-07
 
 ### Changed

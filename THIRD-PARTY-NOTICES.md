@@ -258,7 +258,7 @@ This file is generated from Cargo.lock and the crates' own license files; don't 
 | [serde-saphyr](https://crates.io/crates/serde-saphyr/1.3.0) | 1.3.0 | MIT OR Apache-2.0 | [6](#text-6), [7](#text-7) |
 | [serde_core](https://crates.io/crates/serde_core/1.0.229) | 1.0.229 | MIT OR Apache-2.0 | [6](#text-6), [7](#text-7) |
 | [serde_derive](https://crates.io/crates/serde_derive/1.0.229) | 1.0.229 | MIT OR Apache-2.0 | [6](#text-6), [7](#text-7) |
-| [serde_json](https://crates.io/crates/serde_json/1.0.154) | 1.0.154 | MIT OR Apache-2.0 | [6](#text-6), [7](#text-7) |
+| [serde_json](https://crates.io/crates/serde_json/1.0.157) | 1.0.157 | MIT OR Apache-2.0 | [6](#text-6), [7](#text-7) |
 | [serde_urlencoded](https://crates.io/crates/serde_urlencoded/0.7.1) | 0.7.1 | MIT/Apache-2.0 | [6](#text-6), [153](#text-153) |
 | [sha1dc](https://crates.io/crates/sha1dc/0.1.5) | 0.1.5 | MIT OR Apache-2.0 | [1](#text-1), [154](#text-154) |
 | [sha2](https://crates.io/crates/sha2/0.10.9) | 0.10.9 | MIT OR Apache-2.0 | [1](#text-1), [155](#text-155) |
@@ -659,7 +659,7 @@ For more information, please refer to <http://unlicense.org/>
 
 ### Text 6
 
-allocator-api2 0.2.21 (`LICENSE-APACHE`), anyhow 1.0.104 (`LICENSE-APACHE`), async-trait 0.1.92 (`LICENSE-APACHE`), itoa 1.0.18 (`LICENSE-APACHE`), libc 0.2.190 (`LICENSE-APACHE`), proc-macro2 1.0.107 (`LICENSE-APACHE`), quote 1.0.47 (`LICENSE-APACHE`), rustversion 1.0.23 (`LICENSE-APACHE`), ryu 1.0.23 (`LICENSE-APACHE`), semver 1.0.28 (`LICENSE-APACHE`), serde 1.0.229 (`LICENSE-APACHE`), serde-saphyr 1.3.0 (`LICENSE-APACHE`), serde_core 1.0.229 (`LICENSE-APACHE`), serde_derive 1.0.229 (`LICENSE-APACHE`), serde_json 1.0.154 (`LICENSE-APACHE`), serde_urlencoded 0.7.1 (`LICENSE-APACHE`), syn 2.0.119 (`LICENSE-APACHE`), syn 3.0.9 (`LICENSE-APACHE`), thiserror 2.0.21 (`LICENSE-APACHE`), thiserror-impl 2.0.21 (`LICENSE-APACHE`), unicode-ident 1.0.27 (`LICENSE-APACHE`), utf8parse 0.2.2 (`LICENSE-APACHE`).
+allocator-api2 0.2.21 (`LICENSE-APACHE`), anyhow 1.0.104 (`LICENSE-APACHE`), async-trait 0.1.92 (`LICENSE-APACHE`), itoa 1.0.18 (`LICENSE-APACHE`), libc 0.2.190 (`LICENSE-APACHE`), proc-macro2 1.0.107 (`LICENSE-APACHE`), quote 1.0.47 (`LICENSE-APACHE`), rustversion 1.0.23 (`LICENSE-APACHE`), ryu 1.0.23 (`LICENSE-APACHE`), semver 1.0.28 (`LICENSE-APACHE`), serde 1.0.229 (`LICENSE-APACHE`), serde-saphyr 1.3.0 (`LICENSE-APACHE`), serde_core 1.0.229 (`LICENSE-APACHE`), serde_derive 1.0.229 (`LICENSE-APACHE`), serde_json 1.0.157 (`LICENSE-APACHE`), serde_urlencoded 0.7.1 (`LICENSE-APACHE`), syn 2.0.119 (`LICENSE-APACHE`), syn 3.0.9 (`LICENSE-APACHE`), thiserror 2.0.21 (`LICENSE-APACHE`), thiserror-impl 2.0.21 (`LICENSE-APACHE`), unicode-ident 1.0.27 (`LICENSE-APACHE`), utf8parse 0.2.2 (`LICENSE-APACHE`).
 
 ```text
                               Apache License
@@ -842,7 +842,7 @@ END OF TERMS AND CONDITIONS
 
 ### Text 7
 
-allocator-api2 0.2.21 (`LICENSE-MIT`), anyhow 1.0.104 (`LICENSE-MIT`), async-trait 0.1.92 (`LICENSE-MIT`), atomic-waker 1.1.2 (`LICENSE-MIT`), curve25519-dalek-derive 0.1.1 (`LICENSE-MIT`), displaydoc 0.2.7 (`LICENSE-MIT`), fastrand 2.5.0 (`LICENSE-MIT`), itoa 1.0.18 (`LICENSE-MIT`), lazy_static 1.5.1 (`LICENSE-MIT`), linux-raw-sys 0.12.1 (`LICENSE-MIT`), once_cell 1.21.4 (`LICENSE-MIT`), pin-project-lite 0.2.19 (`LICENSE-MIT`), proc-macro2 1.0.107 (`LICENSE-MIT`), quote 1.0.47 (`LICENSE-MIT`), rustix 1.1.6 (`LICENSE-MIT`), rustversion 1.0.23 (`LICENSE-MIT`), semver 1.0.28 (`LICENSE-MIT`), serde 1.0.229 (`LICENSE-MIT`), serde-saphyr 1.3.0 (`LICENSE-MIT`), serde_core 1.0.229 (`LICENSE-MIT`), serde_derive 1.0.229 (`LICENSE-MIT`), serde_json 1.0.154 (`LICENSE-MIT`), syn 2.0.119 (`LICENSE-MIT`), syn 3.0.9 (`LICENSE-MIT`), thiserror 2.0.21 (`LICENSE-MIT`), thiserror-impl 2.0.21 (`LICENSE-MIT`), unicode-ident 1.0.27 (`LICENSE-MIT`), zmij 1.0.23 (`LICENSE-MIT`).
+allocator-api2 0.2.21 (`LICENSE-MIT`), anyhow 1.0.104 (`LICENSE-MIT`), async-trait 0.1.92 (`LICENSE-MIT`), atomic-waker 1.1.2 (`LICENSE-MIT`), curve25519-dalek-derive 0.1.1 (`LICENSE-MIT`), displaydoc 0.2.7 (`LICENSE-MIT`), fastrand 2.5.0 (`LICENSE-MIT`), itoa 1.0.18 (`LICENSE-MIT`), lazy_static 1.5.1 (`LICENSE-MIT`), linux-raw-sys 0.12.1 (`LICENSE-MIT`), once_cell 1.21.4 (`LICENSE-MIT`), pin-project-lite 0.2.19 (`LICENSE-MIT`), proc-macro2 1.0.107 (`LICENSE-MIT`), quote 1.0.47 (`LICENSE-MIT`), rustix 1.1.6 (`LICENSE-MIT`), rustversion 1.0.23 (`LICENSE-MIT`), semver 1.0.28 (`LICENSE-MIT`), serde 1.0.229 (`LICENSE-MIT`), serde-saphyr 1.3.0 (`LICENSE-MIT`), serde_core 1.0.229 (`LICENSE-MIT`), serde_derive 1.0.229 (`LICENSE-MIT`), serde_json 1.0.157 (`LICENSE-MIT`), syn 2.0.119 (`LICENSE-MIT`), syn 3.0.9 (`LICENSE-MIT`), thiserror 2.0.21 (`LICENSE-MIT`), thiserror-impl 2.0.21 (`LICENSE-MIT`), unicode-ident 1.0.27 (`LICENSE-MIT`), zmij 1.0.23 (`LICENSE-MIT`).
 
 ```text
 Permission is hereby granted, free of charge, to any
