@@ -315,19 +315,22 @@ impl Service {
             return self.serve(current, &store, &key, xcode_key, false, now);
         }
         // B-64: the run's baked store, before the relay.
-        if let (Some(lower), Some(unseal)) =
-            (current.lower_for(Kind::Xcode), crate::baked::unseal())
-            && crate::baked::Reader::new(lower, unseal)
-                .open_into(
-                    &store,
-                    Kind::Xcode,
-                    &key,
-                    &key,
-                    u64::from(current.min_free_gb).saturating_mul(1 << 30),
-                    current.repository.as_deref(),
-                    now,
-                )
-                .unwrap_or(false)
+        if let (Some(lower), Some(unseal)) = (
+            current.lower_for(Kind::Xcode, &mut |_, request| {
+                self.ask(request, self.waits.relay)
+            }),
+            crate::baked::unseal(),
+        ) && crate::baked::Reader::new(lower, unseal)
+            .open_into(
+                &store,
+                Kind::Xcode,
+                &key,
+                &key,
+                u64::from(current.min_free_gb).saturating_mul(1 << 30),
+                current.repository.as_deref(),
+                now,
+            )
+            .unwrap_or(false)
         {
             return self
                 .serve(current, &store, &key, xcode_key, false, now)
@@ -444,9 +447,11 @@ impl Service {
         // B-91: one in fifty, one in ten on a downloaded block's first reuse here, answered as a
         // miss and compared with what Xcode then puts; every one in local `observe`.
         let picked = current.mode == Mode::Observe
-            || current.audits_reuse(origin.as_ref(), |reuse| {
-                crate::audit::sample(key, current.started_ms, reuse)
-            });
+            || current.audits_reuse(
+                origin.as_ref(),
+                &mut |_, request| self.ask(request, self.waits.relay),
+                |reuse| crate::audit::sample(key, current.started_ms, reuse),
+            );
         if picked && self.claim_audit(current, key) {
             lock(&self.audits).insert(
                 xcode_key.to_vec(),

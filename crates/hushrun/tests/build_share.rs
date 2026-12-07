@@ -3655,6 +3655,83 @@ fn a_sandbox_whose_network_adds_the_credential_reads_a_store_baked_from_the_back
     assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
 }
 
+// covers: B-63, B-64
+#[test]
+fn a_slow_open_holds_back_no_command_that_compiles_nothing_and_a_compile_still_waits_for_the_baked_stores_word()
+ {
+    // ADR 0206: a sandbox whose network adds the credential reads a store baked from the
+    // backend, and its backend is slow to answer `open`. The baked store's evidence is the
+    // backend's word, which only a compile needs: a command that compiles nothing (`cargo fmt`
+    // in the sandbox's first check) starts and ends without waiting for it, and a compile's
+    // first question about the baked store waits for that word and reuses what it vouched for.
+    let fake = FakeBuild::start();
+    fake.set_scopes(
+        Some("protected/github.com/acme/shop"),
+        &["protected/github.com/acme/shop"],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let a = Machine::new(dir.path(), "a", None);
+    let (code, _, stderr) = ci_build(&a, &fake, |_| {});
+    assert_eq!(code, 0, "{stderr}");
+    let baked = dir.path().join("baked");
+    let mut bake = a.hushrun(&fake);
+    in_github_actions(&mut bake, &fake, &a.root.join("runner-temp-bake"));
+    let bake = bake
+        .args([
+            "build",
+            "bake",
+            "--from",
+            "backend",
+            "--check",
+            "build",
+            "--trusted",
+        ])
+        .args(["--format", "json", "--out"])
+        .arg(&baked)
+        .output()
+        .unwrap();
+    let said: serde_json::Value = serde_json::from_slice(&bake.stdout).unwrap_or_default();
+    assert!(bake.status.success(), "{bake:?}");
+    assert_eq!(said["blocks"], 2, "{said}");
+
+    let b = Machine::new(dir.path(), "b", Some(&a.repo));
+    set_origin(&b, "https://github.com/acme/shop.git");
+    fake.add_credentials_as_a_proxy();
+    let delay = Duration::from_secs(10);
+    fake.delay(route::OPEN, delay);
+    let opens = fake.count(route::OPEN);
+    let started = Instant::now();
+    let output = b
+        .hushrun(&fake)
+        .env_remove("HUSHRUN_TOKEN")
+        .env_remove("HUSHRUN_BUILD")
+        .env("HUSHRUN_AUTH", "proxy")
+        .env("HUSHRUN_BUILD_LOWER", &baked)
+        .args(["run", "fmt", "--force", "--", "sh", "-c", "exit 0"])
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    // A run that waited for `open` spends the whole sleep there, twice: the check's `open`,
+    // then the baked store's check's.
+    assert!(
+        took < delay - Duration::from_secs(3),
+        "a command that compiles nothing took {took:?} under an `open` of {delay:?}: {stderr}"
+    );
+    // The relay asked all the same: the run's sharing is decided as before.
+    assert!(fake.count(route::OPEN) > opens, "{stderr}");
+
+    // A compile, `open` still slow: its first question about the baked store waits for the
+    // backend's word, and both crates come from the store it vouched for.
+    fake.delay(route::OPEN, Duration::from_secs(2));
+    let stderr = proxy_run(&b, &fake, |cmd| {
+        cmd.env("HUSHRUN_BUILD_LOWER", &baked);
+    });
+    assert!(!stderr.contains("nothing here verifies it"), "{stderr}");
+    assert!(stderr.contains("(2 from the baked store)"), "{stderr}");
+}
+
 // covers: B-25, B-63
 #[test]
 fn a_results_lookup_slower_than_the_checks_wait_leaves_open_to_decide_and_the_baked_store_is_vouched()

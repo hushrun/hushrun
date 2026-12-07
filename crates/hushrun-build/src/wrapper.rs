@@ -1304,7 +1304,9 @@ impl Call<'_> {
         let unseal = self.ports.unseal();
         let lower = self
             .current
-            .lower_for(crate::model::Kind::Rustc)
+            .lower_for(crate::model::Kind::Rustc, &mut |socket, request| {
+                self.ports.relay(socket, request, relay::WAIT)
+            })
             .filter(|_| !self.kept_local.get())
             .zip(unseal)
             .map(|(lower, unseal)| crate::baked::Reader::new(lower, unseal));
@@ -1574,12 +1576,14 @@ impl Call<'_> {
         // Every class, linked outputs among them (B-16, B-34).
         // B-63: a verified baked block's first reuse here is never sampled.
         let started = self.current.started_ms;
-        let audit = self
-            .current
-            .audits_reuse(origin.as_ref(), |reuse| match reuse {
+        let audit = self.current.audits_reuse(
+            origin.as_ref(),
+            &mut |socket, request| self.ports.relay(socket, request, relay::WAIT),
+            |reuse| match reuse {
                 audit::Reuse::FirstDownload => self.ports.audited_first(&key, started),
                 _ => self.ports.audited(&key, started),
-            });
+            },
+        );
         if self.current.key_log.is_some() {
             let mut keys = self.keys.borrow_mut();
             keys.block = Some(key);
