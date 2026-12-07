@@ -961,18 +961,22 @@ impl Program {
             return self.serve(current, &store, &key, action, false, at);
         }
         // B-64: the run's baked store, before the relay.
-        if let (Some(lower), Some(unseal)) = (current.lower_for(Kind::Go), self.unseal)
-            && crate::baked::Reader::new(lower, unseal)
-                .open_into(
-                    &store,
-                    Kind::Go,
-                    &key,
-                    &key,
-                    u64::from(current.min_free_gb).saturating_mul(1 << 30),
-                    current.repository.as_deref(),
-                    at,
-                )
-                .unwrap_or(false)
+        if let (Some(lower), Some(unseal)) = (
+            current.lower_for(Kind::Go, &mut |_, request| {
+                self.ask(request, self.waits.relay)
+            }),
+            self.unseal,
+        ) && crate::baked::Reader::new(lower, unseal)
+            .open_into(
+                &store,
+                Kind::Go,
+                &key,
+                &key,
+                u64::from(current.min_free_gb).saturating_mul(1 << 30),
+                current.repository.as_deref(),
+                at,
+            )
+            .unwrap_or(false)
         {
             return self
                 .serve(current, &store, &key, action, false, at)
@@ -1107,9 +1111,11 @@ impl Program {
         // B-63: one in ten only where nothing verified where the block came from; never at a
         // verified baked block's first reuse here.
         let picked = current.mode == Mode::Observe
-            || current.audits_reuse(origin.as_ref(), |reuse| {
-                crate::audit::sample(key, current.started_ms, reuse)
-            });
+            || current.audits_reuse(
+                origin.as_ref(),
+                &mut |_, request| self.ask(request, self.waits.relay),
+                |reuse| crate::audit::sample(key, current.started_ms, reuse),
+            );
         if picked && self.claim_audit(current, key) {
             lock(&self.audits).insert(
                 *action,

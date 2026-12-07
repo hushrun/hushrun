@@ -2053,9 +2053,9 @@ SHA-256 of the `baked.json` bytes it was given: the state reads the file once an
 only for those bytes:
 
 - **The server's word.** A run whose relay talks to the backend the store names as its source, for
-  the store's repository, which is the run's, checks the store as its check begins, before
-  COMMAND starts and so before anything is reused: it waits for the check's `open` and looks every
-  pack up (B-36's lookup, fetching nothing, the lookups of all its kinds 8 at a time so a large
+  the store's repository, which is the run's, checks the store as its check begins, off COMMAND's
+  path and before anything is reused from it (ADR 0206): the relay waits for the check's `open`
+  and looks every pack up (B-36's lookup, fetching nothing, the lookups of all its kinds 8 at a time so a large
   store's last rows are asked as soon as its first), and asks `open` for each part of each check it
   names, each until it answers or fails (ADR 0144: no time limit). A row the backend serves in the
   repository's trusted scope (the one `protected/…` scope `open` names, `protected/<repository
@@ -2066,7 +2066,24 @@ only for those bytes:
   was for; an `open` that fails, or no trusted scope in it, is no evidence and no replacement. The server's word comes first even when it vouches for
   fewer rows than a signature covers (a signed store older than the backend's kept days reuses
   only what the backend still keeps): the backend is what knows a block was withdrawn. Each opened block's record carries the server's word (B-32). A
-  newer manifest marks the store replaced (below) before the run reads it.
+  newer manifest marks the store replaced (below) before the run reads it. Where the run has a
+  relay, the signature is checked before COMMAND (offline, below), and the relay makes the rest of
+  the decision (this check, the person's say-so asked of its authority, the state, the rows) on a
+  thread of its own while COMMAND runs; `session.json` says to ask it for the check's run
+  (`Underneath::AskRelay`). The decision changes nothing as it goes: its rows go into an index in a
+  folder of its own in the store's `tmp/`, and what it found (its lookups' effects on the run, the
+  replaced mark, the index, its lines) is published under the relay's lock only while its check is
+  on, the index moved into the session's folder by a rename; one whose check ended is dropped
+  whole, its folder with it. The first time a reader of the run (the wrapper, the Go cache
+  program, the launcher, the TypeScript helper, the Xcode service) needs the store, it asks the
+  relay (`lower`) through the client it asks everything else with, its wait and its mark of a
+  relay that failed included; the relay answers once the decision is published, with heartbeats
+  until then (ADR 0144), another check's question with no store, and that process keeps the
+  answer. A command that compiles nothing never waits for the backend; a compile waits for the
+  same decision a run made before COMMAND did, and a relay that can't be asked is no store read
+  (and marks the relay down for that reader's kind). A decision that ends without deciding (a
+  panic, no thread) is no store, said in one line. A run with no relay asks nothing, and decides
+  as it begins.
 - **The person's say-so.** `HUSHRUN_BUILD_LOWER_UNTRUSTED=1` accepts every block of the store as
   it is, in a run that writes nothing others trust (`baked::authority`): not in CI, whose results a
   repository counts as CI's, and not with a relay whose server lets it write the repository's

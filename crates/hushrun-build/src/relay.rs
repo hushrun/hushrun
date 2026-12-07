@@ -63,6 +63,11 @@ pub enum Request {
     /// is under way, or no server could be reached. [`Answer::None`]: sharing stopped by a
     /// decision (`open` said the org doesn't share, or refused the caller).
     Sharing,
+    /// ADR 0206: the baked store the run reads, as its relay decides it off COMMAND's path on
+    /// the backend's answers, for the check `run` (`session::Underneath::AskRelay`): asked by a
+    /// reader that needs the store, once per process, and answered once decided, with heartbeats
+    /// until then; another check's question is answered no store. Answered [`Answer::Lower`].
+    Lower { run: hushrun_core::blocks::Hex32 },
     /// A compile of this run built and stored `key`: the relay decides whether it goes up, and
     /// in shared `observe` compares it with the shared store's copy.
     Built {
@@ -272,6 +277,11 @@ pub enum Answer {
     Offline,
     /// Taken.
     Ok,
+    /// ADR 0206: how the run reads its baked store, as its relay decided: none, or the reading,
+    /// whose rows are in the session's index.
+    Lower {
+        reading: Option<Box<crate::session::Reading>>,
+    },
     /// A word this version doesn't know: a miss.
     #[serde(other)]
     Unknown,

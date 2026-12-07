@@ -4451,8 +4451,10 @@ fn as_a_run_begins_the_relay_vouches_for_what_its_backend_serves_trusted_and_see
     // outputs, pack and size, whole.
     assert_eq!(checked.verified, vec![stored.packs[0].clone()]);
     assert_eq!(checked.scope, "protected/github.com/acme/shop");
-    // Replaced: one of its checks has a newer manifest.
-    assert!(baked::is_replaced(b.store.root(), &stored.manifest));
+    // Replaced: one of its checks has a newer manifest, which the check names and leaves to the
+    // decision's publication to mark (ADR 0206).
+    assert!(checked.newer.is_some());
+    assert!(!baked::is_replaced(b.store.root(), &stored.manifest));
     relay.end_check(&[]);
 
     // A backend that can't be reached is no evidence and no replacement.
@@ -5530,4 +5532,207 @@ fn one_set_of_tool_requests_serves_gradle_and_maven_each_from_its_own_manifest()
             vec![Pair(address(kind, &key), address(kind, &key))]
         );
     }
+}
+
+/// A reading of a baked store the person accepted, for a relay's decision to give.
+fn accepted_reading() -> hushrun_build::session::Reading {
+    use hushrun_build::baked::{Evidence, Lower, Source, Trust, Untrusted};
+    hushrun_build::session::Reading::Current(Lower {
+        folder: PathBuf::from("/baked"),
+        manifest: Hex32([9; 32]),
+        contents: Hex32([7; 32]),
+        claim: Trust::Untrusted {
+            because: Untrusted::LocalStore,
+        },
+        source: Source::Store,
+        repository: None,
+        checks: vec![None],
+        parts: Vec::new(),
+        evidence: Evidence::Accepted,
+        notes: Vec::new(),
+        openable: Vec::new(),
+        index: None,
+    })
+}
+
+/// The run of the check `relay` serves now.
+fn check_run(relay: &Arc<Relay>) -> Hex32 {
+    relay.state().check.as_ref().unwrap().run
+}
+
+/// How many of `relay`'s baked store decisions ended.
+fn decisions(relay: &Arc<Relay>) -> usize {
+    relay
+        .decisions_ended
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits until one of `relay`'s baked store decisions ended after `before` did.
+fn decision_ended(relay: &Arc<Relay>, before: usize) {
+    until("the decision ended", || decisions(relay) > before);
+}
+
+// covers: B-63
+#[test]
+fn a_baked_stores_decision_that_panics_or_gets_no_thread_settles_to_no_store_and_says_so() {
+    // ADR 0206: whatever ends the relay's decision on the baked store, a reader that waits for
+    // it gets an answer, no store, and the run says why.
+    let fake = FakeBuild::start();
+    let m = machine();
+    let relay = start(&fake, &m, |_| {});
+    begin(&relay, &m);
+    let run = relay
+        .decide_lower(|_| panic!("the test's panic: a baked store's decision"))
+        .unwrap();
+    assert_eq!(
+        ask(&relay, Request::Lower { run }),
+        Answer::Lower { reading: None }
+    );
+    let lines = relay.take_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("build: the baked store isn't read in this run")),
+        "{lines:?}"
+    );
+    relay.end_check(&[]);
+
+    // The system gives the decision no thread.
+    begin(&relay, &m);
+    super::fault::NO_THREAD.with(|no| no.set(true));
+    let run = relay
+        .decide_lower(|_| super::LowerDecided {
+            reading: Some(accepted_reading()),
+            ..Default::default()
+        })
+        .unwrap();
+    super::fault::NO_THREAD.with(|no| no.set(false));
+    assert_eq!(
+        ask(&relay, Request::Lower { run }),
+        Answer::Lower { reading: None }
+    );
+    let lines = relay.take_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("build: the baked store isn't read in this run")),
+        "{lines:?}"
+    );
+    relay.end_check(&[]);
+
+    // A relay that serves no check decides nothing, and says so.
+    assert!(
+        relay
+            .decide_lower(|_| super::LowerDecided::default())
+            .is_err()
+    );
+}
+
+// covers: B-63
+#[test]
+fn a_baked_stores_decision_that_ends_after_its_check_changes_nothing_of_the_run() {
+    // ADR 0206: COMMAND ended while the decision was still asking the backend. What it found is
+    // no one's: its folder of its own goes, the store isn't marked replaced, its lookups' failures
+    // count for nothing, and nothing is said.
+    let fake = FakeBuild::start();
+    let m = machine();
+    let relay = start(&fake, &m, |_| {});
+    begin(&relay, &m);
+    let scratch = super::baked::Scratch::new(&m.store).unwrap();
+    std::fs::write(scratch.path().join("baked-rows"), b"").unwrap();
+    let kept = scratch.path().to_path_buf();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let folder = m.session.clone();
+    let before = decisions(&relay);
+    relay
+        .decide_lower(move |_| {
+            let _ = wait.recv();
+            super::LowerDecided {
+                reading: Some(accepted_reading()),
+                lines: vec!["build: the baked store: a note".into()],
+                folder,
+                scratch: Some(scratch),
+                replaced: Some((Hex32([9; 32]), Hex32([8; 32]))),
+                lookups: vec![super::baked::Looked {
+                    addresses: vec![Hex32([1; 32])],
+                    answer: Err(super::http::Failure::Unreachable("the test's".into())),
+                }],
+            }
+        })
+        .unwrap();
+    relay.end_check(&[]);
+    go.send(()).unwrap();
+    decision_ended(&relay, before);
+    assert!(!kept.exists(), "the decision's own folder stayed");
+    assert!(!hushrun_build::baked::is_replaced(
+        m.store.root(),
+        &Hex32([9; 32])
+    ));
+    assert_eq!(relay.state().failures, 0);
+    assert_eq!(relay.take_lines(), Vec::<String>::new());
+}
+
+// covers: B-63
+#[test]
+fn a_question_about_the_baked_store_is_answered_for_its_own_check_alone() {
+    // ADR 0206: the relay answers a reader the baked store of the check it names, once decided;
+    // another check's question, and one about a decision given up, get no store.
+    let fake = FakeBuild::start();
+    let m = machine();
+    let relay = start(&fake, &m, |_| {});
+    begin(&relay, &m);
+    let folder = m.session.clone();
+    let before = decisions(&relay);
+    let run = relay
+        .decide_lower(move |_| super::LowerDecided {
+            reading: Some(accepted_reading()),
+            folder,
+            ..Default::default()
+        })
+        .unwrap();
+    decision_ended(&relay, before);
+    assert_eq!(
+        ask(&relay, Request::Lower { run }),
+        Answer::Lower {
+            reading: Some(Box::new(accepted_reading()))
+        }
+    );
+    let other = Hex32([0xab; 32]);
+    assert_ne!(other, run);
+    assert_eq!(
+        ask(&relay, Request::Lower { run: other }),
+        Answer::Lower { reading: None }
+    );
+    relay.end_check(&[]);
+    // The next check's: its run is another, and the last one's question gets no store.
+    begin(&relay, &m);
+    assert_ne!(check_run(&relay), run);
+    assert_eq!(
+        ask(&relay, Request::Lower { run }),
+        Answer::Lower { reading: None }
+    );
+    // A decision given up before any reader could ask (`NotAsked`): no store.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let next = relay
+        .decide_lower(move |_| {
+            let _ = wait.recv();
+            super::LowerDecided {
+                reading: Some(accepted_reading()),
+                ..Default::default()
+            }
+        })
+        .unwrap();
+    relay.cancel_lower(next);
+    assert_eq!(
+        ask(&relay, Request::Lower { run: next }),
+        Answer::Lower { reading: None }
+    );
+    let before = decisions(&relay);
+    go.send(()).unwrap();
+    decision_ended(&relay, before);
+    assert_eq!(
+        ask(&relay, Request::Lower { run: next }),
+        Answer::Lower { reading: None }
+    );
+    relay.end_check(&[]);
 }
