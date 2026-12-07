@@ -8,6 +8,23 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ### Changed
 
+- **A sandbox whose `TMPDIR` isn't `/tmp` reuses CI's build scripts and proc macros**
+  ([ADR 0207](docs/adr/0207-the-folder-gcc-keeps-its-temporary-files-in-is-not-the-link.md),
+  B-37): gcc names its temporary files in `TMPDIR` even in the dry run a linked output's link
+  environment hashes (`-fresolution=$TMPDIR/ccXXXXXX.res`), so every build script and proc macro
+  had another key on a machine whose `TMPDIR` is another folder. That folder is now written `/tmp`
+  in the hashed text, whatever it is. Measured over a store baked in CI, mdBook's clippy in a
+  container with `TMPDIR=/tmp/agent-tmp` reused 265 of 328 crates before (all 31 build scripts
+  and 12 proc macros compiled) and as many as CI's own shape after. Where `TMPDIR` is unset or
+  `/tmp`, keys don't change.
+
+- **Clippy's checks are reused from a terminal of any width** ([ADR 0208](docs/adr/0208-the-terminals-width-is-not-an-input-of-clippy.md),
+  B-161): `CLIPPY_TERMINAL_WIDTH`, which `cargo-clippy` sets to the width of a terminal on its
+  standard streams (`0` with none) and clippy reads only to lay out an error about an unknown
+  field in `clippy.toml`, is no longer in a check's key under clippy's driver. A workspace
+  member's check stored in CI is now reused at a person's terminal, or in an agent's shell that
+  runs commands in a pseudo-terminal. Members' checks stored from a terminal compile once more.
+
 - **A command that compiles nothing no longer waits for the baked store's check** ([ADR 0206](docs/adr/0206-a-baked-stores-word-is-waited-for-by-the-first-compile-that-needs-it.md),
   B-63): with a baked store named and a relay, the relay checks the store with the backend
   (`open`, the lookups of its rows, each part's `open`) while COMMAND runs, instead of before it,
