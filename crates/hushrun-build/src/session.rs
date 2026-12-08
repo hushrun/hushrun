@@ -2363,6 +2363,10 @@ impl Session {
                 summary.counts.unkeyed_variables.join(", ")
             ));
         }
+        // ADR 0209: linked outputs the baked store holds only in another link environment.
+        summary
+            .lines
+            .extend(crate::link_misses::line(&current.folder));
         summary.lines.extend(self.more.iter().cloned());
         // B-245: what the trims of this run's compiles removed, and the run's own, in one line.
         let store = Store::new(&current.store);

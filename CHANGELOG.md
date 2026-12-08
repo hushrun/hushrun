@@ -6,6 +6,21 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Added
+
+- **A run says when the baked store's linked outputs were linked in another environment**
+  ([ADR 0209](docs/adr/0209-a-run-says-when-the-baked-store-was-linked-in-another-environment.md),
+  B-64): when build scripts, proc macros or programs compile because none of the baked store's
+  of their class was linked with this machine's C driver, linker, start files and C runtime
+  (B-37), the run now says so once, after its summary, with what links here: `build: 31 build
+  scripts and 12 proc macros compiled here: the baked store's were all linked in another link
+  environment (C driver, linker, start files, C runtime) than this machine's, where cc loads
+  libclang-cpp.so.18.1, libLLVM.so.18.1, … and runs /usr/bin/ld, with start files in
+  /usr/lib/x86_64-linux-gnu and /usr/lib/gcc/x86_64-linux-gnu/14`. Before, the run said only how
+  many crates it reused. The line names this machine's side only, since the store's is sealed in
+  each block's pack, and a store baked from a backend, whose rows carry no link environment, says
+  nothing. No key, reuse, or anything stored or uploaded changes.
+
 ### Security
 
 - Update serde_json to 1.0.157 for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)
