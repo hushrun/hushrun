@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-08
+
 ### Added
 
 - **A run says when the baked store's linked outputs were linked in another environment**

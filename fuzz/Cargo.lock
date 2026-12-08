@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "hushrun-reports"
-version = "0.25.3"
+version = "0.26.0"
 dependencies = [
  "hushrun-core",
  "jiff",
