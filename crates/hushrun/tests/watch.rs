@@ -54,6 +54,11 @@ impl Repo {
         let repo = root.join("repo");
         std::fs::create_dir_all(repo.join("checks")).expect("mkdir");
         std::fs::write(repo.join("checks/test.sh"), "exit 0\n").expect("write");
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name": "shop", "scripts": {"test": "hushrun run unit -- sh checks/test.sh"}}"#,
+        )
+        .expect("write");
         git::init(&repo, "sha1");
         git::run(
             &repo,
@@ -76,6 +81,14 @@ impl Repo {
 
     /// `hushrun run unit -- sh checks/test.sh`, which must exit 0, with `vars`: what it said.
     fn unit(&self, vars: &[(&str, &str)]) -> String {
+        let out = self.hushrun(&["run", "unit", "--", "sh", "checks/test.sh"], vars);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{said}");
+        said
+    }
+
+    /// `hushrun ARGS` here, with `vars`.
+    fn hushrun(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hushrun"));
         cmd.env("HUSHRUN_TEST_AUDIT", "at-least-one");
         for var in CLEARED {
@@ -94,14 +107,11 @@ impl Repo {
             .env("HUSHRUN_DETACH", "off")
             .env("HOME", &self.root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["run", "unit", "--", "sh", "checks/test.sh"]);
+            .args(args);
         for (name, value) in vars {
             cmd.env(name, value);
         }
-        let out: Output = cmd.output().expect("hushrun");
-        let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.success(), "{said}");
-        said
+        cmd.output().expect("hushrun")
     }
 }
 
@@ -189,5 +199,30 @@ fn own_pass_does_not_skip_while_watching() {
     assert!(
         own.contains("skipped on this machine's own pass, without asking"),
         "{own}"
+    );
+}
+
+// covers: C-210
+#[test]
+fn ready_leaves_a_passed_check_to_ci_while_watching() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    r.unit(&[]);
+    let check = |out: Output| -> Value {
+        let ready: Value = serde_json::from_slice(&out.stdout).expect("json");
+        schema::assert_valid(&schema::load("ready.v2.schema.json"), &ready);
+        ready["checks"][0].clone()
+    };
+    let passed = check(r.hushrun(&["ready", "--format", "json"], &[]));
+    assert_eq!(passed["state"], "passed", "{passed}");
+    // Watch mode: CI runs it whatever passed, so it is CI's, and says why.
+    fake.set_watch(None);
+    let watched = check(r.hushrun(&["ready", "--format", "json"], &[]));
+    assert_eq!(watched["state"], "ci", "{watched}");
+    assert!(
+        watched["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("watch mode is on")),
+        "{watched}"
     );
 }

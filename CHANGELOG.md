@@ -26,6 +26,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
   (active in the last 30 days)`, `saved 41 h 20 min this period; $14.88 of CI at $0.006/min`, and
   `watch on (until 2026-12-28): every check runs`. It asks about this repository, so watch mode is
   this repository's.
+- **`hushrun ready` leaves a passed check to CI while watch mode is on** (C-210): CI runs every
+  check then, so a run here wouldn't change what it runs, and `ready` says so.
 
 ### Changed
 

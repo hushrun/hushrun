@@ -52,7 +52,10 @@ people the plan counts, what skips saved, or watch mode.
    repository named, didn't say watch mode is on. A watched answer contests an entry too. The pass
    recorded while watched is still this machine's own: once a lookup says watch mode is off, it
    skips again.
-4. **`repository usage` says what a server priced by team size sends** (C-19): `plan Small · 4 of
+4. **`hushrun ready` reads what would have been reused** (C-22): a pass its jobs take is `ci`,
+   since CI runs every check while watched and a run here changes nothing there; anything else is
+   as without watch mode.
+5. **`repository usage` says what a server priced by team size sends** (C-19): `plan Small · 4 of
    5 people (active in the last 30 days)`, and where that leaves the org past the plan's size;
    `saved 41 h 20 min this period; $14.88 of CI at $0.006/min`, and what watch mode says skips
    would have saved; `watch on for <repository> (until <day>): every check runs`. The `limit` line
@@ -60,7 +63,7 @@ people the plan counts, what skips saved, or watch mode.
    this repository's. The JSON (`hushrun.repository.usage/v1`) gains `people` (without the
    server's list of who), `savings` and `watching`, each left out when the server doesn't send
    it: fields are only ever added.
-5. **402 stays.** ADR 0032's handling of a refusal for the org's plan is kept, for servers that
+6. **402 stays.** ADR 0032's handling of a refusal for the org's plan is kept, for servers that
    still send it, and older ones.
 
 ## Consequences
