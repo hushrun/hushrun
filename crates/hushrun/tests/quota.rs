@@ -431,6 +431,112 @@ dashboard  {UPGRADE}
     }
 }
 
+/// \[ADR 0210\] What a server that prices by team size answers: no number of checks the plan
+/// includes, no limit and no overage, but the people it counts, what skips saved and watch mode.
+fn usage_answer_by_team_size() -> Value {
+    let mut answer = usage_answer();
+    answer["plan"] = json!("small");
+    answer["plan_name"] = json!("Small");
+    answer["included"] = json!(null);
+    answer["limit"] = json!(null);
+    answer["people"] = json!({
+        "active": 4, "window_days": 30, "public_only": false, "required_plan": "small",
+        "plan_people_max": 5, "grace_max": 6, "state": "ok",
+        "members": [{"email": "ana@acme.dev", "last_active": "2026-10-25T10:00:00Z"}],
+    });
+    answer["savings"] = json!({
+        "period_start": "2026-10-01T00:00:00Z", "period_end": "2026-11-01T00:00:00Z",
+        "skipped": {"checks": 206, "saved_ms": 148_800_000, "ci_saved_ms": 148_800_000},
+        "would_skip": {"checks": 0, "saved_ms": 0, "ci_saved_ms": 0},
+        "runner_price_microdollars": 6000, "runner_price_is_default": true,
+        "ci_saved_cents": 1488, "would_ci_saved_cents": 0,
+    });
+    answer["watching"] = json!({
+        "repository": "github.com/acme/api", "watching": true, "reason": "trial",
+        "until": "2026-10-28T00:00:00Z",
+    });
+    answer
+}
+
+// covers: C-19, C-210
+#[test]
+fn usage_prints_people_and_savings_and_no_limit_line_from_a_new_server() {
+    let w = World::new("acme-api.yaml");
+    let results = FakeResults::start();
+    results.set_usage(usage_answer_by_team_size());
+    assert_eq!(
+        usage_text(with_results(&w, &results)),
+        format!(
+            "backend    {} (HUSHRUN_BACKEND names it)
+org        acme
+plan       Small · 4 of 5 people (active in the last 30 days)
+period     2026-10-01 00:00 UTC to 2026-11-01 00:00 UTC (in 6 days)
+checks     1,234 recorded
+repository github.com/Acme/api: 800 of them (65%)
+saved      41 h 20 min this period; $14.88 of CI at $0.006/min
+watch      on for github.com/acme/api (until 2026-10-28): every check runs
+dashboard  {UPGRADE}
+",
+            results.url()
+        )
+    );
+    // It asks about this repository, so watch mode is this repository's.
+    let asked = results
+        .raw_requests()
+        .into_iter()
+        .find(|r| r.path.ends_with("/v0/usage"))
+        .expect("asked");
+    assert!(
+        asked
+            .query
+            .iter()
+            .any(|(name, value)| name == "repository" && value == "github.com/Acme/api"),
+        "{:?}",
+        asked.query
+    );
+    let out = usage_json(with_results(&w, &results));
+    assert_eq!(out["usage"]["people"]["active"], 4);
+    assert_eq!(out["usage"]["people"]["plan_people_max"], 5);
+    // Who they are stays on the Usage page.
+    assert!(out["usage"]["people"].get("members").is_none(), "{out}");
+    assert_eq!(out["usage"]["savings"]["ci_saved_cents"], 1488);
+    assert_eq!(out["usage"]["watching"]["watching"], true);
+    assert_eq!(out["usage"]["limit"], Value::Null);
+
+    // Past the plan's room, with what watch mode says skips would have saved.
+    let mut over = usage_answer_by_team_size();
+    over["people"]["active"] = json!(8);
+    over["people"]["state"] = json!("over");
+    over["people"]["required_plan"] = json!("team");
+    over["savings"]["would_skip"] =
+        json!({"checks": 12, "saved_ms": 3_000_000, "ci_saved_ms": 3_000_000});
+    over["savings"]["would_ci_saved_cents"] = json!(30);
+    over["watching"] = json!({"repository": null, "watching": true});
+    results.set_usage(over);
+    let text = usage_text(with_results(&w, &results));
+    for line in [
+        "plan       Small · 8 of 5 people (active in the last 30 days): past the room for 6; Team fits\n",
+        "would save 50 min this period in watch mode; $0.30 of CI at $0.006/min\n",
+        "watch      on: every check runs\n",
+    ] {
+        assert!(text.contains(line), "{line}{text}");
+    }
+    // An org that works only on public repositories counts no one, and watch mode off says
+    // nothing.
+    let mut public = usage_answer_by_team_size();
+    public["plan"] = json!("free");
+    public["plan_name"] = json!("Free");
+    public["people"]["public_only"] = json!(true);
+    public["watching"] = json!({"repository": "github.com/acme/api", "watching": false});
+    results.set_usage(public);
+    let text = usage_text(with_results(&w, &results));
+    assert!(
+        text.contains("plan       Free · public repositories only, so no one counts\n"),
+        "{text}"
+    );
+    assert!(!text.contains("watch "), "{text}");
+}
+
 /// [`usage_answer`] without this repository's checks, as for one whose checks are all free.
 fn usage_answer_without_this_repository() -> Value {
     let mut answer = usage_answer();

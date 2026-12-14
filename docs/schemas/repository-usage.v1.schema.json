@@ -30,7 +30,7 @@
         "period_end": {"type": ["string", "null"]},
         "used": {"description": "The checks the org recorded this period.", "$ref": "#/$defs/count"},
         "included": {"description": "What the plan includes; null for a plan without a number.", "$ref": "#/$defs/optionalCount"},
-        "limit": {"description": "Where recording stops: past it, checks still run, and their results aren't recorded. Null for a plan without one.", "$ref": "#/$defs/optionalCount"},
+        "limit": {"description": "Where recording stops: past it, checks still run, and their results aren't recorded. Null for a plan without one, as every plan of a server that prices by team size is.", "$ref": "#/$defs/optionalCount"},
         "overage": {"$ref": "#/$defs/optionalCount"},
         "overage_cents": {"$ref": "#/$defs/optionalCount"},
         "state": {"description": "The server's word for where the org stands, such as ok, near, over_included or at_limit.", "type": ["string", "null"]},
@@ -67,6 +67,59 @@
             "state": {"description": "ok; over, holding more than the allowance and being brought down; or trimming, a smaller allowance is coming and the store holds more.", "type": ["string", "null"]},
             "sharing": {"description": "Whether the org shares: off, observe or on.", "type": ["string", "null"]},
             "reason": {"description": "Why the allowance is 0, when the server says: plan (the plan includes no shared store) or contract (the plan sets its storage by contract, and none is set yet). Absent when the server gives none; a word this version doesn't know is written as unknown.", "type": "string"}
+          }
+        },
+        "people": {
+          "description": "[ADR 0210] The people the org's plan counts, from a server that prices by team size (spec C-19): those who used hushrun in the org lately, against the plan's size. Left out when the server doesn't send it. Who they are is not here: the server's list stays on its Usage page.",
+          "type": "object",
+          "required": ["active", "window_days", "public_only", "required_plan", "plan_people_max", "grace_max", "state"],
+          "additionalProperties": false,
+          "properties": {
+            "active": {"description": "The people active in the last `window_days`.", "$ref": "#/$defs/count"},
+            "window_days": {"$ref": "#/$defs/optionalCount"},
+            "public_only": {"description": "Only public repositories recorded checks lately, so no one counts.", "type": "boolean"},
+            "required_plan": {"description": "The plan that fits `active`, such as small or team.", "type": ["string", "null"]},
+            "plan_people_max": {"description": "The most people the plan is for; null for no most.", "$ref": "#/$defs/optionalCount"},
+            "grace_max": {"description": "The most people before the org's owners and admins get an email; null for no most.", "$ref": "#/$defs/optionalCount"},
+            "state": {"description": "ok; grace, over the plan's size and within its room; or over, past the room. Nothing is refused in any.", "type": ["string", "null"]}
+          }
+        },
+        "savings": {
+          "description": "[ADR 0210] What skips saved this period, and what watch mode says they would have (spec C-19). Left out when the server doesn't send it.",
+          "type": "object",
+          "required": ["skipped", "would_skip", "runner_price_microdollars", "runner_price_is_default", "ci_saved_cents", "would_ci_saved_cents"],
+          "additionalProperties": false,
+          "$defs": {
+            "saved": {
+              "type": "object",
+              "required": ["checks", "saved_ms", "ci_saved_ms"],
+              "additionalProperties": false,
+              "properties": {
+                "checks": {"$ref": "#/$defs/count"},
+                "saved_ms": {"description": "How long the checks took when they ran.", "$ref": "#/$defs/count"},
+                "ci_saved_ms": {"description": "Of it, in CI.", "$ref": "#/$defs/count"}
+              }
+            }
+          },
+          "properties": {
+            "skipped": {"description": "The checks skipped.", "$ref": "#/properties/usage/properties/savings/$defs/saved"},
+            "would_skip": {"description": "The checks watch mode ran that a skip would have spared.", "$ref": "#/properties/usage/properties/savings/$defs/saved"},
+            "runner_price_microdollars": {"description": "The price of a minute of CI it counts by, in millionths of a dollar.", "$ref": "#/$defs/optionalCount"},
+            "runner_price_is_default": {"description": "The price is the server's default, not one the org set.", "type": "boolean"},
+            "ci_saved_cents": {"$ref": "#/$defs/optionalCount"},
+            "would_ci_saved_cents": {"$ref": "#/$defs/optionalCount"}
+          }
+        },
+        "watching": {
+          "description": "[ADR 0210] Whether watch mode is on for this repository, or for the org (spec C-19, C-210): while it is, every check runs. Left out when the server doesn't send it.",
+          "type": "object",
+          "required": ["watching", "repository", "reason", "until"],
+          "additionalProperties": false,
+          "properties": {
+            "watching": {"type": "boolean"},
+            "repository": {"description": "The repository it is about; null for the org.", "type": ["string", "null"]},
+            "reason": {"description": "Why, when the server says: trial or admin.", "type": ["string", "null"]},
+            "until": {"description": "When it ends, RFC 3339, when it does.", "type": ["string", "null"]}
           }
         },
         "repository_checks": {"description": "This repository's checks this period: its entries in `repositories`, ignoring case; null when `repository` is.", "$ref": "#/$defs/optionalCount"},

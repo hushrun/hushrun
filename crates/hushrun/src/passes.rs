@@ -9,13 +9,21 @@
 //! |---|---|---|
 //! | none, any | `trusted` | the server took this machine's pass of the key (2xx) |
 //! | `trusted` | `trusted`, checked again | a lookup's answer for the key is a pass |
-//! | `trusted` | `contested` | a lookup's answer is a fail, or no result, or says the repository's CI reuses only CI's results; or this machine recorded a fail of the key |
+//! | `trusted` | `contested` | a lookup's answer is a fail, or no result, or says the repository's CI reuses only CI's results, or says watch mode is on; or this machine recorded a fail of the key |
 //! | `contested` | `contested` | anything but a new pass of this machine's |
 //!
 //! Whether a `trusted` entry skips is judged when it is read, by [`judge`]: only within
 //! [`window`] of `checked_at`, the last time the server was asked or took the pass, by this
 //! machine's clock; past it the run asks, as it did before there were entries. Nothing is frozen
 //! when the entry is written.
+//!
+//! \[ADR 0210\] Watch mode: while the newest lookup answered for a repository at a server said
+//! watch mode is on (`"watch": true`), no entry of that repository skips, however trusted
+//! ([`own`]). A pass recorded while watched is still this machine's own, and skips once a lookup
+//! says watch mode is off. What the lookups said is one file a server,
+//! `<cache dir>/passes/watch-<server>.json`, moved by [`heard`] and nowhere else: each
+//! repository's newest answer, kept only while one said watch, and never replaced by an answer
+//! to an older request.
 //!
 //! An entry is written whole, through a temporary file and a rename, holding `passes.lock`; a
 //! writer that asked the server about a key reads the entry again under the lock and changes it
@@ -87,6 +95,8 @@ pub struct Said {
     pub newest: Option<Verdict>,
     /// It answered from CI's results only (`ciOnly`).
     pub ci_only: bool,
+    /// \[ADR 0210\] Watch mode is on for the repository (`watch`): nothing is reused.
+    pub watch: bool,
 }
 
 /// What happened to a key, as far as an entry goes.
@@ -108,7 +118,7 @@ pub fn decide(state: Option<State>, event: Event) -> Option<State> {
         (Some(State::Contested), _) => Some(State::Contested),
         (Some(State::Trusted), Event::FailedHere) => Some(State::Contested),
         (Some(State::Trusted), Event::Said(said)) => {
-            if !said.ci_only && said.newest == Some(Verdict::Pass) {
+            if !said.ci_only && !said.watch && said.newest == Some(Verdict::Pass) {
                 Some(State::Trusted)
             } else {
                 Some(State::Contested)
@@ -300,7 +310,9 @@ pub fn observed(dir: &Path, key: &Digest, base: &str, said: Said, asked_at: i64)
         State::Contested if entry.state == State::Trusted => {
             entry.state = State::Contested;
             entry.contested_by = Some(
-                if said.ci_only {
+                if said.watch {
+                    "watch mode is on for the repository"
+                } else if said.ci_only {
                     "the repository's CI reuses only CI's results"
                 } else if said.newest == Some(Verdict::Fail) {
                     "the server's newest result of it is a fail"
@@ -316,7 +328,9 @@ pub fn observed(dir: &Path, key: &Digest, base: &str, said: Said, asked_at: i64)
 }
 
 /// The pass of `key` this machine recorded at `base` with `credential`, when it skips the key
-/// now without asking ([`judge`]), and the entry it is in.
+/// now without asking ([`judge`]), and the entry it is in: \[ADR 0210\] never while the newest
+/// lookup answered for its repository there, or for none named, said watch mode is on
+/// ([`watched`]).
 pub fn own(
     dir: &Path,
     key: &Digest,
@@ -328,8 +342,119 @@ pub fn own(
     let entry = read(dir, &key.hex(), base)?;
     (entry.credential == credential
         && entry.result.result == Verdict::Pass
-        && judge(entry.state, entry.checked_at, now, window))
+        && judge(entry.state, entry.checked_at, now, window)
+        && !watched(dir, base, entry.result.repository.as_deref())
+        && !watched(dir, base, None))
     .then_some(entry)
+}
+
+/// \[ADR 0210\] The schema of the file of what lookups at a server said of watch mode.
+pub const WATCH_SCHEMA: &str = "hushrun.own-pass-watch/v1";
+
+/// \[ADR 0210\] What lookups at a server said of watch mode: each repository's newest answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Watch {
+    schema: String,
+    base: String,
+    /// By repository, as a result names it; `""` for a lookup that named none.
+    repositories: std::collections::BTreeMap<String, Heard>,
+}
+
+/// \[ADR 0210\] One repository's newest answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Heard {
+    /// It said watch mode is on.
+    watching: bool,
+    /// When its request was sent, in milliseconds since the epoch, by this machine's clock.
+    asked_at: i64,
+}
+
+fn watch_path(dir: &Path, base: &str) -> PathBuf {
+    dir.join(format!(
+        "watch-{}.json",
+        &Digest::of(base.as_bytes()).hex()[..16]
+    ))
+}
+
+fn read_watch(dir: &Path, base: &str) -> Option<Watch> {
+    let bytes = std::fs::read(watch_path(dir, base)).ok()?;
+    serde_json::from_slice::<Watch>(&bytes)
+        .ok()
+        .filter(|watch| watch.schema == WATCH_SCHEMA && watch.base == base)
+}
+
+/// \[ADR 0210\] Whether the newest lookup answered for `repository` at `base` said watch mode
+/// is on.
+pub fn watched(dir: &Path, base: &str, repository: Option<&str>) -> bool {
+    read_watch(dir, base).is_some_and(|watch| {
+        watch
+            .repositories
+            .get(repository.unwrap_or_default())
+            .is_some_and(|heard| heard.watching)
+    })
+}
+
+/// \[ADR 0210\] The one function that moves what is kept of a repository's watch mode: the
+/// answer to a request sent at `asked_at` that said `watching`, over what is kept, `kept`. The
+/// newest request wins, whatever order the answers came in; an answer that says watch mode is off,
+/// of a repository nothing is kept of, keeps nothing.
+fn hear(kept: Option<Heard>, watching: bool, asked_at: i64) -> Option<Heard> {
+    match kept {
+        Some(kept) if kept.asked_at >= asked_at => Some(kept),
+        None if !watching => None,
+        _ => Some(Heard { watching, asked_at }),
+    }
+}
+
+/// \[ADR 0210\] A lookup at `base` for `repository`, sent at `asked_at`, said whether watch
+/// mode is on: kept, under the lock, through [`hear`]. A server that never says it writes
+/// nothing.
+pub fn heard(
+    dir: &Path,
+    base: &str,
+    repository: Option<&str>,
+    watching: bool,
+    asked_at: i64,
+) -> io::Result<()> {
+    let repository = repository.unwrap_or_default();
+    // Most servers never say watch: nothing to lock for.
+    if !watching
+        && read_watch(dir, base).is_none_or(|watch| !watch.repositories.contains_key(repository))
+    {
+        return Ok(());
+    }
+    let _lock = Lock::take(dir)?;
+    let mut watch = read_watch(dir, base).unwrap_or_else(|| Watch {
+        schema: WATCH_SCHEMA.to_string(),
+        base: base.to_string(),
+        repositories: Default::default(),
+    });
+    let kept = watch.repositories.get(repository).copied();
+    let next = hear(kept, watching, asked_at);
+    if next == kept {
+        return Ok(());
+    }
+    match next {
+        Some(next) => {
+            watch.repositories.insert(repository.to_string(), next);
+        }
+        None => {
+            watch.repositories.remove(repository);
+        }
+    }
+    let path = watch_path(dir, base);
+    let temp = crate::outbox::temp_in(dir, "watch");
+    let written = (|| -> io::Result<()> {
+        let mut file = crate::credentials::create_private(&temp)?;
+        file.write_all(&serde_json::to_vec_pretty(&watch)?)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// Removes the entries recorded 7 days ago or more, which no window reaches, and temporary files
@@ -355,7 +480,8 @@ pub fn prune(dir: &Path, now: i64) {
             }
             continue;
         }
-        if !name.ends_with(".json") {
+        // \[ADR 0210\] What lookups said of watch mode is no entry: it stays.
+        if !name.ends_with(".json") || name.starts_with("watch-") {
             continue;
         }
         let stale = std::fs::read(e.path())
@@ -400,10 +526,12 @@ mod tests {
     const PASSED: Said = Said {
         newest: Some(Verdict::Pass),
         ci_only: false,
+        watch: false,
     };
     const FAILED: Said = Said {
         newest: Some(Verdict::Fail),
         ci_only: false,
+        watch: false,
     };
 
     // covers: C-171
@@ -414,10 +542,19 @@ mod tests {
         let none = Said {
             newest: None,
             ci_only: false,
+            watch: false,
         };
         let ci_only = Said {
             newest: Some(Verdict::Pass),
             ci_only: true,
+            watch: false,
+        };
+        // \[ADR 0210\] Watch mode: a pass in the answer, as a server that sent `wouldReuse` in its
+        // `result` would, still contests.
+        let watch = Said {
+            newest: Some(Verdict::Pass),
+            ci_only: false,
+            watch: true,
         };
         // Only this machine's own pass makes an entry, or trusts one again.
         for state in [None, Some(S::Trusted), Some(S::Contested)] {
@@ -428,7 +565,7 @@ mod tests {
             assert_eq!(decide(Some(S::Contested), event), Some(S::Contested));
         }
         assert_eq!(decide(Some(S::Trusted), E::Said(PASSED)), Some(S::Trusted));
-        for said in [FAILED, none, ci_only] {
+        for said in [FAILED, none, ci_only, watch] {
             assert_eq!(decide(Some(S::Trusted), E::Said(said)), Some(S::Contested));
         }
         assert_eq!(decide(Some(S::Trusted), E::FailedHere), Some(S::Contested));
@@ -560,5 +697,63 @@ mod tests {
         assert!(!dir.path().join("other.json").exists());
         prune(dir.path(), 1_000 + KEPT_MS);
         assert!(read(dir.path(), &key.hex(), BASE).is_none());
+    }
+
+    // covers: C-210
+    #[test]
+    fn the_newest_answer_about_watch_mode_wins() {
+        let on = |at| Heard {
+            watching: true,
+            asked_at: at,
+        };
+        let off = |at| Heard {
+            watching: false,
+            asked_at: at,
+        };
+        // Nothing kept: watch mode on is kept, off keeps nothing.
+        assert_eq!(hear(None, true, 5), Some(on(5)));
+        assert_eq!(hear(None, false, 5), None);
+        // A newer answer replaces what is kept, either way.
+        assert_eq!(hear(Some(on(5)), false, 6), Some(off(6)));
+        assert_eq!(hear(Some(off(6)), true, 7), Some(on(7)));
+        // An answer to an older request, come back late, changes nothing.
+        assert_eq!(hear(Some(on(7)), false, 6), Some(on(7)));
+        assert_eq!(hear(Some(off(7)), true, 7), Some(off(7)));
+    }
+
+    // covers: C-210
+    #[test]
+    fn no_own_pass_skips_while_its_repository_is_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Digest::of(b"one");
+        let mut mine = pass();
+        mine.repository = Some("github.com/acme/app".into());
+        // Watch mode was on when this machine recorded its pass: it is still its own...
+        heard(dir.path(), BASE, Some("github.com/acme/app"), true, 500).unwrap();
+        recorded(dir.path(), &key, BASE, WHO, &mine, 1_000).unwrap();
+        let entry = read(dir.path(), &key.hex(), BASE).unwrap();
+        assert_eq!(entry.state, State::Trusted);
+        // ...but it skips nothing while the newest answer for its repository says watch.
+        assert!(own(dir.path(), &key, BASE, WHO, 2_000, WINDOW_MS).is_none());
+        // Another repository, or another server, isn't watched.
+        assert!(!watched(dir.path(), BASE, Some("github.com/acme/other")));
+        assert!(!watched(
+            dir.path(),
+            "https://b/o/acme",
+            Some("github.com/acme/app")
+        ));
+        // An older answer that says it's off changes nothing; a newer one lets it skip.
+        heard(dir.path(), BASE, Some("github.com/acme/app"), false, 400).unwrap();
+        assert!(own(dir.path(), &key, BASE, WHO, 2_000, WINDOW_MS).is_none());
+        heard(dir.path(), BASE, Some("github.com/acme/app"), false, 1_500).unwrap();
+        assert!(own(dir.path(), &key, BASE, WHO, 2_000, WINDOW_MS).is_some());
+        // A flush's prune keeps what was heard.
+        heard(dir.path(), BASE, Some("github.com/acme/app"), true, 1_600).unwrap();
+        prune(dir.path(), 1_000 + KEPT_MS);
+        assert!(watched(dir.path(), BASE, Some("github.com/acme/app")));
+        // A server that never says watch writes nothing.
+        let quiet = tempfile::tempdir().unwrap();
+        heard(quiet.path(), BASE, None, false, 1).unwrap();
+        assert_eq!(std::fs::read_dir(quiet.path()).unwrap().count(), 0);
     }
 }

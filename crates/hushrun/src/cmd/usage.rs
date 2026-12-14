@@ -1,8 +1,9 @@
 //! `hushrun repository usage` (C-19, ADR 0032): the org's plan and this period's recorded checks
 //! on the server `hushrun run` records results to here (C-11), against what the plan includes
-//! and its limit, with this repository's share, and what it recorded for free, outside the plan.
-//! It asks `GET {base}/v0/usage` (C-12), with the credential `hushrun run` sends there (C-13), and
-//! nothing else.
+//! and its limit, with this repository's share, and what it recorded for free, outside the plan;
+//! \[ADR 0210\] and, from a server that prices by team size, the people the plan counts, what
+//! skips saved this period, and whether watch mode is on. It asks `GET {base}/v0/usage` (C-12),
+//! with the credential `hushrun run` sends there (C-13), and nothing else.
 
 use std::fmt::Write as _;
 
@@ -58,6 +59,88 @@ struct Answer {
     /// an org that never shared and holds nothing; a server from before the field leaves it out.
     #[serde(default)]
     shared_store: Option<SharedStore>,
+    /// \[ADR 0210\] The people the plan counts: a server that prices by team size sends it.
+    #[serde(default)]
+    people: Option<People>,
+    /// \[ADR 0210\] What skips saved this period, and what watch mode says they would have.
+    #[serde(default)]
+    savings: Option<Savings>,
+    /// \[ADR 0210\] Whether watch mode is on for this repository, or the org.
+    #[serde(default)]
+    watching: Option<Watching>,
+}
+
+/// \[ADR 0210\] `people` in the usage answer: who used hushrun in the org lately, against the
+/// plan's size. A server's `members` is left out: it names people.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct People {
+    /// The people active in the last `window_days`.
+    active: u64,
+    #[serde(default)]
+    window_days: Option<u64>,
+    /// Only public repositories recorded checks lately, so no one counts.
+    #[serde(default)]
+    public_only: bool,
+    /// The plan that fits `active`.
+    #[serde(default)]
+    required_plan: Option<String>,
+    /// The most people the plan is for; null for no most.
+    #[serde(default)]
+    plan_people_max: Option<u64>,
+    /// The most before the org's admins are emailed; null for no most.
+    #[serde(default)]
+    grace_max: Option<u64>,
+    /// `ok`, `grace` (over the plan's size, within its room) or `over`.
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// \[ADR 0210\] What skips saved, or would have, this period.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct Saved {
+    #[serde(default)]
+    checks: u64,
+    /// The time the skipped checks took when they ran.
+    #[serde(default)]
+    saved_ms: u64,
+    /// Of it, in CI.
+    #[serde(default)]
+    ci_saved_ms: u64,
+}
+
+/// \[ADR 0210\] `savings` in the usage answer.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Savings {
+    #[serde(default)]
+    skipped: Saved,
+    /// What watch mode says skips would have saved.
+    #[serde(default)]
+    would_skip: Saved,
+    /// The runner's price a minute, in millionths of a dollar.
+    #[serde(default)]
+    runner_price_microdollars: Option<u64>,
+    /// The price is the server's default, not one the org set.
+    #[serde(default)]
+    runner_price_is_default: bool,
+    #[serde(default)]
+    ci_saved_cents: Option<u64>,
+    #[serde(default)]
+    would_ci_saved_cents: Option<u64>,
+}
+
+/// \[ADR 0210\] `watching` in the usage answer.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Watching {
+    watching: bool,
+    /// The repository it is about; null for the org.
+    #[serde(default)]
+    repository: Option<String>,
+    /// Why: `trial` or `admin`, when the server says.
+    #[serde(default)]
+    reason: Option<String>,
+    /// When it ends, RFC 3339, when it does.
+    #[serde(default)]
+    until: Option<String>,
 }
 
 /// `shared_store` in the usage answer: bytes held, of the allowance in force, and, when a smaller
@@ -189,7 +272,7 @@ pub fn run(app: &App<'_>) -> CmdResult {
     };
     let place = backend.place();
     let answer = backend
-        .usage()
+        .usage(report.repository.as_deref())
         .map_err(|err| Failure::new(Exit::Ledger, err))?;
     match answer {
         Usage::Directory => {}
@@ -274,7 +357,13 @@ fn text(report: &Report, now: i64) -> String {
         line("org", org);
     }
     if let Some(plan) = usage.plan_name.as_ref().or(usage.plan.as_ref()) {
-        line("plan", plan.clone());
+        line(
+            "plan",
+            match &usage.people {
+                Some(people) => format!("{plan} · {}", people_words(people)),
+                None => plan.clone(),
+            },
+        );
     }
     match (&usage.period_start, &usage.period_end) {
         (Some(start), Some(end)) => line("period", format!("{} to {}", utc(start), when(end, now))),
@@ -293,20 +382,24 @@ fn text(report: &Report, now: i64) -> String {
             None => format!("{} recorded", thousands(usage.used)),
         },
     );
-    line(
-        "limit",
-        match usage.limit {
-            Some(limit) if usage.used >= limit => format!(
+    // \[ADR 0210\] Only from a server that has a limit: one that prices by team size has none.
+    match usage.limit {
+        Some(limit) if usage.used >= limit => line(
+            "limit",
+            format!(
                 "{}, reached: checks still run, but their results aren't recorded until the period ends or the org upgrades",
                 thousands(limit)
             ),
-            Some(limit) => format!(
+        ),
+        Some(limit) => line(
+            "limit",
+            format!(
                 "{}: past it, checks still run, but their results aren't recorded",
                 thousands(limit)
             ),
-            None => "none".to_string(),
-        },
-    );
+        ),
+        None => {}
+    }
     if let Some(overage) = usage.overage.filter(|n| *n > 0) {
         let cost = usage
             .overage_cents
@@ -346,6 +439,37 @@ fn text(report: &Report, now: i64) -> String {
                 thousands(free)
             ),
         );
+    }
+    // \[ADR 0210\] Only when the server says them, so an older server's lines stay what they were.
+    if let Some(savings) = &usage.savings {
+        line(
+            "saved",
+            saved_words(&savings.skipped, savings.ci_saved_cents, "", savings),
+        );
+        if savings.would_skip.checks > 0 {
+            line(
+                "would save",
+                saved_words(
+                    &savings.would_skip,
+                    savings.would_ci_saved_cents,
+                    " in watch mode",
+                    savings,
+                ),
+            );
+        }
+    }
+    if let Some(watching) = usage.watching.as_ref().filter(|w| w.watching) {
+        let whose = watching
+            .repository
+            .as_deref()
+            .map(|r| format!(" for {r}"))
+            .unwrap_or_default();
+        let until = watching
+            .until
+            .as_deref()
+            .map(|until| format!(" (until {})", day(until)))
+            .unwrap_or_default();
+        line("watch", format!("on{whose}{until}: every check runs"));
     }
     // Only when the server says it, so an org that never shared sees what it always did.
     if let Some(store) = &usage.shared_store {
@@ -390,6 +514,16 @@ fn json_of(report: &Report) -> Value {
         if let Some(store) = &usage.shared_store {
             answer["shared_store"] = json!(store);
         }
+        // \[ADR 0210\] The same: left out when the server doesn't send them.
+        if let Some(people) = &usage.people {
+            answer["people"] = json!(people);
+        }
+        if let Some(savings) = &usage.savings {
+            answer["savings"] = json!(savings);
+        }
+        if let Some(watching) = &usage.watching {
+            answer["watching"] = json!(watching);
+        }
         answer
     });
     json!({
@@ -407,6 +541,92 @@ fn json_of(report: &Report) -> Value {
 fn utc(time: &str) -> String {
     match time.parse::<jiff::Timestamp>() {
         Ok(at) => at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        Err(_) => time.to_string(),
+    }
+}
+
+/// \[ADR 0210\] The people the plan counts: `4 of 5 people (active in the last 30 days)`, and
+/// where that leaves the org when it is past the plan's size.
+fn people_words(people: &People) -> String {
+    if people.public_only {
+        return "public repositories only, so no one counts".to_string();
+    }
+    let noun = |n: u64| if n == 1 { "person" } else { "people" };
+    let counted = match people.plan_people_max {
+        Some(most) => format!("{} of {most} {}", thousands(people.active), noun(most)),
+        None => format!("{} {}", thousands(people.active), noun(people.active)),
+    };
+    let window = people
+        .window_days
+        .map(|days| format!(" (active in the last {days} days)"))
+        .unwrap_or_default();
+    let fits = people
+        .required_plan
+        .as_deref()
+        .map(|plan| format!("; {} fits", capitalized(plan)))
+        .unwrap_or_default();
+    let standing = match (people.state.as_deref(), people.grace_max) {
+        (Some("grace"), Some(room)) => {
+            format!(": over the plan's size, within the room for {room}")
+        }
+        (Some("over"), Some(room)) => format!(": past the room for {room}{fits}"),
+        (Some("over"), None) => format!(": past the plan's size{fits}"),
+        _ => String::new(),
+    };
+    format!("{counted}{window}{standing}")
+}
+
+/// `team` as `Team`.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// \[ADR 0210\] What skips saved: `41 h 20 min this period; $14.88 of CI at $0.006/min`, with
+/// `how` after the period.
+fn saved_words(saved: &Saved, cents: Option<u64>, how: &str, savings: &Savings) -> String {
+    let mut words = format!("{} this period{how}", hours(saved.saved_ms));
+    if let (Some(cents), Some(price)) = (cents, savings.runner_price_microdollars)
+        && saved.ci_saved_ms > 0
+    {
+        let _ = write!(
+            words,
+            "; {} of CI at {}/min",
+            dollars(cents),
+            price_words(price)
+        );
+    }
+    words
+}
+
+/// Milliseconds as `41 h 20 min`, `12 min` or `40 s`.
+fn hours(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => format!("{} s", ms / 1000),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{} h", thousands(h)),
+        (h, m) => format!("{} h {m} min", thousands(h)),
+    }
+}
+
+/// Millionths of a dollar as `$0.006`: no more digits than it has, and at least two.
+fn price_words(microdollars: u64) -> String {
+    let whole = microdollars / 1_000_000;
+    let mut fraction = format!("{:06}", microdollars % 1_000_000);
+    while fraction.len() > 2 && fraction.ends_with('0') {
+        fraction.pop();
+    }
+    format!("${}.{fraction}", thousands(whole))
+}
+
+/// An RFC 3339 time as its day, `2026-12-28`; as given when it doesn't parse.
+fn day(time: &str) -> String {
+    match time.parse::<jiff::Timestamp>() {
+        Ok(at) => at.strftime("%Y-%m-%d").to_string(),
         Err(_) => time.to_string(),
     }
 }
