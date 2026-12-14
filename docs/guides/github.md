@@ -160,8 +160,7 @@ summary of each plan job shows the decision and why.
   hushrun refuses to plan or record.
 - **Pull requests from forks** never record: GitHub gives a fork's job no ID token. With no
   credential in GitHub Actions, hushrun asks as the repository's CI (ADR 0052), and hushrun's
-  hosted service answers for a public repository approved in its open-source program, from what
-  the repository's own CI recorded: a pull request that changes one package skips the others'
+  hosted service answers for any public repository, from what the repository's own CI recorded: a pull request that changes one package skips the others'
   checks. Anywhere else, a fork's checks run. The run's last line says which, and running it again
   runs what it ran. Most of the savings come from `main`, merge queues and maintainers' own
   branches.

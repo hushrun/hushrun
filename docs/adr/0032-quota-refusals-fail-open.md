@@ -1,7 +1,9 @@
 # 0032. Refusals for the org's plan fail open, and teams can read their volume
 
 - **Status:** accepted
-- **Amended by:** [0062](0062-no-stages.md)
+- **Amended by:** [0062](0062-no-stages.md); [0210](0210-watch-mode.md), whose pricing context replaces this one's:
+  hushrun cloud now prices by team size, with unlimited checks, and sends no 402. The handling
+  below stays, for servers that still limit what a plan records, and older ones.
 - **Date:** 2026-10-26
 - **Rules:** L-3, L-5, L-10, L-14 (new), C-12, C-14, C-19 (new); ADR 0011 item 6 (which writes
   count), ADR 0027 item 5 (the limit per token, which stays as it is)

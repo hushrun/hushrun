@@ -28,7 +28,7 @@ v1/policies/<sha256 hex>.yaml                                     [M18] hushrun.
 - `list_first(prefix, n)` returns the first `n` keys in ascending order.
 - `get(key)` and `delete(key)`, which GC uses only.
 - [ADR 0026 amendment 2] There are no configuration objects: the root versions, signed trust and inventories they held are gone with signed trust (T-8), and so are `put_config`, `create_config` and `get_config`.
-- Errors: `NotFound`, `AlreadyExists`, `Denied`, `Unavailable` (after retries), `Invalid`, and [ADR 0032] `Quota`, a write a server refuses for the org's plan (L-10).
+- Errors: `NotFound`, `AlreadyExists`, `Denied`, `Unavailable` (after retries), `Invalid`, and [ADR 0032] `Quota`, a write a server refuses for the org's plan (L-10), [ADR 0210] when a server limits what a plan records: hushrun cloud, which prices by team size, doesn't.
 
 **L-4 Retries.** Idempotent requests are retried up to 3 times, with exponential backoff and jitter, on timeouts, 429 and 5xx. The per-request timeout is 10 s. `plan` has a 60 s overall budget for its requests, not counting the waiting it does by design (upstream grace, `--wait-timeout`). `hushrun run` has 10 s for the requests before COMMAND (what waited in the outbox, the lookup, a plan's lookups and hints) and [ADR 0204] another 10 s from when COMMAND ends, for its record and what follows: what the requests before COMMAND took never shortens the record's budget (`Backend::command_ended`).
 
@@ -81,7 +81,7 @@ v1/policies/<sha256 hex>.yaml                                     [M18] hushrun.
 
 - **Writes count only with the protocol's answers:** 201 with the stored bytes' `sha256` for an object create, 204 for a delete. Any other 2xx, such as a proxy's page, is `Unavailable`: nothing is known to be written.
 - **Errors.** A non-2xx answer carries `{"error": {"code", "message"}}`. 400, 413 and 428 (`invalid`, `too_large`) are `Invalid`; 401 (`unauthenticated`) and 403 (`denied`) are `Denied`; 404 is `NotFound`, except from `GET {base}`, listings and batch-gets, whose endpoints always exist: there it means that no ledger answers at the URL, which is `Unavailable` (L-5); 412 is `AlreadyExists`; 429 and 5xx are retried (L-4), honoring `Retry-After` on 429 and 503 when the wait fits what is left of the budget (60 s at most without one), then `Unavailable`. A redirect to another origin is `Unavailable`, and names only the origin.
-- [ADR 0032] **The org's plan.** A server may limit what an org's plan records, as hushrun cloud limits its recorded checks per period: it answers a create it won't record for the plan with 402 and the code `quota_exceeded`, which is `Quota`, never retried:
+- [ADR 0032] **The org's plan.** A server may limit what an org's plan records, as hushrun cloud limited its recorded checks per period until [ADR 0210] it priced by team size, with no limit: it answers a create it won't record for the plan with 402 and the code `quota_exceeded`, which is `Quota`, never retried:
 
   ```json
   {"error": {"code": "quota_exceeded", "message": "<one line a person can act on>"},

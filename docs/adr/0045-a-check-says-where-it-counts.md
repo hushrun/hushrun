@@ -1,7 +1,8 @@
 # 0045. A check says where it counts
 
 - **Status:** accepted
-- **Amended by:** [0062](0062-no-stages.md)
+- **Amended by:** [0062](0062-no-stages.md); [0210](0210-watch-mode.md), after which hushrun cloud has no quota:
+  item 5's "costs no quota" holds only on a server that limits what a plan records.
 - **Date:** 2026-11-02
 - **Rules:** C-25 (new); C-5, C-8, C-9, C-10, C-14, C-15, C-22, C-23, E-6
 - **Amends:** [0044](0044-one-key-for-runs-that-differ.md), which named `counts_from` as a later

@@ -1657,11 +1657,21 @@ reason, with what lets them skip. A run whose verdict isn't the one of the resul
 it here says it may be flaky on its last line, and on GitHub in the step summary:
 `hushrun: test failed in 12s (exit 1); it passed on this exact code before, so it may be flaky`.
 
-When the org's plan has recorded all the checks it includes this period, the check still runs
-and exits as it would, and hushrun ends with `hushrun: test passed in 41s; not recorded: <the
-server's message>; upgrade: <where to upgrade>`. Skips and lookups are free, so earlier passes
-still skip; a check that wasn't recorded runs again next time. `hushrun repository usage` shows
-where the org stands, and this repository's share ([ADR 0032](../adr/0032-quota-refusals-fail-open.md)).
+hushrun's hosted service prices by team size: checks are unlimited, and nothing is refused for
+the plan. `hushrun repository usage` shows the plan and the people it counts, what skips saved
+this period, whether watch mode is on, and this repository's share
+([ADR 0210](../adr/0210-watch-mode.md)). A server of your own may still limit what a plan
+records: then, past the limit, the check still runs and exits as it would, and hushrun ends with
+`hushrun: test passed in 41s; not recorded: <the server's message>; upgrade: <where to
+upgrade>`. Skips and lookups are free, so earlier passes still skip; a check that wasn't recorded
+runs again next time ([ADR 0032](../adr/0032-quota-refusals-fail-open.md)).
+
+**Watch mode.** When an owner or admin turns on watch mode for the org or a repository, as a new
+paid team's first two weeks have it, every check runs, and a run that would have skipped says so:
+`hushrun: test running: would have skipped: this exact code passed in CI 3 min ago (saves 41s);
+watch mode is on for github.com/acme/shop`. Its result says `ranAnyway: "watch"`, and the
+dashboard shows the time skipping would have saved ([ADR 0210](../adr/0210-watch-mode.md),
+C-210).
 
 The rules, with the run key and the record each run leaves, are
 [spec §7.6](../spec/07-configuration.md#76-hushrun-run-with-a-command) (C-9 to C-14) and

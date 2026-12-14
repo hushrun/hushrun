@@ -1,6 +1,9 @@
 # 0052. Anonymous lookups for public repositories
 
 - **Status:** accepted, and built
+- **Amended by:** [0210](0210-watch-mode.md): hushrun cloud answers for every public repository on github.com whose CI
+  recorded with an ID token, with no application. The open-source program this ADR names
+  (items 1 and 2, and the limits) is gone; a repository it approved stays free while public.
 - **Date:** 2026-11-05, accepted the same day with each recommendation below
 - **Rules:** C-10, C-11, C-13, C-14; results-v0 §2 and §3 for the server; api-v1 §12.5
 - **Amends:** results-v0 §2 (a fourth caller, for one request), and
