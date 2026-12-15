@@ -809,6 +809,16 @@ fn runs(
             .unwrap_or_else(|| Err(anyhow::anyhow!("no answer for this check's key")));
         let recorded_by = latest.as_ref().ok().and_then(|l| l.recorded_by.clone());
         let ci_only = matches!(&latest, Ok(latest) if latest.ci_only);
+        // \[ADR 0210\] Watch mode: what would have been reused stands for the answer, and a pass
+        // of it is CI's to run again (C-210).
+        let watching = matches!(&latest, Ok(latest) if latest.watch);
+        let latest = latest.map(|latest| match latest.watch {
+            true => Latest {
+                result: latest.would_reuse.clone(),
+                ..latest
+            },
+            false => latest,
+        });
         let failed = matches!(
             &latest,
             Ok(Latest { result: Some(last), .. }) if last.result == Verdict::Fail
@@ -838,6 +848,11 @@ fn runs(
         // \[ADR 0175\] What this machine remembers of the check (C-175).
         let remembered = remembered(parts, &code.scope, repository.as_deref());
         let (why, state): (String, State) = match (latest.map(|latest| latest.result), &marked) {
+            // \[ADR 0210\] It passed, but watch mode runs every check in CI: a run here changes
+            // nothing there.
+            (Ok(Some(last)), _) if last.result == Verdict::Pass && takes(&last) && watching => {
+                (WATCHING.into(), State::Ci)
+            }
             (Ok(Some(last)), _) if last.result == Verdict::Pass && takes(&last) => {
                 // \[C-175\] A pass from elsewhere of code that failed here, and never passed here.
                 if here.is_none()
@@ -1297,6 +1312,9 @@ fn ci_takes(last: &RunResult, jobs: &[String]) -> bool {
 
 /// What a pass from another CI job is (C-10).
 const OTHER_JOB: &str = "it passed in another CI job, and a CI pass counts in its own job";
+
+/// \[ADR 0210\] Why a check that passed stays with CI while watch mode is on (C-210).
+const WATCHING: &str = "this exact code passed, but watch mode is on, so CI runs every check and a pass here wouldn't change that";
 
 /// Why a repository's checks stay with CI when it reuses only what CI recorded (C-12).
 const CI_REUSES_ONLY_CI: &str =

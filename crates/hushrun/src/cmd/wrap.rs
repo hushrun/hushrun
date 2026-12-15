@@ -424,10 +424,21 @@ fn skip_or_run(
                 Ok(latest) if latest.ci_only => "; skipped only on CI's passes",
                 _ => "",
             };
+            // \[ADR 0210\] Watch mode: what would have been reused is said as if it had been
+            // answered, and never skips (C-210).
+            let watching = match &latest {
+                Ok(latest) if latest.watch => Some(
+                    code.repository_here()
+                        .or_else(|| backend.org().map(|org| org.to_string()))
+                        .unwrap_or_else(|| "this repository".to_string()),
+                ),
+                _ => None,
+            };
             // \[ADR 0049\] When nothing counts here, the newest pass anywhere says why, and only
             // that: one that would count here is the server's to answer, so it never skips. A
             // server from before the query answered that already.
             let latest = latest.map(|latest| match latest.result {
+                _ if latest.watch => latest.would_reuse,
                 None if latest.for_job => backend
                     .latest(&code.key)
                     .ok()
@@ -460,6 +471,22 @@ fn skip_or_run(
                     let why = read_anyway.map(|no| no.why).unwrap_or_default();
                     say.line(format_args!("{check} running: {why}"));
                     anyway = Some(RanAnyway::Reports);
+                    decided = Some(last);
+                }
+                // \[ADR 0210\] It would skip, but watch mode is on: it runs, and says so.
+                Ok(Some(last)) if last.result == Verdict::Pass && watching.is_some() => {
+                    let place = if last.provider == Provider::Local {
+                        ""
+                    } else {
+                        " in CI"
+                    };
+                    let when = ago(now(global).millis_since(last.finished_at()));
+                    say.line(format_args!(
+                        "{check} running: would have skipped: this exact code passed{place} {when} (saves {}); watch mode is on for {}",
+                        took(last.duration_ms),
+                        watching.as_deref().unwrap_or_default(),
+                    ));
+                    anyway = Some(RanAnyway::Watch);
                     decided = Some(last);
                 }
                 Ok(Some(last)) if last.result == Verdict::Pass => {

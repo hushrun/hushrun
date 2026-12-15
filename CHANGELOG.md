@@ -6,6 +6,40 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Contract
+
+- **`repository usage --format json` gains `people`, `savings` and `watching`**
+  ([ADR 0210](docs/adr/0210-watch-mode.md), C-19): from a server that prices by team size, the
+  people the plan counts (without the server's list of who), what skips saved this period and
+  what watch mode says they would have, and whether watch mode is on. Each is left out when the
+  server doesn't send it; the schema stays `hushrun.repository.usage/v1`.
+- **A record's `ranAnyway` can say `watch`** (C-210): the check ran because watch mode is on,
+  though a pass would have skipped it.
+
+### Added
+
+- **Watch mode** ([ADR 0210](docs/adr/0210-watch-mode.md), C-210): while hushrun's server says
+  watch mode is on for a repository, every check runs, and a run that would have skipped says so:
+  `unit running: would have skipped: this exact code passed in CI 3 min ago (saves 1m 12s); watch
+  mode is on for github.com/acme/shop`. Before, it said `no pass yet for this exact code`.
+- **`repository usage` says what a plan priced by team size counts**: `plan Small · 4 of 5 people
+  (active in the last 30 days)`, `saved 41 h 20 min this period; $14.88 of CI at $0.006/min`, and
+  `watch on (until 2026-12-28): every check runs`. It asks about this repository, so watch mode is
+  this repository's.
+- **A lookup from a laptop names its repository** (`repository=`, C-210), so a repository in
+  watch mode on its own is heard from the first run.
+- **`hushrun ready` leaves a passed check to CI while watch mode is on** (C-210): CI runs every
+  check then, so a run here wouldn't change what it runs, and `ready` says so.
+
+### Changed
+
+- **No pass of this machine's own skips while watch mode is on** (C-171, C-210): an older hushrun
+  skipped the same code for up to 10 minutes on a pass it recorded while watched. The pass skips
+  again once a lookup says watch mode is off.
+- **`repository usage` writes its `limit` line only when the server sends a limit.** A plan
+  priced by team size has none, and `limit none` said nothing. A server that sends one, and its
+  402 refusals (ADR 0032), are handled as before.
+
 ## [0.26.0] - 2026-12-08
 
 ### Added

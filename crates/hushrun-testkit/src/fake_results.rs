@@ -62,6 +62,8 @@ struct State {
     free: Option<Value>,
     /// The repositories whose CI reuses only CI's results.
     ci_only: Vec<String>,
+    /// \[ADR 0210\] What is in watch mode: a repository, or `None` for the whole org.
+    watch: Vec<Option<String>>,
     /// Who a lookup says recorded a result, as a server does; `None` leaves it out.
     recorded_by: Option<String>,
     /// It answers a lookup as a server from before `?job=` does: the newest for the key.
@@ -323,6 +325,18 @@ impl FakeResults {
             .map(|(repository, checks)| json!({"repository": repository, "checks": checks}))
             .collect();
         self.state().free = Some(Value::Array(free));
+    }
+
+    /// \[ADR 0210\] Watch mode is on from now on for `repository`, or with `None` for the whole
+    /// org, as hushrun cloud says it (results-v0 §3): a lookup answers no result, and what would
+    /// have been reused.
+    pub fn set_watch(&self, repository: Option<&str>) {
+        self.state().watch.push(repository.map(str::to_string));
+    }
+
+    /// \[ADR 0210\] Watch mode is off from now on, everywhere.
+    pub fn stop_watching(&self) {
+        self.state().watch.clear();
     }
 
     /// The repository's CI reuses only CI's results from now on, as a lookup `as=ci` finds out
@@ -776,7 +790,11 @@ fn handle(state: &Mutex<State>, request: Request) -> Reply {
                 answer
             })
             .collect();
+        let watched = results.iter().any(|answer| answer["watch"] == true);
         let mut answer = json!({"results": results});
+        if watched {
+            answer["watch"] = json!(true);
+        }
         if let Some(fields) = marks.as_object() {
             for (mark, value) in fields {
                 answer[mark] = value.clone();
@@ -934,6 +952,27 @@ fn newest(state: &State, key: &str, request: &Request, anonymous: bool) -> Value
         .cloned();
     if anonymous && let Some(fields) = newest.as_mut().and_then(Value::as_object_mut) {
         fields.remove("invokedBy");
+    }
+    // \[ADR 0210\] Watch mode: of the org, the repository the lookup names, or the result's.
+    let watched = state.watch.iter().any(|watch| match watch {
+        None => true,
+        Some(watched) => [
+            query("repository"),
+            newest.as_ref().and_then(|r| r["repository"].as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|repository| repository.eq_ignore_ascii_case(watched)),
+    });
+    if watched {
+        let mut answer = json!({"result": null, "watch": true});
+        if let Some(would) = newest {
+            answer["wouldReuse"] = would;
+        }
+        if job.is_some() {
+            answer["forJob"] = json!(true);
+        }
+        return answer;
     }
     let found = newest.is_some();
     let mut answer = json!({"result": newest});

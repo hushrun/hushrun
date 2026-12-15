@@ -105,11 +105,14 @@ impl Asking {
             (_, query) => query,
         };
         // B-31: a person's or an agent's token in CI says so, and names its repository,
-        // so the answer's `Hushrun-Build` is CI's and not the token's.
+        // so the answer's `Hushrun-Build` is CI's and not the token's. \[ADR 0210\] Outside CI, a
+        // lookup names the repository too, so the server says whether it is in watch mode
+        // (C-210).
         let says_ci = server.says_ci();
         let query = match (server.ci_repository.borrow().as_deref(), query) {
             (Some(repository), query)
-                if says_ci && !query.as_deref().is_some_and(|q| q.contains("repository=")) =>
+                if (says_ci || !server.in_ci)
+                    && !query.as_deref().is_some_and(|q| q.contains("repository=")) =>
             {
                 let named = format!("repository={}", query_value(repository));
                 Some(match query {
@@ -200,6 +203,7 @@ fn read_newest(
                         ci_only: false,
                         recorded_by: Some("this machine".into()),
                         for_job,
+                        ..Latest::default()
                     });
                 }
                 None => return Err(plain(LedgerError::Unavailable(why))),
@@ -218,6 +222,7 @@ fn read_newest(
             ci_only: false,
             recorded_by: Some("this machine".into()),
             for_job,
+            ..Latest::default()
         });
     }
     if status != 200 {
@@ -238,13 +243,27 @@ fn read_newest(
         /// \[ADR 0194\] How long the repository's checks take, as the server says (C-12).
         #[serde(default, rename = "checkTimes")]
         check_times: Option<serde_json::Value>,
+        /// \[ADR 0210\] Watch mode is on for the repository: no result is reused (C-210).
+        #[serde(default)]
+        watch: bool,
+        /// \[ADR 0210\] What would have been reused, in watch mode.
+        #[serde(default, rename = "wouldReuse")]
+        would_reuse: Option<serde_json::Value>,
     }
     let newest: Newest = serde_json::from_slice(&body)
         .map_err(|e| anyhow!("{}: the answer isn't a result: {e}", server.base))?;
-    let result = newest
-        .result
-        .and_then(|value| serde_json::from_value::<RunResult>(value).ok())
-        .filter(|result| result.schema == RESULT_SCHEMA && result.result != Verdict::Skip);
+    let reads = |value: Option<serde_json::Value>| {
+        value
+            .and_then(|value| serde_json::from_value::<RunResult>(value).ok())
+            .filter(|result| result.schema == RESULT_SCHEMA && result.result != Verdict::Skip)
+    };
+    let result = reads(newest.result);
+    // \[ADR 0210\] In watch mode nothing is reused, whatever the answer holds (C-210).
+    let (result, would_reuse) = if newest.watch {
+        (None, reads(newest.would_reuse).or(result))
+    } else {
+        (result, None)
+    };
     // \[ADR 0171\] Whatever asked, the answer is news of this machine's own pass of the
     // key, if it has one: checked again, or contested (C-171). Never in CI.
     if !server.in_ci
@@ -253,9 +272,26 @@ fn read_newest(
         let said = crate::passes::Said {
             newest: result.as_ref().map(|result| result.result),
             ci_only: newest.ci_only,
+            watch: newest.watch,
         };
         if let Err(err) = crate::passes::observed(&dir, key, &server.base, said, asked_at) {
             tracing::debug!("this machine's own pass wasn't updated: {err}");
+        }
+        // \[ADR 0210\] Whether watch mode is on, for the repository the lookup named, else the
+        // one of what would have been reused (C-210).
+        let repository = server
+            .ci_repository
+            .borrow()
+            .clone()
+            .or_else(|| would_reuse.as_ref().and_then(|w| w.repository.clone()));
+        if let Err(err) = crate::passes::heard(
+            &dir,
+            &server.base,
+            repository.as_deref(),
+            newest.watch,
+            asked_at,
+        ) {
+            tracing::debug!("what the server said of watch mode wasn't kept: {err}");
         }
     }
     // \[ADR 0194\] How long the check took where the result came from, and how long the
@@ -293,6 +329,8 @@ fn read_newest(
         ci_only: newest.ci_only,
         recorded_by: newest.recorded_by,
         for_job: newest.for_job,
+        watch: newest.watch,
+        would_reuse,
     })
 }
 
@@ -330,8 +368,8 @@ pub const MOST_LOOKUP_KEYS: usize = 100;
 const MOST_LOOKUP_ANSWER: usize = 8 << 20;
 
 /// \[ADR 0183\] Each key's answer in a `POST {base}/v0/lookup`'s `answer`, in the shape `GET
-/// {base}/v0/results/{key}` answers it: the item without its `key`, with the answer's `ciOnly`
-/// and `forJob`, which hold for every key. `None` when it doesn't read, or doesn't answer `keys`
+/// {base}/v0/results/{key}` answers it: the item without its `key`, with the answer's `ciOnly`,
+/// `forJob` and \[ADR 0210\] `watch`, which hold for every key. `None` when it doesn't read, or doesn't answer `keys`
 /// once each, in order.
 fn each_answer(keys: &[Digest], answer: &[u8]) -> Option<Vec<Vec<u8>>> {
     #[derive(Deserialize)]
@@ -341,6 +379,9 @@ fn each_answer(keys: &[Digest], answer: &[u8]) -> Option<Vec<Vec<u8>>> {
         ci_only: bool,
         #[serde(default, rename = "forJob")]
         for_job: bool,
+        /// \[ADR 0210\] Watch mode is on, for every key.
+        #[serde(default)]
+        watch: bool,
     }
     let many: Many = serde_json::from_slice(answer).ok()?;
     if many.results.len() != keys.len() {
@@ -355,6 +396,9 @@ fn each_answer(keys: &[Digest], answer: &[u8]) -> Option<Vec<Vec<u8>>> {
             }
             if many.for_job {
                 item.insert("forJob".into(), json!(true));
+            }
+            if many.watch {
+                item.insert("watch".into(), json!(true));
             }
             serde_json::to_vec(&item).ok()
         })
@@ -375,6 +419,12 @@ pub struct Latest {
     /// \[ADR 0049\] The answer is for the job asked (`"forJob": true`): a server from before the
     /// query answers the newest for the key instead.
     pub for_job: bool,
+    /// \[ADR 0210\] Watch mode is on for the repository (`"watch": true`): `result` is none,
+    /// whatever the server sent, and every check runs (C-210).
+    pub watch: bool,
+    /// \[ADR 0210\] In watch mode, the newest pass or fail that would have been reused
+    /// (`wouldReuse`), as `result` would be.
+    pub would_reuse: Option<RunResult>,
 }
 
 /// The schema of a stored result.
@@ -714,6 +764,8 @@ pub enum RanAnyway {
     Rule,
     /// `--force`.
     Force,
+    /// \[ADR 0210\] Watch mode is on for the repository (C-210).
+    Watch,
     /// \[ADR 0044\] It runs inside another run, in a job with several variants.
     InsideRun,
     /// hushrun can't read the job.
@@ -729,6 +781,7 @@ impl RanAnyway {
             RanAnyway::Reports => "reports",
             RanAnyway::Rule => "rule",
             RanAnyway::Force => "force",
+            RanAnyway::Watch => "watch",
             RanAnyway::InsideRun => "inside-run",
             RanAnyway::CantTell => "cant-tell",
         }
@@ -1606,15 +1659,20 @@ impl Backend {
     /// (C-12). A directory meters nothing; a server without the request answers 404 or 405. A
     /// server that can't be reached, refuses the credential or answers anything else is an
     /// error, in its own words.
-    pub fn usage(&self) -> anyhow::Result<Usage> {
+    pub fn usage(&self, repository: Option<&str>) -> anyhow::Result<Usage> {
         let server = match &self.store {
             Store::File(..) => return Ok(Usage::Directory),
             Store::Server(server) => server,
         };
-        let (status, body) = server
-            .ledger
-            .json_request("GET", "v0/usage", None)
-            .map_err(plain)?;
+        // \[ADR 0210\] The repository whose watch mode the answer says (C-19).
+        let (status, body) = match repository {
+            Some(repository) => server.ledger.json_get_query(
+                "v0/usage",
+                &format!("repository={}", query_value(repository)),
+            ),
+            None => server.ledger.json_request("GET", "v0/usage", None),
+        }
+        .map_err(plain)?;
         match status {
             200 => serde_json::from_slice(&body)
                 .map(Usage::Reported)
@@ -1894,6 +1952,7 @@ impl Backend {
                         ci_only: false,
                         recorded_by: None,
                         for_job,
+                        ..Latest::default()
                     });
                 }
                 Ok(Ok(result)) => tracing::debug!(
