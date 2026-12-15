@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-15
+
 ### Contract
 
 - **`repository usage --format json` gains `people`, `savings` and `watching`**
