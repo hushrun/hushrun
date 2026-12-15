@@ -1645,8 +1645,9 @@ pub enum RepositoryCommand {
         #[command(flatten)]
         target: TokenBackendArgs,
     },
-    /// Show the org's plan and this period's recorded checks, against what the plan includes and
-    /// its limit, with this repository's share.
+    /// Show the org's plan and this period's recorded checks, with this repository's share: on a
+    /// plan priced by team size, the people it counts, what skips saved and whether watch mode is
+    /// on; on an older server, what the plan includes and its limit.
     ///
     /// It asks the server `hushrun run` records results to here, as `hushrun whoami` shows it,
     /// with the same credential. Results kept on this machine are metered nowhere.
