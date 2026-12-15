@@ -66,13 +66,14 @@ people the plan counts, what skips saved, or watch mode.
 6. **402 stays.** ADR 0032's handling of a refusal for the org's plan is kept, for servers that
    still send it, and older ones.
 
+7. **A laptop's lookup names its repository** (`repository=`, C-210), as CI's do, so the server
+   can say whether that repository is watched on its own, before any result of the key exists.
+
 ## Consequences
 
-- An org's watch mode is heard from the first lookup. A repository's own is heard from a lookup
-  that names it (CI's, a scoped agent's) or that finds a result of it. On a laptop, whose lookups
-  name no repository, a repository watched on its own is heard once a result of the key exists: a
-  check this machine passes for the first time under it may skip once on its own pass, until the
-  refresh that skip leaves (C-172) asks, hears it, and contests the pass.
+- An org's watch mode is heard from the first lookup, and a repository's own from the first
+  lookup that names it: CI's, a scoped agent's, and now a laptop's. A server from before watch
+  mode ignores the name.
 - A record says why it ran: the server counts what watch mode would have saved from it, and from
   its own look at the newest pass for an older CLI.
 - One more small file a server in the cache directory. A flush's prune leaves it.

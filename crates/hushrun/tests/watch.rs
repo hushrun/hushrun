@@ -226,3 +226,29 @@ fn ready_leaves_a_passed_check_to_ci_while_watching() {
         "{watched}"
     );
 }
+
+// covers: C-210
+#[test]
+fn a_laptops_lookup_names_its_repository_so_a_repositorys_own_watch_mode_is_heard() {
+    let fake = FakeResults::start();
+    let r = Repo::new(&fake);
+    // Watch mode for this repository alone, and this machine never ran the check.
+    fake.set_watch(Some(REPOSITORY));
+    let first = r.unit(&[]);
+    assert!(first.contains("unit passed"), "{first}");
+    let named = fake.raw_requests().into_iter().any(|request| {
+        request.path.contains("/v0/results/")
+            && request
+                .query
+                .iter()
+                .any(|(name, value)| name == "repository" && value == REPOSITORY)
+    });
+    assert!(named, "the lookup named no repository");
+    // So its own pass doesn't skip the same code: the run asks, and runs.
+    let again = r.unit(&[]);
+    assert!(
+        !again.contains("skipped on this machine's own pass")
+            && again.contains("would have skipped"),
+        "{again}"
+    );
+}

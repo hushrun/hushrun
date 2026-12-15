@@ -105,11 +105,14 @@ impl Asking {
             (_, query) => query,
         };
         // B-31: a person's or an agent's token in CI says so, and names its repository,
-        // so the answer's `Hushrun-Build` is CI's and not the token's.
+        // so the answer's `Hushrun-Build` is CI's and not the token's. \[ADR 0210\] Outside CI, a
+        // lookup names the repository too, so the server says whether it is in watch mode
+        // (C-210).
         let says_ci = server.says_ci();
         let query = match (server.ci_repository.borrow().as_deref(), query) {
             (Some(repository), query)
-                if says_ci && !query.as_deref().is_some_and(|q| q.contains("repository=")) =>
+                if (says_ci || !server.in_ci)
+                    && !query.as_deref().is_some_and(|q| q.contains("repository=")) =>
             {
                 let named = format!("repository={}", query_value(repository));
                 Some(match query {
