@@ -25,7 +25,7 @@
           "exitCode": {"type": ["integer", "null"]},
           "attempts": {"type": "integer", "minimum": 0},
           "durationMs": {"type": "integer", "minimum": 0},
-          "event": {"description": "The key of the event recorded for it; null when it was skipped, and [ADR 0032] when the server refused the event for the org's plan (L-5): then `detail` ends with `; not recorded`, and `custody` and `environment` are null too.", "type": ["string", "null"], "pattern": "^v1/events/"},
+          "event": {"description": "The key of the event recorded for it; null when it was skipped, and [ADR 0032] when a server that limits checks refused the event for the org's plan (L-5; hushrun cloud refuses none): then `detail` ends with `; not recorded`, and `custody` and `environment` are null too.", "type": ["string", "null"], "pattern": "^v1/events/"},
           "custody": {"enum": ["local", "isolated", "sandbox", "ci", null], "description": "[M8] The custody the recorded event claims; null when nothing was recorded."},
           "environment": {"type": ["object", "null"], "description": "[M8] The recorded environment (E-7): image, platform, network, runner."}
         }
