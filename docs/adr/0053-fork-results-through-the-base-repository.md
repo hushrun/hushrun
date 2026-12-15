@@ -1,6 +1,8 @@
 # 0053. Fork results through the base repository
 
 - **Status:** proposed, a design only
+- **Amended by:** [0210](0210-watch-mode.md): hushrun cloud has no quota now, so item 3's questions of whose plan a
+  fork's results count against have no answer to give there; every public repository is free.
 - **Date:** 2026-11-05
 - **Rules:** C-9, C-10, C-12, C-17; RFC 0002 §3.2's same-tree rule (T-13); results-v0 §2 and §3
 - **Would amend, once accepted:** results-v0 §3 (`POST` of a fork's result), and C-10 (when one

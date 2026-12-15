@@ -240,9 +240,10 @@ nothing. The plan job's log shows the decision and why.
   a new key, replace `HUSHRUN_TOKEN` and `HUSHRUN_MACHINE_KEY_FILE`, and revoke the old token with
   `hushrun token revoke`. Events signed with the old key keep counting, when timestamped.
 - **Old events**: `hushrun repository gc --older-than 180d --dry-run`, as an org admin.
-- **The org's plan is used up**: new check events aren't recorded; `run` and `attest` say so
-  once, with where to upgrade, record everything else, and exit as they would, so deploys go on.
-  `hushrun repository usage` shows where the org stands (ADR 0032).
+- **The org's plan is used up**, on a server that limits checks (hushrun cloud doesn't): new check
+  events aren't recorded; `run` and `attest` say so once, with where to upgrade, record everything
+  else, and exit as they would, so deploys go on. `hushrun repository usage` shows where the org
+  stands (ADR 0032).
 - **Reports**: nothing reads `.gitlab-ci.yml` at run time, so a job whose `artifacts:reports`, or
   artifacts of reports, need what its checks write says so in its variables,
   `HUSHRUN_REPORTS_READ: "true"`: every check of that job then runs on a pass, so the reports are
