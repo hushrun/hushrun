@@ -22,6 +22,9 @@ use hushrun_core::time::Time;
 
 use super::cache::{Cache, Keep};
 
+/// Linux's and macOS's "Text file busy".
+const ETXTBSY: i32 = 26;
+
 /// Requests left under which hushrun stops asking, so that the person's own `gh` and other tools
 /// still have some.
 pub const RESERVE: i64 = 50;
@@ -208,21 +211,35 @@ impl Gh {
 
     /// One `gh api` GET, read whole.
     fn ask(&self, path: &str) -> Result<Answer, GhError> {
-        let output = Command::new(&self.program)
-            .args(["api", "--hostname", "github.com", "--include", "-X", "GET"])
-            .arg(path)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => GhError::NotInstalled,
-                _ => GhError::Failed {
-                    path: path.into(),
-                    why: format!("couldn't start gh: {e}"),
-                },
-            })?;
+        let start = || {
+            Command::new(&self.program)
+                .args(["api", "--hostname", "github.com", "--include", "-X", "GET"])
+                .arg(path)
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .output()
+        };
+        // "Text file busy": a program just written, whose file another thread's child still
+        // holds open for a moment, as a fake gh in tests; started again, it runs.
+        let mut output = start();
+        for _ in 0..5 {
+            match &output {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    output = start();
+                }
+                _ => break,
+            }
+        }
+        let output = output.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => GhError::NotInstalled,
+            _ => GhError::Failed {
+                path: path.into(),
+                why: format!("couldn't start gh: {e}"),
+            },
+        })?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let Some(answer) = parse(&stdout) else {
