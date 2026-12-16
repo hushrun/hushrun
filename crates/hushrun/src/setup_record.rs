@@ -654,6 +654,14 @@ mod tests {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&work).unwrap();
+        // A repository of its own, as a session's checkout is: else the script looks for one
+        // under /home/user, and on a machine that has one (a cloud session's) it goes there.
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(init.success());
         if lockfile {
             std::fs::write(work.join("package-lock.json"), "{}").unwrap();
         }
