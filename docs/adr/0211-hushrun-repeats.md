@@ -129,10 +129,10 @@ for private ones, larger runners and self-hosted machines.
      example from a real public repository and a test; an agent it doesn't know isn't detected,
      which keeps the estimate low. **The assumption, written in the output in words:** a version an
      agent wrote had each of its counted checks run once before the push, taking the same time as
-     in CI. One run, at CI's speed: both low, so a reader can only argue it up. Two figures: over
-     the agent-written versions (shown first), and over every pushed version (if people run the
-     checks before pushing too). It is reported in hours, never in dollars: a laptop's or a
-     sandbox's time isn't runner money.
+     in CI (the shortest of its executions on that tree). One run, at CI's speed: both low, so a
+     reader can only argue it up. Two figures: over the agent-written versions (shown first), and
+     over every pushed version (if people run the checks before pushing too). It is reported in
+     hours, never in dollars: a laptop's or a sandbox's time isn't runner money.
    - **Total:** the measured repeats plus the estimate, a range from the first figure to the
      second. Flaky reruns and scheduled and manual repeats stay apart, outside it.
 
