@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hushrun/hushrun/spec/schemas/hushrun-repeats.v1.schema.json",
+  "title": "hushrun-repeats/v1",
+  "description": "Output of `hushrun repeats --format json` (spec C-211, ADR 0211): from a GitHub repository's own CI history over `days`, per check, the steps that ran a check again on files that had already passed it (`measured`), apart from an estimate of the same checks run while the code was written (`estimated`), and their `total`. Times are in milliseconds. A field that is null has no data; it is never 0 for unknown. Fields are only ever added.",
+  "type": "object",
+  "required": ["schema", "repository", "days", "from", "until", "private", "hushrun", "read", "scopesFrom", "mappings", "measured", "estimated", "total", "assumptions", "rarelyRepeats"],
+  "additionalProperties": false,
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "ms": {"description": "Milliseconds.", "type": "integer", "minimum": 0},
+    "runnerClass": {
+      "description": "The runner a job ran on, from its labels: `larger` is a GitHub-hosted runner whose label names none of the standard images.",
+      "enum": ["linux", "windows", "macos", "larger", "self-hosted", "unknown"]
+    },
+    "cost": {
+      "description": "Minutes and money for one set of steps.",
+      "type": "object",
+      "required": ["steps", "ms", "billedEquivalentMinutes", "selfHostedMs", "dollars", "dollarsIfPrivate", "byRunner"],
+      "additionalProperties": false,
+      "properties": {
+        "steps": {"$ref": "#/$defs/count"},
+        "ms": {"description": "Runner time: the steps' own (`completed_at` − `started_at`), never their jobs'.", "$ref": "#/$defs/ms"},
+        "billedEquivalentMinutes": {"description": "Runner minutes times each runner class's multiplier from the price table; self-hosted minutes left out (`selfHostedMs`).", "type": "number", "minimum": 0},
+        "selfHostedMs": {"description": "Self-hosted runner time: minutes only, price unknown.", "$ref": "#/$defs/ms"},
+        "dollars": {"description": "At list price, for a private repository; null for a public one or one of unknown visibility, and when no minute has a known price.", "type": ["number", "null"], "minimum": 0},
+        "dollarsIfPrivate": {"description": "At list price if this were private: for a public repository or one of unknown visibility, since standard GitHub-hosted runners are free for public repositories; null for a private one, and when no minute has a known price.", "type": ["number", "null"], "minimum": 0},
+        "byRunner": {
+          "description": "Runner time by class, each a pair [class, ms].",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [{"$ref": "#/$defs/runnerClass"}, {"$ref": "#/$defs/ms"}],
+            "items": false,
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    "checkCost": {
+      "type": "object",
+      "required": ["check", "cost"],
+      "additionalProperties": false,
+      "properties": {
+        "check": {"description": "The check's name.", "type": "string", "minLength": 1},
+        "cost": {"$ref": "#/$defs/cost"}
+      }
+    },
+    "notCounted": {
+      "type": "object",
+      "required": ["why", "steps", "ms"],
+      "additionalProperties": false,
+      "properties": {
+        "why": {"description": "`not recognized`, `deploys`, `not matched`, `not a repository workflow`, `unreadable` or `setup`.", "type": "string", "minLength": 1},
+        "steps": {"$ref": "#/$defs/count"},
+        "ms": {"$ref": "#/$defs/ms"}
+      }
+    },
+    "mappingRow": {
+      "description": "One row of the mapping table: a workflow's job, over all its runs, and one of its steps, or the whole job when `step` is null.",
+      "type": "object",
+      "required": ["workflow", "job", "step", "check", "scope", "counted", "why", "executions"],
+      "additionalProperties": false,
+      "properties": {
+        "workflow": {"description": "The workflow file, such as `.github/workflows/ci.yml`.", "type": "string"},
+        "job": {"description": "GitHub's name for the job.", "type": "string"},
+        "step": {"description": "The step's name; null for a row about the whole job.", "type": ["string", "null"]},
+        "check": {"description": "The check it runs, when it is one.", "type": ["string", "null"]},
+        "scope": {"description": "The check's scope, when it is one.", "type": ["string", "null"]},
+        "counted": {"type": "boolean"},
+        "why": {"description": "Why not, when not counted: `not recognized: ./ci/e2e.sh`, `deploys`, `not matched`, …", "type": ["string", "null"]},
+        "executions": {"description": "How many executions it covers.", "$ref": "#/$defs/count"}
+      }
+    }
+  },
+  "properties": {
+    "schema": {"const": "hushrun-repeats/v1"},
+    "repository": {"description": "OWNER/NAME on github.com.", "type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$"},
+    "days": {"description": "--days: the window's length.", "type": "integer", "minimum": 1, "maximum": 90},
+    "from": {"description": "The window's start, RFC 3339.", "type": "string", "minLength": 1},
+    "until": {"description": "The window's end, RFC 3339.", "type": "string", "minLength": 1},
+    "private": {"description": "Whether the repository is private; null when `gh` didn't say.", "type": ["boolean", "null"]},
+    "hushrun": {"description": "The version of hushrun that answered.", "type": "string", "minLength": 1},
+    "read": {
+      "description": "What was read, and what couldn't be.",
+      "type": "object",
+      "required": ["runs", "jobs", "steps", "runsUnreadable", "runsNotReadRateLimit", "rateLimitResets", "runsInProgress", "runsNotRepositoryWorkflows", "cached", "asked"],
+      "additionalProperties": false,
+      "properties": {
+        "runs": {"$ref": "#/$defs/count"},
+        "jobs": {"$ref": "#/$defs/count"},
+        "steps": {"$ref": "#/$defs/count"},
+        "runsUnreadable": {"description": "Runs whose jobs couldn't be read (deleted, 404, not in the cache with --offline).", "$ref": "#/$defs/count"},
+        "runsNotReadRateLimit": {"description": "Runs not read because GitHub's rate limit ran low.", "$ref": "#/$defs/count"},
+        "rateLimitResets": {"description": "When the rate limit resets, RFC 3339, when it ran low.", "type": ["string", "null"]},
+        "runsInProgress": {"description": "Runs not completed: not counted, not cached.", "$ref": "#/$defs/count"},
+        "runsNotRepositoryWorkflows": {"description": "Runs of workflows that aren't files of the repository (Dependabot, CodeQL's default setup).", "$ref": "#/$defs/count"},
+        "cached": {"description": "Answers taken from the cache.", "$ref": "#/$defs/count"},
+        "asked": {"description": "Answers asked of GitHub.", "$ref": "#/$defs/count"}
+      }
+    },
+    "scopesFrom": {"description": "Where the scopes came from: `hushrun.yaml at HEAD`, `init's proposal at HEAD`, or `whole tree minus documentation`.", "type": "string", "minLength": 1},
+    "mappings": {"description": "How CI's jobs and steps map to checks, counted or not, and why.", "type": "array", "items": {"$ref": "#/$defs/mappingRow"}},
+    "measured": {
+      "description": "The measured half: CI repeats, from GitHub's data only.",
+      "type": "object",
+      "required": ["repeats", "byCheck", "flakyReruns", "scheduledAndManual", "countedMs", "notCounted", "timeToGreen", "prices"],
+      "additionalProperties": false,
+      "properties": {
+        "repeats": {"description": "Steps that ran a check again on files that had already passed it, and passed: each started after an execution with the same identity (workflow, job, matrix values, check, scope key) had completed with success. Runs of `schedule` and `workflow_dispatch` are left out, in `scheduledAndManual`.", "$ref": "#/$defs/cost"},
+        "byCheck": {"description": "`repeats` by check.", "type": "array", "items": {"$ref": "#/$defs/checkCost"}},
+        "flakyReruns": {"description": "Repeats that failed, apart from `repeats`.", "$ref": "#/$defs/cost"},
+        "scheduledAndManual": {"description": "Repeats in `schedule` and `workflow_dispatch` runs, failed or not, apart from both.", "$ref": "#/$defs/cost"},
+        "countedMs": {"description": "Every counted step's time, repeat or not: the share of repeats is `repeats.ms / countedMs`.", "$ref": "#/$defs/ms"},
+        "notCounted": {"description": "Steps not counted, by reason, with their time.", "type": "array", "items": {"$ref": "#/$defs/notCounted"}},
+        "timeToGreen": {
+          "description": "Pull requests' wait for CI, over `pull_request` runs that completed with success; null without such runs.",
+          "type": ["object", "null"],
+          "required": ["runs", "medianMs", "medianWithoutRepeatsMs"],
+          "additionalProperties": false,
+          "properties": {
+            "runs": {"$ref": "#/$defs/count"},
+            "medianMs": {"description": "From the run's creation to its last job's end.", "$ref": "#/$defs/ms"},
+            "medianWithoutRepeatsMs": {"description": "The same with each job's end moved earlier by its repeat steps' time: the saving is a lower bound.", "$ref": "#/$defs/ms"}
+          }
+        },
+        "prices": {"description": "Where the prices came from, and the day they were read.", "type": "string"}
+      }
+    },
+    "estimated": {
+      "description": "The estimated half: the same checks run while the code was written, which GitHub can't see. Never measured; in time, never dollars.",
+      "type": "object",
+      "required": ["pushedVersions", "agentVersions", "byAgent", "agentMs", "everyVersionMs"],
+      "additionalProperties": false,
+      "properties": {
+        "pushedVersions": {"description": "Distinct trees that reached CI through `push` or `pull_request`.", "$ref": "#/$defs/count"},
+        "agentVersions": {"description": "Of them, those with evidence that a coding agent wrote them.", "$ref": "#/$defs/count"},
+        "byAgent": {
+          "description": "Versions with evidence, by agent, each a pair [agent, versions].",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [{"type": "string", "minLength": 1}, {"$ref": "#/$defs/count"}],
+            "items": false,
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "agentMs": {"description": "Each counted check's CI step time once, over the agent-written versions: the figure shown first.", "$ref": "#/$defs/ms"},
+        "everyVersionMs": {"description": "The same over every pushed version: the upper figure.", "$ref": "#/$defs/ms"}
+      }
+    },
+    "total": {
+      "description": "`measured.repeats.ms` plus the estimate: low with `agentMs`, high with `everyVersionMs`.",
+      "type": "object",
+      "required": ["lowMs", "highMs"],
+      "additionalProperties": false,
+      "properties": {
+        "lowMs": {"$ref": "#/$defs/ms"},
+        "highMs": {"$ref": "#/$defs/ms"}
+      }
+    },
+    "assumptions": {"description": "Every assumption the numbers rest on, in words.", "type": "array", "items": {"type": "string", "minLength": 1}},
+    "rarelyRepeats": {"description": "Measured repeats came to less than --min-hours: CI rarely repeats work here.", "type": "boolean"}
+  }
+}
