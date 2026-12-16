@@ -1,5 +1,5 @@
 //! The data `hushrun repeats` passes between its parts, and its answer, [`Report`], which is also
-//! the JSON it prints (`hushrun-repeats/v1`, `docs/schemas/hushrun-repeats-v1.schema.json`).
+//! the JSON it prints (`hushrun-repeats/v1`, `docs/schemas/hushrun-repeats.v1.schema.json`).
 //!
 //! GitHub's records keep GitHub's field names, so a cached answer deserializes as it is. Times
 //! stay text as GitHub wrote them; [`at`] reads one.

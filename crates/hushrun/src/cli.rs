@@ -344,9 +344,10 @@ pub struct TestsResumeArgs {
 /// `hushrun repeats` (C-211).
 #[derive(Debug, Args)]
 pub struct RepeatsArgs {
-    /// The GitHub repository, OWNER/NAME [default: the origin remote's].
-    #[arg(long, value_name = "OWNER/NAME")]
-    pub repo: Option<String>,
+    /// The GitHub repository, OWNER/NAME [default: the origin remote's]. A positional
+    /// argument, because the global `--repo` (`-C`) is the checkout hushrun starts in.
+    #[arg(value_name = "OWNER/NAME")]
+    pub repository: Option<String>,
 
     /// How many days back to look, at most 90.
     #[arg(long, value_name = "N", default_value_t = 30)]
@@ -367,7 +368,7 @@ pub struct RepeatsArgs {
 
 const REPEATS_HELP: &str = "Examples:
   hushrun repeats                   This repository, the last 30 days
-  hushrun repeats --repo acme/shop  Any public repository, without a checkout
+  hushrun repeats acme/shop         Any public repository, without a checkout
   hushrun repeats --format json     The same as data (hushrun-repeats/v1)
   hushrun repeats --offline         Again, from what the last run cached
 ";
