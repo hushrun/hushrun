@@ -6,6 +6,18 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Added
+
+- **`hushrun repeats`** ([ADR 0211](docs/adr/0211-hushrun-repeats.md), C-211): from a GitHub
+  repository's own CI history, per check, the steps that ran a check again on files that had
+  already passed it, with their runner time, billed-equivalent minutes and, at list price, dollars
+  (for a public repository, what they would cost if it were private). Apart from that measured
+  half, it estimates the same checks run before the push by coding agents, with its assumption in
+  words, and adds the two up as a range. It asks GitHub through `gh`, never with a token of its own,
+  writes nothing to the repository, and keeps what it read in a cache that `--offline` answers from.
+  `--format json` prints `hushrun-repeats/v1` (`docs/schemas/hushrun-repeats.v1.schema.json`).
+  `hushrun init`'s line about what CI repeats comes from the same count when it finishes in time.
+
 ## [0.27.0] - 2026-12-15
 
 ### Contract
