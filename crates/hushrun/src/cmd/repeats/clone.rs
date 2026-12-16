@@ -19,9 +19,6 @@
 //! Every git command runs as `git -C <clone>` with `GIT_TERMINAL_PROMPT=0`; nothing changes any
 //! configuration outside the clone.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -30,6 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::model::{CommitInfo, TreeEntry};
+use super::scopes::entries_of_ls_tree;
 
 /// Why the clone can't be had.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,7 +240,7 @@ impl Blobless {
         let bytes = self
             .run(&["ls-tree", "-r", "-z", "--full-tree", tree])
             .ok()?;
-        Some(parse_tree(&bytes))
+        Some(entries_of_ls_tree(&bytes))
     }
 
     /// The commits of `to` that aren't in `from`, newest first, at most `limit`: what was
@@ -348,42 +346,6 @@ impl Blobless {
 /// git, so that nothing GitHub says is read as an option.
 fn is_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// `git ls-tree -r -z`'s output (`MODE TYPE OID\tPATH\0`…) as D-3's entries: a regular file is
-/// `f`, or `x` when its owner may run it (the mode's 0o100 bit, as git itself decides it:
-/// `100755` and any other executable mode), a link `l`, a submodule `g`.
-pub fn parse_tree(bytes: &[u8]) -> Vec<TreeEntry> {
-    let mut entries = Vec::new();
-    for record in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let Ok(record) = std::str::from_utf8(record) else {
-            continue;
-        };
-        let Some((meta, path)) = record.split_once('\t') else {
-            continue;
-        };
-        let mut fields = meta.split(' ');
-        let (Some(mode), Some(_kind), Some(oid)) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Ok(bits) = u32::from_str_radix(mode, 8) else {
-            continue;
-        };
-        let kind = match bits & 0o170000 {
-            0o100000 if bits & 0o100 != 0 => 'x',
-            0o100000 => 'f',
-            0o120000 => 'l',
-            0o160000 => 'g',
-            _ => continue,
-        };
-        entries.push(TreeEntry {
-            path: path.to_string(),
-            kind,
-            oid: oid.to_string(),
-        });
-    }
-    entries
 }
 
 /// `git log -z --format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B`'s output: six fields a commit,
@@ -594,7 +556,7 @@ mod tests {
             "",
         ]
         .join("\0");
-        let kinds: Vec<(String, char)> = parse_tree(raw.as_bytes())
+        let kinds: Vec<(String, char)> = entries_of_ls_tree(raw.as_bytes())
             .into_iter()
             .map(|e| (e.path, e.kind))
             .collect();
@@ -610,7 +572,7 @@ mod tests {
             ]
         );
         // A path with a tab or a newline is kept whole.
-        let odd = parse_tree(b"100644 blob a\tdir/a\tb\nc\0");
+        let odd = entries_of_ls_tree(b"100644 blob a\tdir/a\tb\nc\0");
         assert_eq!(odd[0].path, "dir/a\tb\nc");
     }
 

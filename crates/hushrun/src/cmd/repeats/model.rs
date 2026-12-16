@@ -194,6 +194,8 @@ pub enum StepIs {
 pub struct StepMap {
     /// GitHub's name for it.
     pub name: String,
+    /// GitHub's number for it in its job (`StepRecord::number`): which step's times it has.
+    pub number: u32,
     /// Its index among the YAML job's `steps:`, from 0, when matched.
     pub yaml_index: Option<usize>,
     pub is: StepIs,
@@ -245,6 +247,9 @@ pub struct Identity {
     pub job_key: String,
     pub matrix: String,
     pub check: String,
+    /// The step's command, as filled in: a step whose command changed runs another check, even
+    /// on the same files, as a run key holds the command (C-9).
+    pub command: String,
     /// The check's scope's key at the run's tree ([`super::scopes`]).
     pub scope_key: String,
 }

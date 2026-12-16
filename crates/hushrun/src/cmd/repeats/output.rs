@@ -5,9 +5,6 @@
 //! of runs while developing, with their total last. Every number says what it counts; something
 //! without data says so and is never printed as 0.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 
 use super::model::{Cost, Estimated, MappingRow, Measured, Report, SCHEMA, Total};
@@ -32,7 +29,7 @@ pub fn total(measured: &Measured, estimated: &Estimated) -> Total {
 pub fn assumptions(scopes_from: &str, prices: &str) -> Vec<String> {
     [
         "A step is a repeat when it started after a step with the same workflow, job, matrix \
-         values, check and files in the check's scope had completed with success. A step that \
+         values, check, command and files in the check's scope had completed with success. A step that \
          started before that pass finished is not counted: hushrun would not have known yet."
             .to_string(),
         "The time saved is the repeated step's own time, never its job's: checkout, toolchain \

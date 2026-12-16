@@ -13,9 +13,6 @@
 //! remaining count below [`RESERVE`], is [`GhError::RateLimited`] with when it resets: the
 //! caller stops there, counts what it didn't read, and `--offline` later answers from the cache.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -128,10 +125,6 @@ impl Gh {
 
     pub fn cache(&self) -> &Cache {
         &self.cache
-    }
-
-    pub fn offline(&self) -> bool {
-        self.offline
     }
 
     pub fn now(&self) -> Time {

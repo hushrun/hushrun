@@ -9,8 +9,6 @@
 //! publish, and [`COMMANDS`], the commands. A package manager's script named `deploy…`,
 //! `publish…` or `release…` deploys too ([`command`]). Adding a tool is adding a row.
 
-#![allow(dead_code)] // Until mod.rs's run calls it.
-
 use serde_json::{Map, Value};
 
 use crate::cmd::setup::{checks, manager, scripts};

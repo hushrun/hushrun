@@ -39,8 +39,6 @@
 //! the task runner files its checks name), so the same file at the same commit is parsed once:
 //! [`Parsed::reads`] says which other files it read.
 
-#![allow(dead_code)] // Until mod.rs's run calls it.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1845,6 +1843,7 @@ fn map_job(parsed: &Parsed, run: &RunRecord, api: &JobRecord) -> JobMap {
             .filter(|step| !runner_step(&step.name))
             .map(|step| StepMap {
                 name: step.name.clone(),
+                number: step.number,
                 yaml_index: None,
                 is: StepIs::NotRecognized {
                     why: why.to_string(),
@@ -1977,6 +1976,7 @@ fn matched_steps(yaml: &[Step], api: &[StepRecord]) -> Vec<StepMap> {
             Some(at) => {
                 out.push(StepMap {
                     name: step.name.clone(),
+                    number: step.number,
                     yaml_index: Some(yaml[at].index),
                     is: yaml[at].is.clone(),
                 });
@@ -1984,6 +1984,7 @@ fn matched_steps(yaml: &[Step], api: &[StepRecord]) -> Vec<StepMap> {
             }
             None => out.push(StepMap {
                 name: step.name.clone(),
+                number: step.number,
                 yaml_index: None,
                 is: StepIs::NotRecognized {
                     why: "not matched to a step of its job".into(),

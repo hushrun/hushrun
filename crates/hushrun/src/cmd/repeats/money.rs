@@ -7,9 +7,6 @@
 //! labeled. Self-hosted runners' cost is the owner's: minutes only. A larger runner's label
 //! doesn't say its size, so its price is unknown too.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
 
 use super::model::{
@@ -382,6 +379,7 @@ mod tests {
                 job_key: "test".into(),
                 matrix: String::new(),
                 check: check.into(),
+                command: String::new(),
                 scope_key: "k".into(),
             },
             run_id: 1,

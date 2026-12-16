@@ -52,9 +52,11 @@ for private ones, larger runners and self-hosted machines.
    setup and hushrun's own lookup still happen when a check skips, so nothing else is taken off.
 
 3. **What makes two executions the same.** An execution's identity is the workflow file's path,
-   the YAML job's key, the variant's matrix values, the check's name, and the check's **scope key**
-   at the run's tree (item 6). Two executions with the same identity ran the same check, in the
-   same job variant, on the same files.
+   the YAML job's key, the variant's matrix values, the check's name, the step's command as CI
+   filled it in, and the check's **scope key** at the run's tree (item 6). Two executions with the
+   same identity ran the same check, with the same command, in the same job variant, on the same
+   files. The command is in it because hushrun's run key holds it (C-9): a step whose command
+   changed while its scope's files didn't runs again, and is no repeat.
 
 4. **A repeat** is an execution that started after an earlier execution with the same identity
    had **completed with success**. hushrun would have had that pass and skipped it.

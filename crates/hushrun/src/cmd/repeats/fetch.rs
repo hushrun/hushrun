@@ -28,9 +28,6 @@
 //!   which changes its record in the runs list: a window's runs are kept for good only once it
 //!   is older than that.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
