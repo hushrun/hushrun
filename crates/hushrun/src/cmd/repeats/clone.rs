@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -74,6 +75,9 @@ pub struct Blobless {
     missing: Mutex<HashSet<String>>,
     pulls_fetched: AtomicBool,
 }
+
+/// The most commits asked for in one fetch.
+pub const FETCH_MANY: usize = 200;
 
 /// `https://github.com/OWNER/NAME.git`.
 pub fn url(repo: &str) -> String {
@@ -201,6 +205,82 @@ impl Blobless {
             .expect("not poisoned")
             .insert(sha.to_string());
         false
+    }
+
+    /// Brings the commits of `shas` the clone hasn't, in as few fetches as it can: the pull
+    /// requests' heads first, then the rest by id, [`FETCH_MANY`] to a fetch. After it,
+    /// [`Blobless::has_commit`] answers each of them from what it knows. One fetch per commit
+    /// took seconds each, and a month of an active repository's runs has hundreds of commits
+    /// whose branches were deleted once merged.
+    pub fn prefetch(&self, shas: &[&str]) {
+        let mut wanted: Vec<&str> = shas.iter().copied().filter(|sha| is_id(sha)).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut absent = self.absent(&wanted);
+        if !absent.is_empty() && !self.offline {
+            if self.fetch_pull_heads() {
+                absent = self.absent(&absent);
+            }
+            for chunk in absent.chunks(FETCH_MANY) {
+                self.fetch_ids(chunk);
+            }
+            absent = self.absent(&absent);
+        }
+        let mut present = self.present.lock().expect("not poisoned");
+        for sha in &wanted {
+            if !absent.contains(sha) {
+                present.insert(sha.to_string());
+            }
+        }
+        drop(present);
+        if !self.offline {
+            self.missing
+                .lock()
+                .expect("not poisoned")
+                .extend(absent.iter().map(|sha| sha.to_string()));
+        }
+    }
+
+    /// Of `shas`, those that aren't commits of the clone: one `git cat-file --batch-check`,
+    /// which fetches nothing.
+    fn absent<'s>(&self, shas: &[&'s str]) -> Vec<&'s str> {
+        if shas.is_empty() {
+            return Vec::new();
+        }
+        let input: String = shas.iter().map(|sha| format!("{sha}\n")).collect();
+        let Ok(out) = self.run_with(
+            &[
+                "-c",
+                "protocol.allow=never",
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype)",
+            ],
+            input.as_bytes(),
+        ) else {
+            return shas.to_vec();
+        };
+        let found: HashSet<String> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|line| line.strip_suffix(" commit"))
+            .map(str::to_string)
+            .collect();
+        shas.iter()
+            .copied()
+            .filter(|sha| !found.contains(*sha))
+            .collect()
+    }
+
+    /// Fetches commits by id, all at once; when GitHub refuses one of them, which fails the whole
+    /// fetch, each half again.
+    fn fetch_ids(&self, shas: &[&str]) {
+        let mut args = vec!["fetch", "--quiet", "origin"];
+        args.extend_from_slice(shas);
+        if self.run(&args).is_ok() || shas.len() < 2 {
+            return;
+        }
+        let (first, second) = shas.split_at(shas.len() / 2);
+        self.fetch_ids(first);
+        self.fetch_ids(second);
     }
 
     /// Fetches every pull request's head (`refs/pull/*/head`), once a run, so commits of pull
@@ -332,18 +412,37 @@ impl Blobless {
 
     /// `git -C <clone> ARGS`: its output, or git's words.
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.run_with(args, &[])
+    }
+
+    /// [`Blobless::run`], with `input` on git's stdin.
+    fn run_with(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.dir);
         if self.offline {
             // No transport at all: reading a blob never fetched fails instead of fetching it.
             command.args(["-c", "protocol.allow=never"]);
         }
-        let output = command
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("couldn't start git: {e}"))?;
+        command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        let output = if input.is_empty() {
+            command.stdin(Stdio::null()).output()
+        } else {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().and_then(|mut child| {
+                let mut stdin = child.stdin.take().expect("piped");
+                // Written from a thread: git answers while it reads, and a full pipe both ways
+                // would wait forever.
+                let input = input.to_vec();
+                let writer = std::thread::spawn(move || stdin.write_all(&input));
+                let output = child.wait_with_output();
+                let _ = writer.join();
+                output
+            })
+        }
+        .map_err(|e| format!("couldn't start git: {e}"))?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
@@ -660,6 +759,32 @@ mod tests {
         // Once a run.
         assert!(!clone.fetch_pull_heads());
         assert!(clone.has_commit(&newer));
+    }
+
+    // covers: C-211
+    #[test]
+    fn commits_the_clone_lacks_are_fetched_together() {
+        let source = Source::new();
+        let cache = tempfile::tempdir().unwrap();
+        let clone = Blobless::open(cache.path(), &source.url(), false).unwrap();
+        let root = source.dir.path();
+        // A branch merged and deleted after the clone: its commits are under no branch, and
+        // GitHub serves them by id.
+        git(root, &["checkout", "-q", "-b", "gone"]);
+        let a = source.commit("a");
+        let b = source.commit("b");
+        git(root, &["checkout", "-q", "main"]);
+        git(root, &["branch", "-q", "-D", "gone"]);
+        let nowhere = "2".repeat(40);
+        assert_eq!(clone.absent(&[&a, &b, &source.first]), [&a, &b]);
+
+        clone.prefetch(&[&a, &b, &source.first, &nowhere, "not an id"]);
+        assert!(clone.absent(&[&a, &b]).is_empty());
+        let present = clone.present.lock().unwrap().clone();
+        assert!(present.contains(&a) && present.contains(&b) && present.contains(&source.first));
+        // The one GitHub can't serve didn't keep the others from coming, and isn't asked again.
+        assert!(clone.missing.lock().unwrap().contains(&nowhere));
+        assert!(!clone.has_commit(&nowhere));
     }
 
     // covers: C-211
