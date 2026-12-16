@@ -1361,6 +1361,14 @@ fn parts_of(text: &str, dir: Option<&str>, reader: &Reader<'_>) -> Vec<Part> {
             if before.ends_with(['>', '<']) || before.ends_with(">&") || before.ends_with("<&") {
                 continue;
             }
+            // A `case` arm's pattern, `Linux-X64)`, is no command.
+            if let [pattern] = found.words.as_slice()
+                && line[found.at..]
+                    .strip_prefix(pattern.as_str())
+                    .is_some_and(|rest| rest.trim_start().starts_with(')'))
+            {
+                continue;
+            }
             let all: Vec<&str> = found.words.iter().map(String::as_str).collect();
             let words = command_words(&all);
             let Some(first) = words.first() else {
@@ -2764,6 +2772,14 @@ jobs:
         ));
         // What only installs is setup.
         assert_eq!(step_is("npm ci\nnode --version", &[]), StepIs::Setup);
+        // A `case` arm's pattern isn't a command (hushrun's ci.yml installs Node so).
+        assert_eq!(
+            step_is(
+                "case \"$RUNNER_OS-$RUNNER_ARCH\" in\n  Linux-X64) platform=linux-x64 ;;\n  *) platform=darwin-x64 ;;\nesac\ncurl -fsSL https://example.com/node.tar.xz | tar -xJ",
+                &[]
+            ),
+            StepIs::Setup
+        );
     }
 
     // covers: C-211
