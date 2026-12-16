@@ -1,0 +1,217 @@
+{
+  "total_count": 4,
+  "workflow_runs": [
+    {
+      "id": 45661173388,
+      "name": "CI",
+      "node_id": "WFR_kwLOVb5jAs8AAAAKoZ42jA",
+      "head_branch": "claude/inprocess-tests-others",
+      "head_sha": "bdecfdeb3c998707d2fd0c64c4b15056045121eb",
+      "path": ".github/workflows/ci.yml",
+      "display_title": "test(units): Ruby, PHPUnit and ExUnit tests in-process; Go, dotnet, Bats and rustdoc split end to end",
+      "run_number": 281,
+      "event": "pull_request",
+      "status": "completed",
+      "conclusion": "success",
+      "workflow_id": 412072411,
+      "check_suite_id": 123546853890,
+      "check_suite_node_id": "CS_kwDOVb5jAs8AAAAcw_diAg",
+      "url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388",
+      "html_url": "https://github.com/hushrun/hushrun/actions/runs/45661173388",
+      "pull_requests": [],
+      "created_at": "2026-11-25T17:06:30Z",
+      "updated_at": "2026-11-25T19:01:13Z",
+      "actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "run_attempt": 2,
+      "run_started_at": "2026-11-25T18:49:21Z",
+      "triggering_actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "jobs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388/jobs",
+      "logs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388/logs",
+      "check_suite_url": "https://api.github.com/repos/hushrun/hushrun/check-suites/123546853890",
+      "artifacts_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388/artifacts",
+      "cancel_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388/cancel",
+      "rerun_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388/rerun",
+      "previous_attempt_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/45661173388/attempts/1",
+      "workflow_url": "https://api.github.com/repos/hushrun/hushrun/actions/workflows/412072411",
+      "head_commit": {
+        "id": "bdecfdeb3c998707d2fd0c64c4b15056045121eb",
+        "tree_id": "c7af177874d8660016a3ef9a5d833d9370c66133",
+        "message": "Merge branch 'main' of https://github.com/hushrun/hushrun into claude/inprocess-tests-others",
+        "timestamp": "2026-11-25T17:01:11Z",
+        "author": {
+          "name": "Claude",
+          "email": "someone@example.com"
+        },
+        "committer": {
+          "name": "someone",
+          "email": "someone@example.com"
+        }
+      }
+    },
+    {
+      "id": 44017967762,
+      "name": "CI",
+      "node_id": "WFR_kwLOVb5jAs8AAAAKP6zikg",
+      "head_branch": "main",
+      "head_sha": "a73a689dd1d1452c81086caff3b140c66df5a114",
+      "path": ".github/workflows/ci.yml",
+      "display_title": "feat(build): share compiled Go packages between machines (#21)",
+      "run_number": 67,
+      "event": "push",
+      "status": "completed",
+      "conclusion": "success",
+      "workflow_id": 412072411,
+      "check_suite_id": 119158828592,
+      "check_suite_node_id": "CS_kwDOVb5jAs8AAAAbvmtuMA",
+      "url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44017967762",
+      "html_url": "https://github.com/hushrun/hushrun/actions/runs/44017967762",
+      "pull_requests": [],
+      "created_at": "2026-11-17T04:33:11Z",
+      "updated_at": "2026-11-17T04:46:50Z",
+      "actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "run_attempt": 1,
+      "run_started_at": "2026-11-17T04:33:11Z",
+      "triggering_actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "jobs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44017967762/jobs",
+      "logs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44017967762/logs",
+      "check_suite_url": "https://api.github.com/repos/hushrun/hushrun/check-suites/119158828592",
+      "artifacts_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44017967762/artifacts",
+      "cancel_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44017967762/cancel",
+      "rerun_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44017967762/rerun",
+      "previous_attempt_url": null,
+      "workflow_url": "https://api.github.com/repos/hushrun/hushrun/actions/workflows/412072411",
+      "head_commit": {
+        "id": "a73a689dd1d1452c81086caff3b140c66df5a114",
+        "tree_id": "b1138a31f33c4c5dff2bb651dc2af9db6ee31100",
+        "message": "feat(build): share compiled Go packages between machines (#21)",
+        "timestamp": "2026-11-17T04:33:07Z",
+        "author": {
+          "name": "someone",
+          "email": "someone@example.com"
+        },
+        "committer": {
+          "name": "someone",
+          "email": "someone@example.com"
+        }
+      }
+    },
+    {
+      "id": 44078212627,
+      "name": "Nightly",
+      "node_id": "WFR_kwLOVb5jAs8AAAAKQ0QmEw",
+      "head_branch": "main",
+      "head_sha": "55b4db98a8a9cec23ca17a115d25c1a6c3de41ab",
+      "path": ".github/workflows/nightly.yml",
+      "display_title": "Nightly",
+      "run_number": 8,
+      "event": "schedule",
+      "status": "completed",
+      "conclusion": "success",
+      "workflow_id": 412299348,
+      "check_suite_id": 119319676114,
+      "check_suite_node_id": "CS_kwDOVb5jAs8AAAAbyAHE0g",
+      "url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44078212627",
+      "html_url": "https://github.com/hushrun/hushrun/actions/runs/44078212627",
+      "pull_requests": [],
+      "created_at": "2026-11-17T11:54:27Z",
+      "updated_at": "2026-11-17T12:20:05Z",
+      "actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "run_attempt": 1,
+      "run_started_at": "2026-11-17T11:54:27Z",
+      "triggering_actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "jobs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44078212627/jobs",
+      "logs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44078212627/logs",
+      "check_suite_url": "https://api.github.com/repos/hushrun/hushrun/check-suites/119319676114",
+      "artifacts_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44078212627/artifacts",
+      "cancel_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44078212627/cancel",
+      "rerun_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44078212627/rerun",
+      "previous_attempt_url": null,
+      "workflow_url": "https://api.github.com/repos/hushrun/hushrun/actions/workflows/412299348",
+      "head_commit": {
+        "id": "55b4db98a8a9cec23ca17a115d25c1a6c3de41ab",
+        "tree_id": "bf675e890d95df8726d9fe1a74e26c35689e0db5",
+        "message": "fix(build): count an unkeyed value only outside the folders the search found (#22)",
+        "timestamp": "2026-11-17T05:40:43Z",
+        "author": {
+          "name": "someone",
+          "email": "someone@example.com"
+        },
+        "committer": {
+          "name": "someone",
+          "email": "someone@example.com"
+        }
+      }
+    },
+    {
+      "id": 44012282627,
+      "name": "Publish",
+      "node_id": "WFR_kwLOVb5jAs8AAAAKP1YjAw",
+      "head_branch": "main",
+      "head_sha": "73a23da633813f1d99527a57a9aaab1008e329aa",
+      "path": ".github/workflows/publish.yml",
+      "display_title": "Publish",
+      "run_number": 42,
+      "event": "workflow_run",
+      "status": "completed",
+      "conclusion": "skipped",
+      "workflow_id": 412299350,
+      "check_suite_id": 119144020410,
+      "check_suite_node_id": "CS_kwDOVb5jAs8AAAAbvYl5ug",
+      "url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44012282627",
+      "html_url": "https://github.com/hushrun/hushrun/actions/runs/44012282627",
+      "pull_requests": [],
+      "created_at": "2026-11-17T03:44:19Z",
+      "updated_at": "2026-11-17T03:44:30Z",
+      "actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "run_attempt": 1,
+      "run_started_at": "2026-11-17T03:44:19Z",
+      "triggering_actor": {
+        "login": "someone",
+        "type": "User"
+      },
+      "jobs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44012282627/jobs",
+      "logs_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44012282627/logs",
+      "check_suite_url": "https://api.github.com/repos/hushrun/hushrun/check-suites/119144020410",
+      "artifacts_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44012282627/artifacts",
+      "cancel_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44012282627/cancel",
+      "rerun_url": "https://api.github.com/repos/hushrun/hushrun/actions/runs/44012282627/rerun",
+      "previous_attempt_url": null,
+      "workflow_url": "https://api.github.com/repos/hushrun/hushrun/actions/workflows/412299350",
+      "head_commit": {
+        "id": "73a23da633813f1d99527a57a9aaab1008e329aa",
+        "tree_id": "42a1e3928b6309f45cd5a40a9d2ef7ea5749df97",
+        "message": "feat(build): tie macOS programs unless the run shares (#20)",
+        "timestamp": "2026-11-16T23:56:36Z",
+        "author": {
+          "name": "someone",
+          "email": "someone@example.com"
+        },
+        "committer": {
+          "name": "someone",
+          "email": "someone@example.com"
+        }
+      }
+    }
+  ]
+}
