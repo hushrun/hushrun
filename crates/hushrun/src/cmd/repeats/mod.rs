@@ -466,12 +466,17 @@ pub struct Read {
 
 /// What the clone gives: a file at a commit, a tree's entries, the commits between two.
 pub trait Files {
+    /// Brings the commits of `shas` it hasn't, at once, before they are asked about one by one.
+    fn prefetch(&self, _shas: &[&str]) {}
     fn show(&self, sha: &str, path: &str) -> Option<String>;
     fn tree(&self, tree: &str, commit: &str) -> Option<Vec<TreeEntry>>;
     fn commits(&self, from: Option<&str>, to: &str, limit: usize) -> Option<Vec<CommitInfo>>;
 }
 
 impl Files for Blobless {
+    fn prefetch(&self, shas: &[&str]) {
+        Blobless::prefetch(self, shas);
+    }
     fn show(&self, sha: &str, path: &str) -> Option<String> {
         Blobless::show(self, sha, path)
     }
@@ -513,6 +518,14 @@ pub fn assemble(
         .collect();
     runs.sort_by_key(|run| run.id);
     let job_count: usize = runs.iter().map(|run| read.jobs[&run.id].len()).sum();
+    if !runs.is_empty() {
+        progress(&format!(
+            "reading the commits of {} runs…",
+            thousands(runs.len())
+        ));
+        let shas: Vec<&str> = runs.iter().map(|run| run.head_sha.as_str()).collect();
+        files.prefetch(&shas);
+    }
     if job_count > 0 {
         progress(&format!(
             "mapping {} jobs to their workflow files…",
@@ -668,7 +681,7 @@ fn add_job(
             }
             StepIs::NotRecognized { why } => {
                 not_counted.add("not recognized", ms_of(step.number));
-                rows.add(row(Some(&step.name), format!("not recognized: {why}")), 1);
+                rows.add(row(Some(&step.name), not_recognized(why)), 1);
                 continue;
             }
             StepIs::Setup => {
@@ -727,6 +740,14 @@ fn add_job(
             },
             scope,
         });
+    }
+}
+
+/// A step's reason, as a mapping row says it: `not recognized: <what>`, said once.
+fn not_recognized(why: &str) -> String {
+    match why.starts_with("not recognized: ") {
+        true => why.to_string(),
+        false => format!("not recognized: {why}"),
     }
 }
 
@@ -1174,6 +1195,15 @@ jobs:
         );
         assert_eq!(report.measured.repeats.steps, 0);
         assert_eq!(report.measured.counted_ms, 28_000);
+    }
+
+    #[test]
+    fn a_reason_says_not_recognized_once() {
+        assert_eq!(not_recognized("./ci/e2e.sh"), "not recognized: ./ci/e2e.sh");
+        assert_eq!(
+            not_recognized("not recognized: ./ci/e2e.sh"),
+            "not recognized: ./ci/e2e.sh"
+        );
     }
 
     // covers: C-16

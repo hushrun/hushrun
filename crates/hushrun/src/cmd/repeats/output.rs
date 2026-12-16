@@ -12,6 +12,8 @@ use super::money::unpriced_ms;
 
 /// The widest a line of prose gets, its indent included.
 const WIDTH: usize = 100;
+/// The widest the mapping's "what it runs" column gets.
+const WHAT: usize = 60;
 /// How many checks the "by check" line names before it sums the rest.
 const TOP_CHECKS: usize = 8;
 
@@ -181,16 +183,44 @@ fn mapping(out: &mut String, report: &Report) {
     );
     // By workflow, the counted rows first, then by job; a job's steps keep their order.
     rows.sort_by(|a, b| (&a.workflow, !a.counted, &a.job).cmp(&(&b.workflow, !b.counted, &b.job)));
-    let cells: Vec<[String; 4]> = rows.iter().map(|r| cells(r)).collect();
+    // A counted row is a line; a job's steps not counted for the same reason are one line
+    // together (each is in the JSON); a line the same as one before isn't said twice.
+    let mut groups: Vec<Vec<&MappingRow>> = Vec::new();
+    let mut at: std::collections::HashMap<(&str, &str, &str), usize> = Default::default();
+    for row in rows {
+        if row.counted || row.step.is_none() {
+            groups.push(vec![row]);
+            continue;
+        }
+        let key = (row.workflow.as_str(), row.job.as_str(), reason(row));
+        match at.get(&key) {
+            Some(&i) => groups[i].push(row),
+            None => {
+                at.insert(key, groups.len());
+                groups.push(vec![row]);
+            }
+        }
+    }
+    let mut lines: Vec<[String; 4]> = Vec::new();
+    for group in groups {
+        let mut line = cells(group[0]);
+        if group.iter().any(|r| cells(r)[1] != line[1]) {
+            line[1] = format!("{} steps", group.len());
+        }
+        line[1] = cut(&line[1], WHAT);
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
     let width = |i: usize| {
-        cells
+        lines
             .iter()
             .map(|c| c[i].chars().count())
             .max()
             .unwrap_or(0)
     };
     let widths = [width(0), width(1), width(2)];
-    for c in &cells {
+    for c in &lines {
         let mut line = format!(
             "  {:w0$}   → {:w1$}   ",
             c[0],
@@ -204,6 +234,22 @@ fn mapping(out: &mut String, report: &Report) {
         line.push_str(&c[3]);
         let _ = writeln!(out, "{}", line.trim_end());
     }
+}
+
+/// Why a row isn't counted, without its detail: `not recognized`, `deploys`, …
+fn reason(row: &MappingRow) -> &str {
+    let why = row.why.as_deref().unwrap_or_default();
+    why.split_once(": ").map_or(why, |(reason, _)| reason)
+}
+
+/// `text`, at most `most` characters, `…` when cut.
+fn cut(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(most - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// A mapping row's columns: the job, what it runs, its scope or why not, and whether it counts.
@@ -654,6 +700,63 @@ Estimated, runs while developing (GitHub can't see these)
 Total: 85–117 h in 30 days (measured 33 h plus estimated 52–84 h).
 ";
         assert_eq!(text(&report()), expected);
+    }
+
+    // covers: C-211
+    #[test]
+    fn a_job_s_steps_not_counted_for_one_reason_are_one_line() {
+        let row = |job: &str, step: &str, check: Option<&str>, why: Option<&str>| MappingRow {
+            workflow: ".github/workflows/ci.yml".into(),
+            job: job.into(),
+            step: Some(step.into()),
+            check: check.map(str::to_string),
+            scope: check.map(|_| "default".to_string()),
+            counted: check.is_some(),
+            why: why.map(str::to_string),
+            executions: 1,
+        };
+        let long = format!("not recognized: python3 {}", "x".repeat(80));
+        let mut r = report();
+        r.mappings = vec![
+            row(
+                "test",
+                "Run hushrun run test -- cargo test",
+                Some("test"),
+                None,
+            ),
+            // Another step of the same check: the same line, said once.
+            row(
+                "test",
+                "Run hushrun run test -- cargo test -p a",
+                Some("test"),
+                None,
+            ),
+            row("test", "Run ./a.sh", None, Some("not recognized: ./a.sh")),
+            row("test", "Run ./b.sh", None, Some("not recognized: ./b.sh")),
+            row("test", "Run ./c.sh", None, Some("not recognized: ./c.sh")),
+            row("fuzz", "Run python3", None, Some(&long)),
+            row("fuzz", "Run actions/checkout@v4", None, Some("setup")),
+        ];
+        let text = text(&r);
+        let table: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("How CI's jobs"))
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .collect();
+        // The "what" column cut at 60 characters; each column as wide as its widest.
+        let cut = format!("python3 {}…", "x".repeat(51));
+        let line = |job: &str, what: &str, detail: &str, counted: &str| {
+            format!("  ci.yml  {job}   → {what:60}   {detail:15}   {counted}")
+        };
+        assert_eq!(
+            table,
+            [
+                line("test", "check test", "(scope default)", "counted"),
+                line("fuzz", &cut, "not recognized", "not counted"),
+                line("test", "3 steps", "not recognized", "not counted"),
+            ]
+        );
     }
 
     // covers: C-211
