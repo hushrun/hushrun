@@ -381,7 +381,7 @@ fn read_jobs(
                             stop.store(true, Ordering::Relaxed);
                         }
                     }
-                    if n % step == 0 && n < todo.len() {
+                    if n.is_multiple_of(step) && n < todo.len() {
                         progress(&format!(
                             "read the jobs of {} of {} runs",
                             thousands(n),
@@ -826,8 +826,11 @@ fn not_repository_workflows(runs: &[RunRecord]) -> BTreeMap<String, u64> {
 #[derive(Default)]
 struct Workflows {
     /// By path and text: the texts of the other files it read, and the parse.
-    parsed: HashMap<(String, Option<String>), Vec<(Vec<Option<String>>, Rc<mapping::Parsed>)>>,
+    parsed: HashMap<(String, Option<String>), Vec<Known>>,
 }
+
+/// The texts of the other files a parse read, and the parse.
+type Known = (Vec<Option<String>>, Rc<mapping::Parsed>);
 
 impl Workflows {
     /// `run`'s workflow at its commit.

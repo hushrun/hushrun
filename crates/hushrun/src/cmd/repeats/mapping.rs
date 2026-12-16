@@ -1353,7 +1353,19 @@ fn parts_of(text: &str, dir: Option<&str>, reader: &Reader<'_>) -> Vec<Part> {
     let mut parts = Vec::new();
     let mut here = Some(String::new());
     for line in logical_lines(text) {
+        // Inside a `[[ ... ]]` test, whose `&&`, `||` and `( )` split it into pieces.
+        let mut testing = false;
         for found in scripts::init_commands(&line, &mut here) {
+            let opens = found.words.iter().rposition(|word| word == "[[");
+            let closes = found.words.iter().rposition(|word| word == "]]");
+            if testing {
+                testing = closes.is_none();
+                continue;
+            }
+            testing = match (opens, closes) {
+                (Some(open), Some(close)) => open > close,
+                (opens, _) => opens.is_some(),
+            };
             // What a redirection writes to, `> file`, `2>&1`, isn't a command.
             let before = line[..found.at].trim_end();
             if before.ends_with(['>', '<']) || before.ends_with(">&") || before.ends_with("<&") {
@@ -2780,6 +2792,32 @@ jobs:
                 &[]
             ),
             StepIs::Setup
+        );
+    }
+
+    // covers: C-211
+    #[test]
+    fn a_test_in_double_brackets_is_one_command() {
+        // Its `&&`, `||` and `( )` are the test's, not commands (hushrun's publish.yml and
+        // cloud's deploy.yml test so); what the step really runs is what's quoted.
+        assert_eq!(
+            step_is(
+                "if ! [[ \"$v\" =~ ^[0-9]+([-+][0-9a-z.-]+)?$ ]]; then\n  exit 1\nfi\n./scripts/release.sh",
+                &[]
+            ),
+            not("not recognized: ./scripts/release.sh")
+        );
+        assert_eq!(
+            step_is(
+                "if [[ \"$a\" == x && \"$b\" == y || -z \"$c\" ]]; then exit 0; fi\n./deploy.sh",
+                &[]
+            ),
+            not("not recognized: ./deploy.sh")
+        );
+        // A test alone only decides: setup, and what follows it on the line still counts.
+        assert_eq!(
+            step_is("[[ -n \"$CI\" && -d target ]] && cargo test", &[]),
+            check("test", "cargo test")
         );
     }
 
