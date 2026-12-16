@@ -1075,6 +1075,28 @@ mod tests {
         }
     }
 
+    // covers: C-24, C-28, C-211 (ADR 0211: an agent asked what hushrun would save runs `hushrun
+    // repeats`, leaves `gh`'s sign-in to the person, and reports the two halves apart)
+    #[test]
+    fn the_skill_and_the_guide_say_when_to_run_repeats() {
+        for (text, name) in [(SKILL, "SKILL.md"), (skill::GUIDE, "GUIDE.md")] {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for says in [
+                "`hushrun repeats`",
+                "`hushrun repeats OWNER/NAME`",
+                "would save",
+                "how often",
+                "through `gh`",
+                "signed out, tell the person the command it prints",
+                "changes nothing",
+                "what it measured in CI and what it estimated apart",
+            ] {
+                assert!(text.contains(says), "{name}: {says:?}");
+            }
+        }
+        assert!(SKILL.contains("0.28.0 or newer for `hushrun repeats`"));
+    }
+
     // covers: C-24 (ADR 0067: the skill is one text too, and init --local writes it)
     #[test]
     fn the_skill_holds_where_results_stay_on_this_machine() {

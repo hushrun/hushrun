@@ -236,6 +236,16 @@ install -g --prefix "$HOME/.local" hushrun` with `export PATH="$HOME/.local/bin:
 
 ## Other commands
 
+- `hushrun repeats` reads the repository's GitHub Actions history, by default the last 30 days
+  (`--days`, at most 90), and says, per check, how much of CI's work ran a check again on files
+  that had already passed it: what hushrun would have skipped. Run it when a person who just
+  installed hushrun asks what it would save, or asks how often CI repeats work.
+  `hushrun repeats OWNER/NAME` reads another GitHub repository, without a checkout. It asks GitHub
+  through `gh`, signed in as the person: if `gh` is missing or signed out, tell the person the
+  command it prints, and don't sign in for them. It changes nothing in the repository, keeps what
+  it read in hushrun's cache (`--offline` answers from it alone), and `--format json` gives the
+  same as data, `hushrun-repeats/v1`. Report what it measured in CI and what it estimated apart,
+  as it prints them, with the estimate's assumption.
 - `hushrun whoami` says where `hushrun run` records results, with which credential, and who the
   backend says you are. `hushrun doctor` checks the setup and says what to fix. In a hosted
   sandbox it also names a toolchain older than the repository asks for, and says whether the

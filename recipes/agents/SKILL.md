@@ -1,9 +1,9 @@
 ---
 name: hushrun
 description: Use before every git push in a repository that uses hushrun, when hushrun's pre-push hook refuses a push, when a line starts with "hushrun:", and when asked to set hushrun up. hushrun skips a check that this exact code already passed, here and, once the repository shares its results, in CI, so running checks here first means CI doesn't run them again.
-compatibility: hushrun 0.11.0 or newer for `hushrun guide`, 0.14.0 or newer for `hushrun build`; everything else here works with any hushrun.
+compatibility: hushrun 0.11.0 or newer for `hushrun guide`, 0.14.0 or newer for `hushrun build`, 0.28.0 or newer for `hushrun repeats`; everything else here works with any hushrun.
 metadata:
-  hushrun-skill: "5"
+  hushrun-skill: "6"
 ---
 
 # hushrun
@@ -93,6 +93,14 @@ init writes a hosted agent platform's hooks only for the platforms `--agent-clou
 `npx hushrun init --yes --agent-clouds claude-code`. Run in such a platform's sandbox, init's plan
 names it and prints that command. What it lists after, the allowed hosts, the credential and the
 setup script in the platform's settings, only a person can do: tell them, word for word.
+
+## What hushrun would save
+
+When a person asks what hushrun would save on a repository, or how often its CI runs checks again
+on files that had already passed them, run `hushrun repeats` (`hushrun repeats OWNER/NAME` for
+another GitHub repository). It reads the repository's GitHub Actions history through `gh` and
+changes nothing. If `gh` is missing or signed out, tell the person the command it prints. Report
+what it measured in CI and what it estimated apart, as it prints them.
 
 ## Never
 

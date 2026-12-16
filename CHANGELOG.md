@@ -6,6 +6,13 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Contract
+
+- **The skill is revision 6, and says when to run `hushrun repeats`** (C-24, C-28,
+  [ADR 0211](docs/adr/0211-hushrun-repeats.md)): when a person asks what hushrun would save, or how
+  often CI runs checks again on files that had already passed them. `hushrun guide` says the same,
+  with the command's options. `hushrun skill update` rewrites a copy of revision 5 or older.
+
 ### Added
 
 - **`hushrun repeats`** ([ADR 0211](docs/adr/0211-hushrun-repeats.md), C-211): from a GitHub

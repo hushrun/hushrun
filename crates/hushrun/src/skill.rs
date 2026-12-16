@@ -17,7 +17,7 @@ pub const SKILL: &str = include_str!("../../../recipes/agents/SKILL.md");
 /// What `hushrun guide` prints, before what is true here.
 pub const GUIDE: &str = include_str!("../../../recipes/agents/GUIDE.md");
 /// This hushrun's revision of the skill: [`SKILL`] says it too.
-pub const REVISION: u32 = 5;
+pub const REVISION: u32 = 6;
 
 /// Each revision's text, by its SHA-256, with CRLF read as LF, as git may check it out on
 /// Windows. Append only: a copy of an older revision is `older` only while its hash is here. A
@@ -49,6 +49,11 @@ const REVISIONS: &[(u32, &str)] = &[
     (
         5,
         "d3e78e4e61763cba96325d58f19a4e43e540c8e8fde3ed5b9b434542f5184602",
+    ),
+    // [ADR 0211] It holds that `hushrun repeats` says what hushrun would save, from CI's history.
+    (
+        6,
+        "2a7b63efd37123b61ab967ef39692f474f12637cefa04fc5fc45bb5769c91bae",
     ),
 ];
 
