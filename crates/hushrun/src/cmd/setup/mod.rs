@@ -35,7 +35,7 @@ mod repeats;
 pub(crate) mod replay;
 pub(crate) use bake::default_branch;
 mod report;
-mod scripts;
+pub(crate) mod scripts;
 mod started;
 mod suggestions;
 mod turbo;
