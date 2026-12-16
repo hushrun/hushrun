@@ -188,6 +188,8 @@ fn run(cli: &Cli) -> ExitCode {
         Command::Tests(command) => cmd::tests::run(&cli.global, command),
         // C-37: what a run would do with a test file; no hushrun.yaml needed, nothing written.
         Command::Why(args) => cmd::why::run(&cli.global, args),
+        // C-16: reads GitHub through gh and a clone in the cache; writes nothing to the repository.
+        Command::Repeats(args) => cmd::repeats::run(&cli.global, args),
         // B-21: per user, no repository, no hook.
         Command::Build(args) => cmd::build::run(&cli.global, args),
         // K-6 to K-12: per checkout, no hushrun.yaml needed.
@@ -224,6 +226,7 @@ fn run(cli: &Cli) -> ExitCode {
             | Command::Skill(_)
             | Command::Tests(_)
             | Command::Why(_)
+            | Command::Repeats(_)
             | Command::Build(_)
             | Command::Packages(_)
             | Command::Approve(_) => {

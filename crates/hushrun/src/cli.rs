@@ -152,6 +152,15 @@ pub enum Command {
     /// count. It changes nothing.
     #[command(after_long_help = WHY_HELP)]
     Why(WhyArgs),
+    /// Say how much of CI's work, in the last 30 days, ran again on files that had already passed.
+    ///
+    /// From the repository's own GitHub Actions history, per check: the steps that ran a check
+    /// on files that had already passed it, which hushrun would have skipped (measured), apart
+    /// from the same checks run while the code was written, on a laptop or in an agent's sandbox
+    /// (estimated, with its assumption). It asks GitHub through `gh`, signed in as you, reads a
+    /// blobless clone it keeps in its cache, and writes nothing to the repository.
+    #[command(after_help = REPEATS_HELP)]
+    Repeats(RepeatsArgs),
     /// Reuse compiled Rust crates and C and C++ objects between worktrees and runs on this machine.
     ///
     /// With reuse on, the builds `hushrun run` runs put in place what this machine compiled before
@@ -331,6 +340,37 @@ pub struct TestsResumeArgs {
     /// The check, as `hushrun run NAME` names it.
     pub check: CheckName,
 }
+
+/// `hushrun repeats` (C-16).
+#[derive(Debug, Args)]
+pub struct RepeatsArgs {
+    /// The GitHub repository, OWNER/NAME [default: the origin remote's].
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub repo: Option<String>,
+
+    /// How many days back to look, at most 90.
+    #[arg(long, value_name = "N", default_value_t = 30)]
+    pub days: u32,
+
+    /// Where GitHub's answers and the blobless clone are kept [default: in hushrun's cache].
+    #[arg(long, value_name = "DIR")]
+    pub cache: Option<PathBuf>,
+
+    /// Answer only from the cache: ask GitHub nothing.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Below this many hours of repeats, say plainly that CI rarely repeats work here.
+    #[arg(long, value_name = "HOURS", default_value_t = 2.0)]
+    pub min_hours: f64,
+}
+
+const REPEATS_HELP: &str = "Examples:
+  hushrun repeats                   This repository, the last 30 days
+  hushrun repeats --repo acme/shop  Any public repository, without a checkout
+  hushrun repeats --format json     The same as data (hushrun-repeats/v1)
+  hushrun repeats --offline         Again, from what the last run cached
+";
 
 /// \[ADR 0073\] `hushrun why` (C-37).
 #[derive(Debug, Args)]

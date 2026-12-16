@@ -30,6 +30,7 @@ pub mod packages_pull;
 pub mod plan;
 pub mod policy;
 pub mod ready;
+pub mod repeats;
 pub mod repository;
 pub mod run;
 pub mod session_start;
