@@ -2918,6 +2918,75 @@ pub(crate) fn docs_left_out(root: &Path) -> Option<Vec<String>> {
     }
 }
 
+/// \[C-211\] What `hushrun init` would propose for the checkout at `root`, for `hushrun repeats`:
+/// the plan of `init --local --dry-run`, made without asking, signing in or writing anything.
+pub(crate) struct Proposed {
+    /// The `hushrun.yaml` init would write; none when it writes none, and then `hushrun run` has
+    /// the one scope of every file.
+    pub policy: Option<String>,
+    /// The checks that run through hushrun once init is done, in CI's files and in package.json's
+    /// scripts.
+    pub checks: Vec<ProposedCheck>,
+}
+
+/// \[C-211\] One check of [`Proposed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProposedCheck {
+    pub name: String,
+    /// The scope its `hushrun run` names; none when it names none.
+    pub scope: Option<String>,
+    /// Its command, as CI's line or the script has it before init wraps it.
+    pub command: String,
+}
+
+/// \[C-211\] [`Proposed`] for the checkout at `root`, which must be a git checkout whose `origin`
+/// names the repository, as init needs one to write hushrun.yaml.
+pub(crate) fn proposed(root: &Path) -> Result<Proposed, Failure> {
+    let look = Look::at(root, Keep::default())?;
+    let plan = Plan::new(&look, Backing::ThisMachine)?;
+    let policy = plan
+        .writes(Vec::new())
+        .files
+        .into_iter()
+        .find(|(path, _)| path == POLICY_FILE)
+        .map(|(_, text)| text);
+    let mut checks = Vec::new();
+    for wrap in look.proposal.wrapped() {
+        // What init puts in front of the line: `hushrun run [--scope S] [NAME] -- `.
+        let inserted = wrap.after.strip_suffix(&wrap.before).unwrap_or_default();
+        let words: Vec<&str> = inserted.split_whitespace().collect();
+        let scope = words
+            .iter()
+            .position(|word| *word == "--scope")
+            .and_then(|at| words.get(at + 1))
+            .map(|scope| (*scope).to_string());
+        checks.push(ProposedCheck {
+            name: wrap.check,
+            scope,
+            command: wrap.before,
+        });
+    }
+    let packages = look
+        .package
+        .iter()
+        .chain(look.members.iter().map(|(_, member)| member));
+    for check in packages.flat_map(|package| &package.checks) {
+        if !matches!(check.decision, Decision::Wrap { .. } | Decision::Wrapped) {
+            continue;
+        }
+        for run in check.runs() {
+            if let Some(name) = script_check(&check.name, &run) {
+                checks.push(ProposedCheck {
+                    name: name.as_str().to_string(),
+                    scope: run.scope.clone(),
+                    command: run.command.join(" "),
+                });
+            }
+        }
+    }
+    Ok(Proposed { policy, checks })
+}
+
 /// \[ADR 0181\] What a repository set up already gets in hushrun.yaml, as the plan lists it.
 fn print_setup(setup: Option<&policy::Setup>) {
     if let Some(setup) = setup {
