@@ -60,6 +60,10 @@ init also sets up coding agents: a skill, a block in `AGENTS.md`, and a pre-push
 what CI would run again ([the agents guide](agents.md#4-tell-the-agents)). `npx hushrun ready` says
 the same whenever you ask.
 
+To see what hushrun would have saved before you install it, `npx hushrun repeats` reads the
+repository's CI history and says, per check, what CI ran again on files that had already passed
+it ([See what CI repeats](repeats.md)).
+
 ### In any language
 
 CI's workflows and GitLab's pipeline already list your checks, so `npx hushrun init` reads them,
