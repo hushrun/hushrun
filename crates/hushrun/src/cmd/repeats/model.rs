@@ -439,6 +439,7 @@ pub struct NotCounted {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimeToGreen {
+    /// The pushes to pull requests counted: those whose `pull_request` runs all passed.
     pub runs: u64,
     pub median_ms: u64,
     /// A lower bound: each repeat step's time taken off its job, then the run's longest job.

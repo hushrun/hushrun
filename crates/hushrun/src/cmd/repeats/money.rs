@@ -183,10 +183,13 @@ pub fn measure(executions: &[Execution], verdicts: &[Verdict], private: Option<b
     }
 }
 
-/// How long pull requests waited for CI: of completed, successful `pull_request` runs, the median
-/// time from the run's start to its last update (its completion), and the same with the steps
-/// hushrun would have skipped taken out. `jobs` are the runs' jobs, any attempt; `executions`
-/// and `verdicts` are [`super::decide::decide`]'s input and answer.
+/// How long pull requests waited for CI: per push to a pull request (its `head_sha`), whose
+/// `pull_request` runs all completed with success, the time from the first run's start to the
+/// last one's last update (its completion); the median of those, and the same with the steps
+/// hushrun would have skipped taken out. A push is green when all its workflows are: one run
+/// alone would let a short workflow (a release plan of 30 s) stand for CI's wait (an hour).
+/// `jobs` are the runs' jobs, any attempt; `executions` and `verdicts` are
+/// [`super::decide::decide`]'s input and answer.
 ///
 /// Without the repeats is a lower bound: each job ends earlier by its own skipped steps' time and
 /// by the most any job that had finished before it started was moved, as if every such job were
@@ -212,20 +215,30 @@ pub fn time_to_green(
     }
     let mut waits = Vec::new();
     let mut without = Vec::new();
+    // Per push: its first start, its last end with and without the repeats, and whether every
+    // run of it passed.
+    let mut pushes: BTreeMap<&str, (i64, i64, i64, bool)> = BTreeMap::new();
     for run in runs {
-        if run.event != "pull_request"
-            || !run.completed()
-            || run.conclusion.as_deref() != Some("success")
-        {
+        if run.event != "pull_request" {
+            continue;
+        }
+        let push =
+            pushes
+                .entry(run.head_sha.as_str())
+                .or_insert((i64::MAX, i64::MIN, i64::MIN, true));
+        if !run.completed() || run.conclusion.as_deref() != Some("success") {
+            push.3 = false;
             continue;
         }
         let (Some(start), Some(end)) = (
             at(run.run_started_at.as_deref()),
             at(run.updated_at.as_deref()),
         ) else {
+            push.3 = false;
             continue;
         };
         let Ok(wait) = u64::try_from(end.millis_since(start)) else {
+            push.3 = false;
             continue;
         };
         // This attempt's jobs, earliest start first.
@@ -263,8 +276,16 @@ pub fn time_to_green(
             }
             _ => wait,
         };
-        waits.push(wait);
-        without.push(shorter.min(wait));
+        let shorter = i64::try_from(shorter.min(wait)).unwrap_or(i64::MAX);
+        push.0 = push.0.min(start.millis());
+        push.1 = push.1.max(end.millis());
+        push.2 = push.2.max(start.millis().saturating_add(shorter));
+    }
+    for (start, end, end_without, green) in pushes.into_values() {
+        if green && start <= end {
+            waits.push(u64::try_from(end - start).unwrap_or(0));
+            without.push(u64::try_from(end_without - start).unwrap_or(0));
+        }
     }
     Some(TimeToGreen {
         runs: waits.len() as u64,
@@ -539,13 +560,11 @@ mod tests {
     #[test]
     fn time_to_green_takes_repeats_off_the_longest_job() {
         // Run 1: lint 0–5, test 0–12 (8 min of it a repeat): 13 min, then test ends at 4, lint
-        // at 5, the run at 13 - (12 - 5) = 6. Run 2: one job, nothing skipped, 20 min. Run 3 is a
-        // push: not a pull request's wait.
-        let runs = [
-            run(1, "pull_request", 0, 13),
-            run(2, "pull_request", 0, 20),
-            run(3, "push", 0, 50),
-        ];
+        // at 5, the run at 13 - (12 - 5) = 6. Run 2, of another push: one job, nothing skipped,
+        // 20 min. Run 3 is a push to a branch: not a pull request's wait.
+        let mut other = run(2, "pull_request", 0, 20);
+        other.head_sha = "b".repeat(40);
+        let runs = [run(1, "pull_request", 0, 13), other, run(3, "push", 0, 50)];
         let jobs = [job(11, 1, 0, 5), job(12, 1, 0, 12), job(21, 2, 0, 19)];
         let mut repeat = exec(12, "test", RunnerClass::Linux, 8);
         repeat.run_id = 1;
@@ -566,6 +585,26 @@ mod tests {
         let ttg = time_to_green(&runs, &jobs, &[repeat], &[Verdict::Repeat]).unwrap();
         assert_eq!(ttg.median_ms, 21 * 60_000);
         assert_eq!(ttg.median_without_repeats_ms, 15 * 60_000);
+    }
+
+    // covers: C-211
+    #[test]
+    fn a_push_waits_for_all_its_workflows_and_is_green_only_when_all_pass() {
+        // One push: CI from 0 to 50, a release plan from 1 to 2. Its wait is CI's, 50 min, not
+        // the median of 50 and 1.
+        let runs = [run(1, "pull_request", 0, 50), run(2, "pull_request", 1, 2)];
+        let jobs = [job(11, 1, 0, 49), job(21, 2, 1, 2)];
+        let ttg = time_to_green(&runs, &jobs, &[], &[]).unwrap();
+        assert_eq!((ttg.runs, ttg.median_ms), (1, 50 * 60_000));
+        // A push one of whose workflows failed never went green: no wait to count.
+        let mut failed = run(3, "pull_request", 0, 5);
+        failed.head_sha = "c".repeat(40);
+        failed.conclusion = Some("failure".into());
+        let mut passed = run(4, "pull_request", 0, 9);
+        passed.head_sha = "c".repeat(40);
+        let more = [runs[0].clone(), runs[1].clone(), failed, passed];
+        let ttg = time_to_green(&more, &jobs, &[], &[]).unwrap();
+        assert_eq!((ttg.runs, ttg.median_ms), (1, 50 * 60_000));
     }
 
     // covers: C-211

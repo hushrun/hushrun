@@ -356,7 +356,7 @@ fn measured(out: &mut String, m: &Measured, private: Option<bool>) {
                 out,
                 "  pull requests waited a median {} for CI ({}); without the repeats, {} at best",
                 hours(t.median_ms),
-                plural(t.runs, "run", "runs"),
+                plural(t.runs, "push", "pushes"),
                 hours(t.median_without_repeats_ms)
             );
         }
@@ -689,7 +689,7 @@ Measured, CI repeats: checks that ran again on files that had already passed the
   that is 12% of the 275 h CI spent on the checks it could map
   by check: test 25 h · lint 8 h
   flaky reruns: 14 steps, 2 h · scheduled and manual runs: 40 steps, 6 h (apart)
-  pull requests waited a median 9 min for CI (388 runs); without the repeats, 6 min at best
+  pull requests waited a median 9 min for CI (388 pushes); without the repeats, 6 min at best
   not counted: not recognized 1,210 steps, 90 h · deploys 31 steps, 2 h
 
 Estimated, runs while developing (GitHub can't see these)

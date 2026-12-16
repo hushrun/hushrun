@@ -108,20 +108,20 @@
       "required": ["repeats", "byCheck", "flakyReruns", "scheduledAndManual", "countedMs", "notCounted", "timeToGreen", "prices"],
       "additionalProperties": false,
       "properties": {
-        "repeats": {"description": "Steps that ran a check again on files that had already passed it, and passed: each started after an execution with the same identity (workflow, job, matrix values, check, scope key) had completed with success. Runs of `schedule` and `workflow_dispatch` are left out, in `scheduledAndManual`.", "$ref": "#/$defs/cost"},
+        "repeats": {"description": "Steps that ran a check again on files that had already passed it, and passed: each started after an execution with the same identity (workflow, job, matrix values, check, command, scope key) had completed with success. Runs of `schedule` and `workflow_dispatch` are left out, in `scheduledAndManual`.", "$ref": "#/$defs/cost"},
         "byCheck": {"description": "`repeats` by check.", "type": "array", "items": {"$ref": "#/$defs/checkCost"}},
         "flakyReruns": {"description": "Repeats that failed, apart from `repeats`.", "$ref": "#/$defs/cost"},
         "scheduledAndManual": {"description": "Repeats in `schedule` and `workflow_dispatch` runs, failed or not, apart from both.", "$ref": "#/$defs/cost"},
         "countedMs": {"description": "Every counted step's time, repeat or not: the share of repeats is `repeats.ms / countedMs`.", "$ref": "#/$defs/ms"},
         "notCounted": {"description": "Steps not counted, by reason, with their time.", "type": "array", "items": {"$ref": "#/$defs/notCounted"}},
         "timeToGreen": {
-          "description": "Pull requests' wait for CI, over `pull_request` runs that completed with success; null without such runs.",
+          "description": "Pull requests' wait for CI, per push to a pull request (its head commit) whose `pull_request` runs all completed with success; null without such pushes.",
           "type": ["object", "null"],
           "required": ["runs", "medianMs", "medianWithoutRepeatsMs"],
           "additionalProperties": false,
           "properties": {
-            "runs": {"$ref": "#/$defs/count"},
-            "medianMs": {"description": "From the run's creation to its last job's end.", "$ref": "#/$defs/ms"},
+            "runs": {"description": "The pushes counted.", "$ref": "#/$defs/count"},
+            "medianMs": {"description": "From a push's first run's start to its last run's end.", "$ref": "#/$defs/ms"},
             "medianWithoutRepeatsMs": {"description": "The same with each job's end moved earlier by its repeat steps' time: the saving is a lower bound.", "$ref": "#/$defs/ms"}
           }
         },

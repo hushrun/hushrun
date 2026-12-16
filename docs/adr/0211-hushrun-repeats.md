@@ -113,12 +113,14 @@ for private ones, larger runners and self-hosted machines.
    it costs for a private repository; for a public one, labeled `at list price if this were
    private`, since standard GitHub-hosted runners are free for public repositories.
 
-8. **Time to green.** Over the `pull_request` runs that completed with success: the median time
-   from a run's creation (`created_at`, the push) to its last job's end, and the same with each
-   job's end moved earlier by its repeat steps' time, the run then ending with the latest of its
-   jobs. That second figure ignores jobs that wait for others (`needs:`), whose start would move
-   earlier too, so the time it saves is a **lower bound**. It is the developer's wait, apart from
-   the bill.
+8. **Time to green.** Per push to a pull request (its `head_sha`) whose `pull_request` runs all
+   completed with success: the median time from its first run's start to its last run's end,
+   and the same with each job's end moved earlier by its repeat steps' time, a run then ending
+   with the latest of its jobs. A push is green when every workflow it started is: taken run by
+   run, a workflow of 30 seconds (a release plan) would stand for CI's hour, as it did on
+   `hushrun/hushrun`, where the median per run was 1 minute and per push 50. The second figure
+   ignores jobs that wait for others (`needs:`), whose start would move earlier too, so the
+   time it saves is a **lower bound**. It is the developer's wait, apart from the bill.
 
 9. **Two halves, always shown apart, never blended.**
    - **Measured: CI repeats.** Items 2 to 8, from GitHub's data only. This is the number that can be
