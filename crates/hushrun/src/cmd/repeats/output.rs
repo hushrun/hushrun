@@ -351,7 +351,7 @@ fn money(c: &Cost, private: Option<bool>) -> String {
             hours((c.billed_equivalent_minutes * 60_000.0).round() as u64)
         ));
     }
-    let priced_ms = c.ms - c.self_hosted_ms - unpriced_ms(c);
+    let priced_ms = c.ms.saturating_sub(c.self_hosted_ms + unpriced_ms(c));
     if priced_ms > 0 {
         let label = match (private, c.dollars, c.dollars_if_private) {
             (Some(true), Some(d), _) => Some((d, "at list price")),
@@ -465,7 +465,7 @@ fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
