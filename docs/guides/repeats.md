@@ -11,7 +11,7 @@ never handles a token itself.
 
 ```bash
 npx hushrun repeats                   # this repository, the last 30 days
-npx hushrun repeats --repo acme/shop  # any repository gh can see, without a checkout
+npx hushrun repeats acme/shop         # any repository gh can see, without a checkout
 npx hushrun repeats --days 90         # further back, at most 90 days
 npx hushrun repeats --format json     # the same as data: hushrun-repeats/v1
 npx hushrun repeats --offline         # again, from what the last run kept

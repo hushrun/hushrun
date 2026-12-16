@@ -38,8 +38,8 @@ for private ones, larger runners and self-hosted machines.
 
 ## Decision
 
-1. **A command, `hushrun repeats`** (C-211), for any GitHub repository: by default the one
-   `origin` names, else `--repo OWNER/NAME`, without a checkout. It reads the last 30 days
+1. **A command, `hushrun repeats`** (C-211), for any GitHub repository: the one its `OWNER/NAME` argument names,
+   without a checkout, else the one `origin` names. It reads the last 30 days
    (`--days`, at most 90) and prints text, or with `--format json` the same facts as
    `hushrun-repeats/v1` (`docs/schemas/hushrun-repeats.v1.schema.json`).
 
