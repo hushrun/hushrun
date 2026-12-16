@@ -341,7 +341,7 @@ pub struct TestsResumeArgs {
     pub check: CheckName,
 }
 
-/// `hushrun repeats` (C-16).
+/// `hushrun repeats` (C-211).
 #[derive(Debug, Args)]
 pub struct RepeatsArgs {
     /// The GitHub repository, OWNER/NAME [default: the origin remote's].

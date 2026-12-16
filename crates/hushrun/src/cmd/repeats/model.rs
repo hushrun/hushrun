@@ -237,7 +237,7 @@ pub struct JobMap {
 // Executions and the decision.
 // ---------------------------------------------------------------------------------------------
 
-/// What makes two executions of a check give the same result (C-16).
+/// What makes two executions of a check give the same result (C-211).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Identity {

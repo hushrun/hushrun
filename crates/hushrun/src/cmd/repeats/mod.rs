@@ -1,4 +1,4 @@
-//! `hushrun repeats` (C-16): from a GitHub repository's own CI history, per check, how much of
+//! `hushrun repeats` (C-211): from a GitHub repository's own CI history, per check, how much of
 //! CI's work ran again on files that had already passed it, which hushrun would have skipped
 //! (measured), apart from an estimate of the same checks run while the code was written, on a
 //! laptop or in an agent's sandbox. Two halves, always shown apart, and their total.
