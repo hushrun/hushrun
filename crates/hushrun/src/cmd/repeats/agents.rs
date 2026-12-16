@@ -11,9 +11,6 @@
 //! search/issues, and `git ls-remote` for the branch of an agent's pull request). A pattern with
 //! no real example stays out.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
 
 use super::model::{CommitInfo, Estimated, Execution};
@@ -607,6 +604,7 @@ mod tests {
                 job_key: "test".into(),
                 matrix: String::new(),
                 check: check.into(),
+                command: String::new(),
                 scope_key: tree.into(),
             },
             run_id: start as u64,

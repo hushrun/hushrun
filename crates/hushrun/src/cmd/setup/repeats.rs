@@ -3,6 +3,11 @@
 //! sign-in waits. It is a best effort: it never fails init, and says nothing when it can't
 //! tell.
 //!
+//! [ADR 0211] Its numbers come from `hushrun repeats`' engine (C-211), its repeats and flaky
+//! reruns, when that answers within the budget; the engine reads its workflow files and trees
+//! from the checkout init runs in, so nothing is cloned. Beside it runs the count of whole runs
+//! from GitHub's list of runs, the line's numbers when the engine runs out of time or fails.
+//!
 //! It asks GitHub through `gh`, the GitHub CLI, signed in as the person running init: no token
 //! goes through hushrun.
 
@@ -16,9 +21,13 @@ use std::time::{Duration, Instant};
 use hushrun_core::time::Time;
 
 use super::manager::program;
+use crate::cmd::repeats::Inputs;
+use crate::cmd::repeats::model::Report;
 
 /// How long the estimate may take, from its start.
 pub const BUDGET: Duration = Duration::from_secs(10);
+/// Of the budget, what C-211's engine keeps after reading jobs, to map them and key their trees.
+const ENGINE_ROOM: Duration = Duration::from_secs(2);
 /// The most runs it reads, the newest first.
 pub const MAX_RUNS: usize = 1000;
 /// How many days back it looks.
@@ -137,39 +146,97 @@ fn about(ms: u64) -> String {
     }
 }
 
-/// An estimate running in the background.
+/// The numbers of C-211's engine for the line: its repeats and flaky reruns, the measured half
+/// only, never the estimate; nothing when none repeated.
+pub fn of_report(report: &Report) -> Option<Repeats> {
+    let m = &report.measured;
+    let runs = usize::try_from(m.repeats.steps + m.flaky_reruns.steps).unwrap_or(usize::MAX);
+    (runs > 0).then(|| Repeats {
+        runs,
+        ms: m.repeats.ms + m.flaky_reruns.ms,
+        days: i64::from(report.days),
+    })
+}
+
+/// The line's numbers: the engine's, when it answered within the budget (`Some`, even when it
+/// found nothing repeated); else the run-level count's, asked for only then.
+fn choose(
+    engine: Option<Option<Repeats>>,
+    runs: impl FnOnce() -> Option<Repeats>,
+) -> Option<Repeats> {
+    match engine {
+        Some(found) => found,
+        None => runs(),
+    }
+}
+
+/// The estimate running in the background: C-211's engine and, as its fallback, the run-level
+/// count, side by side, so that the fallback costs no time.
 pub struct Pending {
-    receiver: mpsc::Receiver<Option<String>>,
+    /// The engine's numbers; it sends nothing when it fails or runs out of time.
+    engine: mpsc::Receiver<Option<Repeats>>,
+    runs: mpsc::Receiver<Option<Repeats>>,
     deadline: Instant,
 }
 
-/// Starts the estimate for `repository` when it is on github.com.
-pub fn start(repository: Option<&str>) -> Option<Pending> {
+/// Starts the estimate for `repository` when it is on github.com. `checkout` is the repository's
+/// checkout, where the engine reads its workflow files, trees and init's proposal, offline.
+pub fn start(repository: Option<&str>, checkout: Option<&Path>) -> Option<Pending> {
     let path = repository?.strip_prefix("github.com/")?.to_string();
     if path.split('/').count() != 2 {
         return None;
     }
     let deadline = Instant::now() + BUDGET;
-    let (sender, receiver) = mpsc::channel();
+    let now = Time::from_timestamp(jiff::Timestamp::now());
+    let (sender, runs) = mpsc::channel();
+    let owner_name = path.clone();
     std::thread::spawn(move || {
-        let now = Time::from_timestamp(jiff::Timestamp::now());
         let since = Time::from_millis(now.millis() - DAYS * DAY_MS).unwrap_or(now);
-        let found = fetch(&program("gh"), &path, &since.to_string()[..10], deadline)
-            .and_then(|(runs, capped)| estimate(&runs, capped, now))
-            .map(|repeats| line(&repeats));
+        let found = fetch(
+            &program("gh"),
+            &owner_name,
+            &since.to_string()[..10],
+            deadline,
+        )
+        .and_then(|(runs, capped)| estimate(&runs, capped, now));
         let _ = sender.send(found);
     });
-    Some(Pending { receiver, deadline })
+    let (sender, engine) = mpsc::channel();
+    let inputs = Inputs {
+        repository: path,
+        days: DAYS as u32,
+        now,
+        cache: None,
+        offline: false,
+        min_hours: 0.0,
+        gh: program("gh"),
+        // Room after the last job is read, to map them and key their trees.
+        deadline: Some(deadline - ENGINE_ROOM),
+        estimate: false,
+        checkout: checkout.map(Path::to_path_buf),
+    };
+    std::thread::spawn(move || {
+        if let Ok(report) = crate::cmd::repeats::report(&inputs, &|_| {}) {
+            let _ = sender.send(of_report(&report));
+        }
+    });
+    Some(Pending {
+        engine,
+        runs,
+        deadline,
+    })
 }
 
 impl Pending {
     /// The estimate's line, once it is done or its time is up.
     pub fn finish(self) -> Option<String> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        self.receiver
-            .recv_timeout(left + Duration::from_millis(200))
-            .ok()
-            .flatten()
+        let wait = |receiver: &mpsc::Receiver<Option<Repeats>>| {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            receiver
+                .recv_timeout(left + Duration::from_millis(200))
+                .ok()
+        };
+        choose(wait(&self.engine), || wait(&self.runs).flatten()).map(|r| line(&r))
     }
 }
 
@@ -342,10 +409,115 @@ mod tests {
 
     #[test]
     fn only_github_repositories_are_estimated() {
-        assert!(start(None).is_none());
-        assert!(start(Some("gitlab.com/acme/shop")).is_none());
-        assert!(start(Some("github.com/acme")).is_none());
-        assert!(start(Some("github.com/acme/shop/extra")).is_none());
+        assert!(start(None, None).is_none());
+        assert!(start(Some("gitlab.com/acme/shop"), None).is_none());
+        assert!(start(Some("github.com/acme"), None).is_none());
+        assert!(start(Some("github.com/acme/shop/extra"), None).is_none());
+    }
+
+    fn repeats(runs: usize, minutes: u64) -> Repeats {
+        Repeats {
+            runs,
+            ms: minutes * 60_000,
+            days: 30,
+        }
+    }
+
+    // covers: C-16
+    #[test]
+    fn the_engine_s_numbers_are_its_repeats_and_flaky_reruns() {
+        use crate::cmd::repeats::model::{Cost, Measured};
+        let cost = |steps: u64, minutes: u64| Cost {
+            steps,
+            ms: minutes * 60_000,
+            ..Cost::default()
+        };
+        let mut report = Report {
+            schema: String::new(),
+            repository: "acme/shop".into(),
+            days: 30,
+            from: String::new(),
+            until: String::new(),
+            private: None,
+            hushrun: String::new(),
+            read: Default::default(),
+            scopes_from: String::new(),
+            mappings: Vec::new(),
+            measured: Measured {
+                repeats: cost(90, 600),
+                flaky_reruns: cost(6, 60),
+                // Apart, and never in the line.
+                scheduled_and_manual: cost(40, 300),
+                ..Measured::default()
+            },
+            estimated: Default::default(),
+            total: Default::default(),
+            assumptions: Vec::new(),
+            rarely_repeats: false,
+        };
+        let found = of_report(&report).unwrap();
+        assert_eq!(found, repeats(96, 660));
+        assert_eq!(
+            line(&found),
+            "Last 30 days, CI ran 96 times on code it had already passed: about 11 h."
+        );
+        report.measured.repeats = cost(0, 0);
+        report.measured.flaky_reruns = cost(0, 0);
+        assert_eq!(of_report(&report), None);
+    }
+
+    // covers: C-16
+    #[test]
+    fn the_engine_s_answer_wins_when_it_came_and_the_run_count_stands_in_otherwise() {
+        let asked = std::cell::Cell::new(false);
+        let runs = || {
+            asked.set(true);
+            Some(repeats(12, 90))
+        };
+        // In time: the engine's, and the run-level count isn't waited for.
+        assert_eq!(choose(Some(Some(repeats(3, 5))), runs), Some(repeats(3, 5)));
+        assert!(!asked.get());
+        // In time, and nothing repeated: no line, though whole runs did repeat.
+        assert_eq!(choose(Some(None), runs), None);
+        assert!(!asked.get());
+        // Failed or out of time: the run-level count.
+        assert_eq!(choose(None, runs), Some(repeats(12, 90)));
+        assert!(asked.get());
+    }
+
+    // covers: C-16
+    #[test]
+    fn finish_waits_for_the_engine_only_until_the_budget_ends() {
+        let pending = |deadline: Duration| {
+            let (engine_sender, engine) = mpsc::channel();
+            let (runs_sender, runs) = mpsc::channel();
+            runs_sender.send(Some(repeats(12, 90))).unwrap();
+            let pending = Pending {
+                engine,
+                runs,
+                deadline: Instant::now() + deadline,
+            };
+            (pending, engine_sender)
+        };
+        let run_level = "Last 30 days, CI ran 12 times on code it had already passed: about 2 h.";
+        // The engine answered.
+        let (p, engine) = pending(Duration::from_secs(5));
+        engine.send(Some(repeats(3, 5))).unwrap();
+        assert_eq!(
+            p.finish().as_deref(),
+            Some("Last 30 days, CI ran 3 times on code it had already passed: about 5 min.")
+        );
+        // It failed: the run-level count at once, not at the end of the budget.
+        let (p, engine) = pending(Duration::from_secs(5));
+        drop(engine);
+        let started = Instant::now();
+        assert_eq!(p.finish().as_deref(), Some(run_level));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Still working when the budget ends: the run-level count, then.
+        let (p, _engine) = pending(Duration::from_millis(300));
+        let started = Instant::now();
+        assert_eq!(p.finish().as_deref(), Some(run_level));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// A fake gh in its own directory that runs `body`.

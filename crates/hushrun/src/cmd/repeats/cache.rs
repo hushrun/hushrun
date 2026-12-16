@@ -12,9 +12,6 @@
 //! run never changes and is kept forever; one about something still moving expires, and is used
 //! after that only offline.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

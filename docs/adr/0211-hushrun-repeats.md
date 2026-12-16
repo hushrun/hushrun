@@ -52,9 +52,11 @@ for private ones, larger runners and self-hosted machines.
    setup and hushrun's own lookup still happen when a check skips, so nothing else is taken off.
 
 3. **What makes two executions the same.** An execution's identity is the workflow file's path,
-   the YAML job's key, the variant's matrix values, the check's name, and the check's **scope key**
-   at the run's tree (item 6). Two executions with the same identity ran the same check, in the
-   same job variant, on the same files.
+   the YAML job's key, the variant's matrix values, the check's name, the step's command as CI
+   filled it in, and the check's **scope key** at the run's tree (item 6). Two executions with the
+   same identity ran the same check, with the same command, in the same job variant, on the same
+   files. The command is in it because hushrun's run key holds it (C-9): a step whose command
+   changed while its scope's files didn't runs again, and is no repeat.
 
 4. **A repeat** is an execution that started after an earlier execution with the same identity
    had **completed with success**. hushrun would have had that pass and skipped it.
@@ -111,12 +113,14 @@ for private ones, larger runners and self-hosted machines.
    it costs for a private repository; for a public one, labeled `at list price if this were
    private`, since standard GitHub-hosted runners are free for public repositories.
 
-8. **Time to green.** Over the `pull_request` runs that completed with success: the median time
-   from a run's creation (`created_at`, the push) to its last job's end, and the same with each
-   job's end moved earlier by its repeat steps' time, the run then ending with the latest of its
-   jobs. That second figure ignores jobs that wait for others (`needs:`), whose start would move
-   earlier too, so the time it saves is a **lower bound**. It is the developer's wait, apart from
-   the bill.
+8. **Time to green.** Per push to a pull request (its `head_sha`) whose `pull_request` runs all
+   completed with success: the median time from its first run's start to its last run's end,
+   and the same with each job's end moved earlier by its repeat steps' time, a run then ending
+   with the latest of its jobs. A push is green when every workflow it started is: taken run by
+   run, a workflow of 30 seconds (a release plan) would stand for CI's hour, as it did on
+   `hushrun/hushrun`, where the median per run was 1 minute and per push 50. The second figure
+   ignores jobs that wait for others (`needs:`), whose start would move earlier too, so the
+   time it saves is a **lower bound**. It is the developer's wait, apart from the bill.
 
 9. **Two halves, always shown apart, never blended.**
    - **Measured: CI repeats.** Items 2 to 8, from GitHub's data only. This is the number that can be

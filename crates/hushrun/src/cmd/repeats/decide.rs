@@ -1,14 +1,11 @@
 //! Which step executions are repeats (C-211): a step that ran a check on files that had already
 //! passed that check, so hushrun would have skipped it.
 //!
-//! Two executions with the same [`Identity`] (workflow, job, matrix, check, the scope's key at
-//! the run's tree) would give the same result. An execution is a repeat when it started after an
+//! Two executions with the same [`Identity`] (workflow, job, matrix, check, command, the scope's
+//! key at the run's tree) would give the same result. An execution is a repeat when it started after an
 //! earlier one of its identity had completed with success: hushrun would have had that result
 //! and skipped the step. One that started while the earlier pass was still running is not:
 //! hushrun would not yet have known. Conservative on purpose.
-
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 
@@ -82,6 +79,7 @@ mod tests {
             job_key: "test".into(),
             matrix: "os=ubuntu-latest".into(),
             check: check.into(),
+            command: String::new(),
             scope_key: scope_key.into(),
         }
     }

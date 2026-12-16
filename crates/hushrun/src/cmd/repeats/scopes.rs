@@ -19,9 +19,6 @@
 //! A scope's `external` inputs, outside the repository, aren't in any tree: the key leaves them
 //! out, so it can only say a check repeats more often than hushrun would skip it when one changed.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

@@ -28,11 +28,10 @@
 //!   which changes its record in the runs list: a window's runs are kept for good only once it
 //!   is older than that.
 
-// Until mod.rs's run calls it.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hushrun_core::time::Time;
 use serde::Deserialize;
@@ -43,6 +42,9 @@ use super::model::{JobRecord, RunRecord};
 
 /// GitHub's most results per query with a filter.
 pub const CAP: u64 = 1000;
+/// How many questions are asked of GitHub at once: each takes it a while to answer, and its
+/// secondary rate limit allows 900 a minute (<https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits>).
+pub const THREADS: usize = 4;
 /// Results per page, GitHub's most.
 const PER_PAGE: u64 = 100;
 const MINUTE_MS: i64 = 60_000;
@@ -111,14 +113,45 @@ struct JobsPage {
 
 /// The runs of `repo` (`OWNER/NAME`) created in `[from, to)`. The period is read in one-day
 /// windows on UTC days (so a rerun asks the same questions, and finds them in the cache), each
-/// halved while GitHub counts more than [`CAP`] runs in it.
+/// halved while GitHub counts more than [`CAP`] runs in it; [`THREADS`] days at a time, since
+/// each answer takes GitHub a while. The first error, by day, is the answer.
 pub fn runs(ask: &dyn Ask, repo: &str, from: Time, to: Time) -> Result<RunList, GhError> {
-    let mut found = BTreeMap::new();
-    let mut capped = Vec::new();
+    let mut days = Vec::new();
     let mut day = from.millis().div_euclid(DAY_MS) * DAY_MS;
     while day < to.millis() {
-        window(ask, repo, day, day + DAY_MS, &mut found, &mut capped)?;
+        days.push(day);
         day += DAY_MS;
+    }
+    type Day = Result<(BTreeMap<u64, RunRecord>, Vec<(Time, Time)>), GhError>;
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let read: Mutex<Vec<(usize, Day)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..THREADS.min(days.len()) {
+            s.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&day) = days.get(i) else { break };
+                    let mut found = BTreeMap::new();
+                    let mut capped = Vec::new();
+                    let answer = window(ask, repo, day, day + DAY_MS, &mut found, &mut capped)
+                        .map(|()| (found, capped));
+                    if answer.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    read.lock().expect("not poisoned").push((i, answer));
+                }
+            });
+        }
+    });
+    let mut read = read.into_inner().expect("not poisoned");
+    read.sort_by_key(|(i, _)| *i);
+    let mut found = BTreeMap::new();
+    let mut capped = Vec::new();
+    for (_, answer) in read {
+        let (runs, windows) = answer?;
+        found.extend(runs);
+        capped.extend(windows);
     }
     let runs = found
         .into_values()
@@ -419,9 +452,10 @@ mod tests {
         let asked = ask.asked.lock().unwrap().clone();
         // The day (2,500) is split into halves (1,200 and 1,300), then quarters; a window is read
         // past its first page only once it is under the cap.
+        // Days are read side by side: the order holds within a day.
         let firsts: Vec<&str> = asked
             .iter()
-            .filter(|p| p.contains("page=1#"))
+            .filter(|p| p.contains("page=1#") && p.contains("created=2026-12-01"))
             .map(|p| query(p, "created"))
             .collect();
         assert_eq!(
@@ -434,13 +468,14 @@ mod tests {
                 "2026-12-01T12:00:00Z..2026-12-01T23:59:59Z",
                 "2026-12-01T12:00:00Z..2026-12-01T17:59:59Z",
                 "2026-12-01T18:00:00Z..2026-12-01T23:59:59Z",
-                "2026-12-02T00:00:00Z..2026-12-02T23:59:59Z",
             ]
         );
-        assert_eq!(
-            asked[0],
-            "repos/acme/shop/actions/runs?per_page=100&created=2026-12-01T00:00:00Z..2026-12-01T23:59:59Z&page=1#"
-        );
+        assert!(asked.contains(
+            &"repos/acme/shop/actions/runs?per_page=100&created=2026-12-02T00:00:00Z..2026-12-02T23:59:59Z&page=1#".to_string()
+        ));
+        assert!(asked.contains(
+            &"repos/acme/shop/actions/runs?per_page=100&created=2026-12-01T00:00:00Z..2026-12-01T23:59:59Z&page=1#".to_string()
+        ));
         // Runs from 02:00 to 22:49:30: 480 in the first quarter, five pages; 720 in the second,
         // eight.
         let pages = |window: &str| asked.iter().filter(|p| p.contains(window)).count();
