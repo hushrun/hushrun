@@ -133,6 +133,20 @@ impl Blobless {
         Ok(clone)
     }
 
+    /// The checkout at `dir` read as the clone is, offline: init's own checkout, which has the
+    /// commits pushed from it and fetched into it, and nothing is fetched for the rest.
+    pub fn local(dir: &Path) -> Blobless {
+        Blobless {
+            dir: dir.to_path_buf(),
+            heads: dir.join(".git").join("hushrun-heads"),
+            offline: true,
+            blobs: Mutex::new(HashMap::new()),
+            present: Mutex::new(HashSet::new()),
+            missing: Mutex::new(HashSet::new()),
+            pulls_fetched: AtomicBool::new(false),
+        }
+    }
+
     /// Makes `branch` (the repository's default, as GitHub says) the clone's `HEAD`, when the
     /// clone has it: a repository can rename its default branch after it was cloned.
     pub fn set_default_branch(&self, branch: &str) -> bool {

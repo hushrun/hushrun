@@ -469,10 +469,12 @@ exit 1
         );
         // The repository's runs (C-16), its rulesets and who can push (ADR 0026 item 5), or
         // what GitHub says about it (its ledger), each with its own record of the
-        // arguments. A ruleset created records the body it was sent.
+        // arguments. A ruleset created records the body it was sent. C-211's engine asks with
+        // `--include`, which this gh doesn't answer: init falls back to the run-level count.
         tool(
             "gh",
             r#"case "$*" in
+  *" --include "*) exit 1 ;;
   */actions/runs*) printf '%s\n' "$@" > "$(dirname "$0")/gh.args"
     cat "$(dirname "$0")/gh.out" 2>/dev/null || exit 1 ;;
   *"--method POST"*rulesets*) printf '%s\n' "$@" > "$(dirname "$0")/gh-ruleset.args"

@@ -37,9 +37,9 @@ pub mod scopes;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use hushrun_core::time::Time;
@@ -50,6 +50,7 @@ use crate::output::Format;
 
 use cache::Cache;
 use clone::{Blobless, CloneError};
+use fetch::THREADS;
 use gh::{Gh, GhError};
 use model::{
     CommitInfo, Execution, Identity, JobMap, JobRecord, JobStatus, MappingRow, NotCounted,
@@ -57,9 +58,6 @@ use model::{
 };
 use scopes::{CheckScope, Scoper};
 
-/// How many runs' jobs are read at once: gh is a process per request, and GitHub answers each
-/// in about half a second.
-const THREADS: usize = 4;
 /// The most commits read between two pushed versions of a branch, for the agent evidence.
 const COMMITS: usize = 100;
 /// The longest window, in days (C-211).
@@ -198,36 +196,50 @@ pub fn report(inputs: &Inputs, progress: &(dyn Fn(&str) + Sync)) -> Result<Repor
         e => failure(repo, e),
     })?;
 
-    // The jobs, while the clone is made or brought up to date beside them.
-    let (jobs, clone) = std::thread::scope(|s| {
-        let clone = s.spawn(|| {
-            Blobless::open(&folder, &clone::url(repo), inputs.offline).inspect(|clone| {
-                if let Some(branch) = repository.as_ref().map(|r| r.default_branch.as_str()) {
-                    clone.set_default_branch(branch);
-                }
-            })
-        });
-        let jobs = read_jobs(&gh, repo, &list.runs, inputs.deadline, progress);
-        (jobs, clone.join())
-    });
-    let clone = match clone {
-        Ok(Ok(clone)) => clone,
-        Ok(Err(CloneError::NotCached)) => {
-            return Err(Failure::usage(anyhow!(
-                "--offline, and the cache has no clone of {repo} yet: run it once without --offline"
-            )));
-        }
-        Ok(Err(CloneError::Git(why))) => return Err(Failure::from(anyhow!("{why}"))),
-        Err(_) => {
-            return Err(Failure::from(anyhow!(
-                "cloning {repo} stopped unexpectedly"
-            )));
+    // The jobs, while the clone is made or brought up to date beside them, in a thread of its
+    // own: with a deadline, the answer doesn't wait for a clone that takes longer.
+    let pending_clone = match &inputs.checkout {
+        Some(_) => None,
+        None => {
+            let (sender, receiver) = mpsc::channel();
+            let (folder, url, offline) = (folder.clone(), clone::url(repo), inputs.offline);
+            std::thread::spawn(move || {
+                let _ = sender.send(Blobless::open(&folder, &url, offline));
+            });
+            Some(receiver)
         }
     };
+    let jobs = read_jobs(&gh, repo, &list.runs, inputs.deadline, progress);
     if jobs.out_of_time {
-        return Err(Failure::from(anyhow!(
-            "out of time reading the jobs of {repo}'s runs"
-        )));
+        return Err(out_of_time(repo));
+    }
+    let clone = match (pending_clone, &inputs.checkout) {
+        (None, Some(dir)) => Blobless::local(dir),
+        (Some(receiver), _) => {
+            let opened = match inputs.deadline {
+                Some(deadline) => receiver
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| out_of_time(repo))?,
+                None => receiver
+                    .recv()
+                    .map_err(|_| Failure::from(anyhow!("cloning {repo} stopped unexpectedly")))?,
+            };
+            match opened {
+                Ok(clone) => clone,
+                Err(CloneError::NotCached) => {
+                    return Err(Failure::usage(anyhow!(
+                        "--offline, and the cache has no clone of {repo} yet: run it once without --offline"
+                    )));
+                }
+                Err(CloneError::Git(why)) => return Err(Failure::from(anyhow!("{why}"))),
+            }
+        }
+        (None, None) => unreachable!("a clone is opened unless a checkout is given"),
+    };
+    if let Some(branch) = repository.as_ref().map(|r| r.default_branch.as_str())
+        && inputs.checkout.is_none()
+    {
+        clone.set_default_branch(branch);
     }
 
     let scoper = match &inputs.checkout {
@@ -275,6 +287,11 @@ pub fn report(inputs: &Inputs, progress: &(dyn Fn(&str) + Sync)) -> Result<Repor
         inputs.estimate,
         progress,
     ))
+}
+
+/// The deadline passed before the answer was whole: init's budget ran out (C-16).
+fn out_of_time(repo: &str) -> Failure {
+    Failure::from(anyhow!("out of time reading {repo}'s CI"))
 }
 
 /// gh's error as the command's failure: what the person must do is a usage error (C-211).
@@ -341,6 +358,7 @@ fn read_jobs(
     let stop = AtomicBool::new(false);
     let found = Mutex::new(Vec::new());
     let step = (todo.len() / 10).max(100);
+    let started = Instant::now();
     std::thread::scope(|s| {
         for _ in 0..THREADS {
             s.spawn(|| {
@@ -357,6 +375,12 @@ fn read_jobs(
                     }
                     found.lock().expect("not poisoned").push((run.id, answer));
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(deadline) = deadline {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if hopeless(n, todo.len(), started.elapsed(), left) {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
                     if n % step == 0 && n < todo.len() {
                         progress(&format!(
                             "read the jobs of {} of {} runs",
@@ -369,27 +393,42 @@ fn read_jobs(
         }
     });
     let found = found.into_inner().expect("not poisoned");
-    let mut asked = 0;
+    let (mut answered, mut limited) = (0, false);
     for (id, answer) in found {
         match answer {
             Ok(list) => {
-                asked += 1;
+                answered += 1;
                 jobs.by_run.insert(id, list);
             }
-            Err(GhError::RateLimited { resets }) => jobs.resets = resets.or(jobs.resets),
+            Err(GhError::RateLimited { resets }) => {
+                limited = true;
+                jobs.resets = resets.or(jobs.resets);
+            }
             Err(_) => {
-                asked += 1;
+                answered += 1;
                 jobs.unreadable += 1;
             }
         }
     }
-    let unread = (todo.len() - asked) as u64;
-    if deadline.is_some_and(|d| Instant::now() >= d) && unread > 0 {
+    let unread = (todo.len() - answered) as u64;
+    // Not read for the rate limit, or, with a deadline, for the time.
+    if deadline.is_some() && unread > 0 && !limited {
         jobs.out_of_time = true;
     } else {
         jobs.rate_limited = unread;
     }
     jobs
+}
+
+/// Whether, at the pace of the first `done` of `total` runs read in `elapsed`, the rest can't be
+/// read in the time `left`: then a deadline's caller gets its fallback now, not at the deadline.
+fn hopeless(done: usize, total: usize, elapsed: Duration, left: Duration) -> bool {
+    // Too few to judge the pace by; the cache answers some at once, GitHub others in a second.
+    if done < 2 * THREADS || done >= total {
+        return false;
+    }
+    let rest = (total - done) as f64;
+    elapsed.as_secs_f64() / done as f64 * rest > left.as_secs_f64()
 }
 
 /// A run's workflow is a file of the repository; GitHub's own (`dynamic/…`) aren't.
@@ -1135,6 +1174,19 @@ jobs:
         );
         assert_eq!(report.measured.repeats.steps, 0);
         assert_eq!(report.measured.counted_ms, 28_000);
+    }
+
+    // covers: C-16
+    #[test]
+    fn jobs_that_cannot_be_read_in_time_stop_at_once() {
+        let s = Duration::from_secs;
+        // Ten runs in 2 s: 990 more would take 198 s, past 8 s left.
+        assert!(hopeless(10, 1000, s(2), s(8)));
+        // 30 more would take 6 s: in time.
+        assert!(!hopeless(10, 40, s(2), s(8)));
+        // Too few read to judge by, or none left.
+        assert!(!hopeless(3, 1000, s(2), s(8)));
+        assert!(!hopeless(40, 40, s(20), s(0)));
     }
 
     // covers: C-211

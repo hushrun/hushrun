@@ -309,7 +309,7 @@ pub fn run(global: &GlobalOpts, args: &InitArgs) -> CmdResult {
         )));
     }
 
-    let repeats = repeats::start(look.repository.as_deref());
+    let repeats = repeats::start(look.repository.as_deref(), Some(&look.root));
     let github_id = ledger::GithubId::start(look.repository.as_deref());
     let session = sign_in(&look, &origin, args)?;
     if let Some(line) = repeats.and_then(repeats::Pending::finish) {
