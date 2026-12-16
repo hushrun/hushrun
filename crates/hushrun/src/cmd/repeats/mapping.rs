@@ -1522,7 +1522,7 @@ fn heredoc_end(line: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
-/// The check a `hushrun run` names, and its command, as init writes it (`hushrun run NAME --
+/// The check a `hushrun run` names, and the whole `hushrun run` line, as init writes it (`hushrun run NAME --
 /// COMMAND`) or a person does: through `npx`, `pnpm exec`, a path to hushrun, options before
 /// the name. `Err`: it is one, but names no check. `None`: it isn't one.
 fn hushrun_run(words: &[&str]) -> Option<Result<(String, String), String>> {
@@ -1571,7 +1571,9 @@ fn hushrun_run(words: &[&str]) -> Option<Result<(String, String), String>> {
             }
         }
     }
-    let command = rest[separator + 1..].join(" ");
+    // The whole `hushrun run …`, not only what follows `--`: its `--scope` says which scope
+    // the check has (`hushrun run` takes it from there, C-10), and the scopes read it back.
+    let command = words.join(" ");
     Some(
         name.map(|name| (name, command))
             .ok_or_else(|| "hushrun run names no check".into()),
@@ -2353,7 +2355,10 @@ jobs:
             [
                 (Some(0), StepIs::Setup),
                 (Some(1), StepIs::Setup),
-                (Some(2), check("fmt", "cargo fmt --all --check")),
+                (
+                    Some(2),
+                    check("fmt", "hushrun run fmt -- cargo fmt --all --check")
+                ),
             ]
         );
         // A Docker action's image is built first, by the runner.
@@ -2728,23 +2733,45 @@ jobs:
     fn a_step_is_a_check_when_hushrun_run_names_it() {
         assert_eq!(
             step_is("npx --yes hushrun run --scope api test -- cargo test", &[]),
-            check("test", "cargo test")
+            check(
+                "test",
+                "npx --yes hushrun run --scope api test -- cargo test"
+            )
         );
         assert_eq!(
             step_is(
                 "./target/release/hushrun run --force lint-${{ matrix.py }} -- ruff check .",
                 &[]
             ),
-            check("lint-3.12", "ruff check .")
+            check(
+                "lint-3.12",
+                "./target/release/hushrun run --force lint-3.12 -- ruff check ."
+            )
         );
         assert_eq!(
             step_is("pnpm exec hushrun run e2e -- pnpm test:e2e", &[]),
-            check("e2e", "pnpm test:e2e")
+            check("e2e", "pnpm exec hushrun run e2e -- pnpm test:e2e")
         );
         assert_eq!(
             step_is("hushrun run --stage build -- make", &[]),
             not("a stage of a build, not a check: hushrun run --stage build -- make")
         );
+    }
+
+    // covers: C-211
+    #[test]
+    fn a_wrapped_steps_scope_reaches_the_scopes() {
+        // The scopes read `--scope` from the step's command: the mapping keeps it there.
+        let StepIs::Check { check, command } =
+            step_is("hushrun run --scope back test -- cargo test", &[])
+        else {
+            panic!("a check");
+        };
+        let policy = "version: 1\nscopes:\n  back:\n    include: [\"back/**\"]\n  ui:\n    include: [\"ui/**\"]\n";
+        let scoper =
+            super::super::scopes::Scoper::from_policy("acme/shop", policy.as_bytes()).unwrap();
+        let scope = scoper.scope_of(&check, &command);
+        assert_eq!((scope.name(), scope.is_fallback()), ("back", false));
     }
 
     // covers: C-211

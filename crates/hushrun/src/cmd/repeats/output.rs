@@ -467,8 +467,23 @@ fn estimated(out: &mut String, e: &Estimated) {
 
 /// `text` as lines of at most [`WIDTH`], each starting with `indent`.
 fn wrap(out: &mut String, indent: &str, text: &str) {
-    let mut line = String::from(indent);
+    // A time's unit stays on its number's line: `57 min`, never `57` then `min`.
+    let mut words: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
+        let unit = matches!(
+            word.trim_end_matches(|c: char| c.is_ascii_punctuation()),
+            "h" | "min"
+        );
+        match words.last_mut() {
+            Some(last) if unit && last.ends_with(|c: char| c.is_ascii_digit()) => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => words.push(word.to_string()),
+        }
+    }
+    let mut line = String::from(indent);
+    for word in &words {
         let start = line.len() == indent.len();
         if !start && line.chars().count() + 1 + word.chars().count() > WIDTH {
             out.push_str(&line);
@@ -540,6 +555,20 @@ fn dollars(d: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::wrap;
+
+    #[test]
+    fn a_time_keeps_its_unit_on_its_line() {
+        let mut out = String::new();
+        let text = format!("{} 57 min, then 3 h", "word ".repeat(18));
+        wrap(&mut out, "  ", &text);
+        assert!(out.contains("57 min,") && out.contains("3 h"), "{out}");
+        assert!(
+            out.lines().all(|l| l.chars().count() <= super::WIDTH),
+            "{out}"
+        );
+    }
+
     use super::*;
     use crate::cmd::repeats::model::{CheckCost, NotCounted, ReadCounts, RunnerClass, TimeToGreen};
 
