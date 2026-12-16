@@ -323,7 +323,7 @@ fn parse(stdout: &str) -> Option<Answer> {
 }
 
 /// GitHub's words for a rate limit: "API rate limit exceeded for …", "You have exceeded a
-/// secondary rate limit …" (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+/// secondary rate limit …" (<https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api>).
 fn mentions_rate_limit(text: &str) -> bool {
     text.to_ascii_lowercase().contains("rate limit")
 }
