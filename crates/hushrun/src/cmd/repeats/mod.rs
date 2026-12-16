@@ -665,7 +665,7 @@ fn add_job(
             not_counted.add(reason, ms_of(step.number));
         }
         let why = match detail {
-            Some(detail) => format!("{reason}: {detail}"),
+            Some(detail) => because(reason, detail),
             None => reason.to_string(),
         };
         rows.add(row(None, why), 1);
@@ -676,12 +676,12 @@ fn add_job(
             StepIs::Check { check, command } => (check, command),
             StepIs::Deploys { why } => {
                 not_counted.add("deploys", ms_of(step.number));
-                rows.add(row(Some(&step.name), format!("deploys: {why}")), 1);
+                rows.add(row(Some(&step.name), because("deploys", why)), 1);
                 continue;
             }
             StepIs::NotRecognized { why } => {
                 not_counted.add("not recognized", ms_of(step.number));
-                rows.add(row(Some(&step.name), not_recognized(why)), 1);
+                rows.add(row(Some(&step.name), because("not recognized", why)), 1);
                 continue;
             }
             StepIs::Setup => {
@@ -743,11 +743,12 @@ fn add_job(
     }
 }
 
-/// A step's reason, as a mapping row says it: `not recognized: <what>`, said once.
-fn not_recognized(why: &str) -> String {
-    match why.starts_with("not recognized: ") {
-        true => why.to_string(),
-        false => format!("not recognized: {why}"),
+/// A reason with its detail, as a mapping row says it: `not recognized: ./ci/e2e.sh`; the reason
+/// said once when the detail already starts with it.
+fn because(reason: &str, detail: &str) -> String {
+    match detail.strip_prefix(reason) {
+        Some(rest) if rest.starts_with(": ") => detail.to_string(),
+        _ => format!("{reason}: {detail}"),
     }
 }
 
@@ -1198,11 +1199,18 @@ jobs:
     }
 
     #[test]
-    fn a_reason_says_not_recognized_once() {
-        assert_eq!(not_recognized("./ci/e2e.sh"), "not recognized: ./ci/e2e.sh");
+    fn a_reason_is_said_once() {
+        let once = "not recognized: ./ci/e2e.sh";
+        assert_eq!(because("not recognized", "./ci/e2e.sh"), once);
+        assert_eq!(because("not recognized", once), once);
+        // As mapping and deploys give them.
         assert_eq!(
-            not_recognized("not recognized: ./ci/e2e.sh"),
-            "not recognized: ./ci/e2e.sh"
+            because("deploys", "deploys: cargo publish"),
+            "deploys: cargo publish"
+        );
+        assert_eq!(
+            because("deploys", "environment: release"),
+            "deploys: environment: release"
         );
     }
 
