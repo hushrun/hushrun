@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-17
+
 ### Contract
 
 - **The skill is revision 6, and says when to run `hushrun repeats`** (C-24, C-28,
