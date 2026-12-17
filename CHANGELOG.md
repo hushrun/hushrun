@@ -6,6 +6,8 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-17
+
 ### Fixed
 
 - **`hushrun repeats` no longer counts a skipped step as 2,025 years** (C-211): for some skipped
