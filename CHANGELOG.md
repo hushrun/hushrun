@@ -6,6 +6,14 @@ codes, environment variables, event formats, the ledger layout) are listed first
 
 ## [Unreleased]
 
+### Fixed
+
+- **`hushrun repeats` no longer counts a skipped step as 2,025 years** (C-211): for some skipped
+  steps GitHub writes the start as Go's zero time, `0001-01-01T00:00:00Z`, and each such step
+  added its whole span since year 1 to the time not counted. On aya-rs/aya, 52 of them made it
+  923 million hours, and coverage 0%. A time of year 1 now reads as no time, for runs, jobs and
+  steps, so such a step takes no time.
+
 ## [0.28.0] - 2026-12-17
 
 ### Contract

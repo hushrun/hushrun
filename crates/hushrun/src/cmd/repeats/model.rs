@@ -11,9 +11,15 @@ use hushrun_core::time::Time;
 /// The JSON's version.
 pub const SCHEMA: &str = "hushrun-repeats/v1";
 
-/// A time as GitHub writes it, `2026-10-01T10:00:00Z`; nothing when absent or unreadable.
+/// A time as GitHub writes it, `2026-10-01T10:00:00Z`; nothing when absent or unreadable, or
+/// when it's Go's zero time, `0001-01-01T00:00:00Z`, which GitHub writes for a time it hasn't
+/// got (a skipped step's start).
 pub fn at(text: Option<&str>) -> Option<Time> {
-    Time::parse(text?).ok()
+    let text = text?;
+    if text.starts_with("0001-01-01") {
+        return None;
+    }
+    Time::parse(text).ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -468,4 +474,35 @@ pub struct Estimated {
 pub struct Total {
     pub low_ms: u64,
     pub high_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(started: &str, completed: &str) -> StepRecord {
+        StepRecord {
+            name: "Run miri".into(),
+            number: 3,
+            status: "completed".into(),
+            conclusion: Some("skipped".into()),
+            started_at: Some(started.into()),
+            completed_at: Some(completed.into()),
+        }
+    }
+
+    /// GitHub writes Go's zero time for a skipped step's start (aya-rs/aya, run 47615939413):
+    /// no start, not 2,025 years of step.
+    #[test]
+    fn githubs_zero_time_is_no_time() {
+        assert_eq!(at(Some("0001-01-01T00:00:00Z")), None);
+        assert_eq!(
+            step("0001-01-01T00:00:00Z", "2026-12-11T16:29:17Z").ms(),
+            None
+        );
+        assert_eq!(
+            step("2026-12-11T16:29:00Z", "2026-12-11T16:29:17Z").ms(),
+            Some(17_000)
+        );
+    }
 }
