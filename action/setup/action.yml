@@ -83,7 +83,24 @@ runs:
         fi
         case "$ext" in
           tar.xz) tar -xJf "$archive" ;;
-          zip) unzip -q -o "$archive" ;;
+          zip)
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q -o "$archive"
+            elif [ "$RUNNER_OS" = Windows ]; then
+              # Git Bash on GitHub's Windows runners has no unzip, and its tar is GNU tar, which
+              # can't read a zip. Windows' own tar.exe is bsdtar, which can; PowerShell's
+              # Expand-Archive is the fallback where it's missing.
+              bsdtar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe"
+              if [ -f "$bsdtar" ]; then
+                "$bsdtar" -xf "$archive"
+              else
+                powershell -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$archive' -DestinationPath . -Force"
+              fi
+            else
+              echo "::error title=hushrun setup::$archive needs unzip, which this runner doesn't have"
+              exit 1
+            fi
+            ;;
         esac
         binary=$(find "$dir" -type f \( -name hushrun -o -name hushrun.exe \) | head -n 1)
         if [ -z "$binary" ]; then

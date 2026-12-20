@@ -865,6 +865,31 @@ jobs:
       - run: shellcheck -s sh recipes/gitlab/install-hushrun.sh recipes/agent-clouds/antigravity-env-setup.sh scripts/verify.sh scripts/hooks/pre-push
       - run: shellcheck scripts/release.sh
 
+  # The setup action (action/setup) installs a release and puts it on PATH on every runner it
+  # supports. On Windows it runs in Git Bash, which has no unzip.
+  setup-action:
+    name: setup action (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04-arm, macos-latest, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./action/setup
+      - shell: bash
+        env:
+          INSTALLED: ${{ steps.setup.outputs.path }}
+          VERSION: ${{ steps.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$VERSION"
+          test -f "$INSTALLED"
+          hushrun --version | grep -F "$VERSION"
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
